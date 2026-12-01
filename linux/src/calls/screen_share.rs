@@ -494,14 +494,14 @@ fn x11_choices(parent: &gtk::Window) -> Vec<(c_ulong, String)> {
     // during enumeration. Never install a process-wide Xlib error handler.
     unsafe {
         let display = gtk::prelude::WidgetExt::display(parent);
-        let gdk_display = display.to_glib_none().0;
+        let gdk_display: *mut gtk::gdk::ffi::GdkDisplay = display.to_glib_none().0;
         if gdk_display.is_null() {
             return Vec::new();
         }
         gdk_x11_display_error_trap_push(gdk_display);
         let xdisplay = gdk_x11_display_get_xdisplay(gdk_display);
         if xdisplay.is_null() {
-            let _ = gdk_x11_display_error_trap_pop(gdk_display);
+            gdk_x11_display_error_trap_pop_ignored(gdk_display);
             return Vec::new();
         }
         let root = XDefaultRootWindow(xdisplay);
