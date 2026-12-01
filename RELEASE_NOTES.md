@@ -2,6 +2,28 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
+## v2026.12.1
+
+### GitHub
+
+- Speed up hot chat flows with incremental SQLite persistence, bounded in-memory message caches, transactional chat deletions, and atomic alias history migration that preserves deletion boundaries across restarts.
+- Reduce redundant group sender-key repair traffic without starving message recovery or caching failed reads.
+- Harden security across core and all five apps: verify mutual device bindings and group membership on incoming messages, bound device-sync snapshot timestamps and unsigned roster updates, purge search indexes on message deletion and sign-out, tighten updater/attachment/direct-file/avatar checks, and pin `ring` 0.17.14.
+- Update `nostr-pubsub` (`0.1.24`, `nostr-pubsub-fips` `0.6.8`, `nostr-pubsub-reconcile` `0.1.4`), Hashtree (`hashtree-core` `0.3.3`, `hashtree-network` `0.4.1`, `hashtree-fips-transport` `0.5.3`, `hashtree-resolver` `0.3.2`, `hashtree-updater` `0.3.1`, `hashtree-blossom`/`hashtree-index`/`hashtree-lmdb` `0.3.1`, `hashtree-config` `0.2.84`), and FIPS (`nvpn-fips-core`/`nvpn-fips-endpoint` `0.4.125`, `nvpn-fips-tcp-endpoint` `0.2.59`).
+- Optimize local test, CI, and cross-platform release build pipelines.
+
+### Apple
+
+- Faster chats and lower memory use with incremental storage and bounded message caches, while keeping full chat history intact.
+- Smoother group message recovery with less background traffic.
+- Security hardening across messaging, linked devices, attachments, and sign-out cleanup, plus updated networking and storage libraries.
+
+### Zapstore
+
+- Faster chats and lower memory use with incremental storage and bounded message caches, while keeping full chat history intact.
+- Smoother group message recovery with less background traffic.
+- Security hardening across messaging, linked devices, attachments, and sign-out cleanup, plus updated networking and storage libraries.
+
 ## v2026.11.25.1
 
 ### GitHub
