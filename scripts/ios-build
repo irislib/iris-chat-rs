@@ -71,16 +71,18 @@ run_ios_gen_swift() {
   build_host
   lib_path="$(host_dynamic_lib)"
   staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/iris-ios-bindings.XXXXXX")"
-  trap 'rm -rf "$staging_dir"' RETURN
   mkdir -p "$IOS_BINDINGS_DIR"
-  (
+  if ! (
     cd "$CORE_DIR"
     cargo run -q --locked --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" -- generate \
       --library "$lib_path" \
       --language swift \
       --out-dir "$staging_dir" \
       --config "$CORE_DIR/uniffi.toml"
-  )
+  ); then
+    rm -rf "$staging_dir"
+    return 1
+  fi
   # Update bindings in place only when content changes so Xcode retains its
   # incremental Swift build cache.
   local file name
@@ -98,6 +100,7 @@ run_ios_gen_swift() {
       rm -f "$file"
     fi
   done
+  rm -rf "$staging_dir"
 }
 
 run_ios_rust() {

@@ -109,16 +109,18 @@ generate_swift_bindings_from_lib() {
   local lib_path="$1"
   local staging_dir
   staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/iris-macos-bindings.XXXXXX")"
-  trap 'rm -rf "$staging_dir"' RETURN
   mkdir -p "$IOS_BINDINGS_DIR"
-  (
+  if ! (
     cd "$CORE_DIR"
     cargo run -q --locked --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" -- generate \
       --library "$lib_path" \
       --language swift \
       --out-dir "$staging_dir" \
       --config "$CORE_DIR/uniffi.toml"
-  )
+  ); then
+    rm -rf "$staging_dir"
+    return 1
+  fi
   local file name
   for file in "$staging_dir"/*; do
     [[ -f "$file" ]] || continue
@@ -134,6 +136,7 @@ generate_swift_bindings_from_lib() {
       rm -f "$file"
     fi
   done
+  rm -rf "$staging_dir"
 }
 
 run_macos_gen_swift() {
