@@ -831,14 +831,17 @@ remains an explicit outstanding gate. Do not promote to public TestFlight or
 submit to the App Store while that gate is outstanding.
 
 After verification, retain the private captures and prepare a safe receipt using
-the `ios-release-upgrade-v3` schema in `scripts/ios_runtime_acceptance.py`.
-It records the exact candidate, previous and installed builds, preserved-state
-results, measured lifecycle intervals, process/crash counts, and private evidence
-digests. It must contain no account or device identifiers, local paths, screenshots,
-or raw logs. A success flag or the 15-second development-restoration check cannot
+the `ios-release-upgrade-v4` (streamlined physical upgrade, lifecycle, and crash
+check) or `ios-release-upgrade-v3` schema in `scripts/ios_runtime_acceptance.py`.
+It records the exact candidate, previous and installed builds, measured lifecycle
+intervals (`foreground >= 10s`, `background >= 15s`, `resume >= 1s`,
+`cold_relaunch >= 1s` in v4), process/crash counts, and private evidence digests.
+It must contain no account or device identifiers, local paths, screenshots, or
+raw logs. A success flag or the 15-second development-restoration check cannot
 satisfy this contract. This validator rejects v1/v2 receipts; historical immutable
-tags retain their own unchanged validators and previously valid evidence. The two startup checks include
-`entry_state: "background"` and `foreground_activations: 0` for `cold_background_launch`, and
+tags retain their own unchanged validators and previously valid evidence. The two
+optional v3 startup checks include `entry_state: "background"` and
+`foreground_activations: 0` for `cold_background_launch`, and
 `restore_in_flight: true` for `early_background`, in addition to the common phase
 fields. These attest to the private evidence; they must not be inferred from
 process survival alone. Set `affected_flow.process_state` to the actual observed

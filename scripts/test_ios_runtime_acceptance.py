@@ -80,6 +80,41 @@ def receipt(channel="testflight"):
     return result
 
 
+def receipt_v4(channel="testflight"):
+    phase = {"status": "passed", "observed_seconds": 15, "process_samples": 2,
+             "unexpected_exits": 0, "process_replacements": 0,
+             "process_state": "foreground", "evidence_sha256": "d" * 64}
+    phases = {name: copy.deepcopy(phase) for name in ("foreground", "background", "resume", "cold_relaunch")}
+    phases["background"].update(observed_seconds=20, process_state="background-suspended")
+    phases["resume"]["observed_seconds"] = 5
+    phases["cold_relaunch"]["observed_seconds"] = 5
+    result = {
+        "schema_version": 4, "contract": "ios-release-upgrade-v4", "release": dict(CANDIDATE),
+        "installation": {
+            "channel": channel, "device": "physical-iphone", "previous_build": "10000",
+            "installed_build": CANDIDATE["apple_build"], "storage": "preserved-app-data-and-keychain",
+            "evidence_sha256": "e" * 64,
+        },
+        "checks": phases,
+        "crash_check": {"status": "passed", "unexpected_reports": 0,
+                        "unexpected_exits": 0, "evidence_sha256": "f" * 64},
+    }
+    if channel == acceptance.ADHOC_CHANNEL:
+        result["installation"]["production_adhoc"] = {
+            **{field: "8" * 64 for field in ("authorization_sha256", "preparation_sha256",
+                "installation_sha256", "original_signing_sha256", "profiles_sha256")},
+            "authorization": "explicit-user-direct-install",
+            "code_provenance": "official-tagged-ipa-instructions-unchanged", "signing": "production-adhoc",
+            "push_environment": "production", "debugging": "disabled", "original_ipa": "unchanged",
+            "entitlement_delta": "beta-reports-active-removal-only", "state_policy": "in-place-no-reset-or-restore",
+            "ipa_sha256": CANDIDATE["ipa_sha256"],
+            "bundle_instruction_sha256": {role: "9" * 64 for role in
+                                          ("app", "notification-service", "share-extension")},
+            "testflight_upgrade_claimed": False, "installed_binary_extraction_claimed": False,
+        }
+    return result
+
+
 def exception_receipt():
     value = receipt(acceptance.ADHOC_CHANNEL)
     target = dict(acceptance.EXCEPTION_CANDIDATE)
@@ -426,6 +461,20 @@ class RuntimeAcceptanceTests(unittest.TestCase):
                 result = subprocess.run(command + extra, text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
+
+    def test_v4_streamlined_receipt_accepts_testflight_and_adhoc_and_rejects_tampering(self):
+        for channel in ("testflight", acceptance.ADHOC_CHANNEL):
+            value = receipt_v4(channel)
+            self.assertEqual(self.validate(value), value)
+        bad_phase = receipt_v4(); bad_phase["checks"]["background"]["observed_seconds"] = 14.9
+        with self.assertRaises(acceptance.ValidationError): self.validate(bad_phase)
+        bad_crash = receipt_v4(); bad_crash["crash_check"]["unexpected_reports"] = 1
+        with self.assertRaises(acceptance.ValidationError): self.validate(bad_crash)
+        bad_extra = receipt_v4(); bad_extra["installation"]["device_udid"] = "never-publish"
+        with self.assertRaises(acceptance.ValidationError): self.validate(bad_extra)
+        bad_adhoc = receipt_v4(acceptance.ADHOC_CHANNEL)
+        bad_adhoc["installation"]["production_adhoc"]["ipa_sha256"] = "0" * 64
+        with self.assertRaises(acceptance.ValidationError): self.validate(bad_adhoc)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
-from test_ios_runtime_acceptance import CANDIDATE, exception_receipt, receipt, run_metadata
+from test_ios_runtime_acceptance import CANDIDATE, exception_receipt, receipt, receipt_v4, run_metadata
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +78,7 @@ class RuntimeWorkflowTests(unittest.TestCase):
 
     def test_actual_promotion_step_rejects_wrong_proof_and_verifies_provenance(self):
         script = step("Require exact distributed-build runtime acceptance")
-        for case in ("valid", "valid-adhoc", "wrong-source", "wrong-ipa", "failed-phase", "legacy", "warm-background-only",
+        for case in ("valid", "valid-adhoc", "valid-v4", "valid-v4-adhoc", "wrong-source", "wrong-ipa", "failed-phase", "legacy", "warm-background-only",
                      "startup-crash", "restore-finished-before-background",
                      "adhoc-wrong-ipa", "adhoc-development", "adhoc-reset", "adhoc-no-proof",
                      "adhoc-missing-extension", "adhoc-mislabeled", "cpu-failure", "old-v2",
@@ -133,7 +133,9 @@ class RuntimeWorkflowTests(unittest.TestCase):
                 if case == "pull-request": metadata["event"] = "pull_request"
                 if case == "wrong-run": metadata["id"] = 321
                 if case == "tampered-source": proof["release"]["source_commit"] = POLICY_SHA
-                if "adhoc" in case:
+                if case == "valid-v4": proof = receipt_v4()
+                if case == "valid-v4-adhoc": proof = receipt_v4("authorized-production-adhoc")
+                if "adhoc" in case and case != "valid-v4-adhoc":
                     proof = receipt("authorized-production-adhoc")
                 if case == "adhoc-wrong-ipa": proof["installation"]["production_adhoc"]["ipa_sha256"] = "0" * 64
                 if case == "adhoc-development": proof["installation"]["production_adhoc"]["signing"] = "development"
@@ -198,7 +200,7 @@ class RuntimeWorkflowTests(unittest.TestCase):
                            SOURCE_COMMIT=candidate["source_commit"], IPA_SHA256=candidate["ipa_sha256"],
                            MANIFEST_SHA256=candidate["manifest_sha256"], APPLE_VERSION=candidate["apple_version"],
                            APPLE_BUILD=candidate["apple_build"])
-                valid = case in ("valid", "valid-adhoc", "historic-tag", "valid-cpu-only",
+                valid = case in ("valid", "valid-adhoc", "valid-v4", "valid-v4-adhoc", "historic-tag", "valid-cpu-only",
                                  "documented-exception", "canonical-name-with-title")
                 for target in (("app-store", "testflight-public") if valid else ("app-store",)):
                     with self.subTest(target=target):

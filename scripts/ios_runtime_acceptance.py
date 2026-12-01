@@ -11,6 +11,7 @@ import sys
 
 
 CONTRACT = "ios-release-upgrade-v3"
+CONTRACT_V4 = "ios-release-upgrade-v4"
 WORKFLOW = ".github/workflows/ios-runtime-acceptance.yml"
 WORKFLOW_NAME = "iOS Runtime Acceptance"
 RELEASE_KEYS = {"tag", "source_commit", "ipa_sha256", "manifest_sha256", "apple_version", "apple_build"}
@@ -18,6 +19,8 @@ PHASES = {"foreground": (60, "foreground"), "background": (135, "background-susp
           "resume": (1, "foreground"), "cold_relaunch": (1, "foreground"), "affected_flow": (1, "foreground"),
           "cold_background_launch": (135, "background-suspended"),
           "early_background": (135, "background-suspended")}
+PHASES_V4 = {"foreground": (10, "foreground"), "background": (15, "background-suspended"),
+             "resume": (1, "foreground"), "cold_relaunch": (1, "foreground")}
 PHASE_KEYS = {"status", "observed_seconds", "process_samples", "unexpected_exits",
               "process_replacements", "process_state", "evidence_sha256"}
 STARTUP_PHASE_KEYS = {"cold_background_launch": {"entry_state", "foreground_activations"},
@@ -27,6 +30,8 @@ ADHOC_CHANNEL = "authorized-production-adhoc"
 ADHOC_DIGESTS = {"authorization_sha256", "release_acceptance_sha256", "preparation_sha256",
                  "installation_sha256", "original_signing_sha256", "profiles_sha256",
                  "normal_launch_sha256", "qualification_sha256"}
+ADHOC_DIGESTS_V4 = {"authorization_sha256", "preparation_sha256", "installation_sha256",
+                    "original_signing_sha256", "profiles_sha256"}
 ADHOC_POLICY = {"authorization": "explicit-user-direct-install",
                 "normal_launch_route": "accepted-adhoc-normal-launch",
                 "code_provenance": "official-tagged-ipa-instructions-unchanged",
@@ -34,6 +39,7 @@ ADHOC_POLICY = {"authorization": "explicit-user-direct-install",
                 "debugging": "disabled", "original_ipa": "unchanged",
                 "entitlement_delta": "beta-reports-active-removal-only",
                 "state_policy": "in-place-no-reset-or-restore"}
+ADHOC_POLICY_V4 = {key: value for key, value in ADHOC_POLICY.items() if key != "normal_launch_route"}
 
 
 # One reviewed App Store decision for an immutable, already tested binary.
@@ -98,13 +104,13 @@ def bounded(value, minimum, maximum):
     require(value <= maximum)
 
 
-def validate_adhoc_proof(proof, candidate):
-    exact_object(proof, ADHOC_DIGESTS | set(ADHOC_POLICY) |
+def validate_adhoc_proof(proof, candidate, *, digests=ADHOC_DIGESTS, policy=ADHOC_POLICY):
+    exact_object(proof, digests | set(policy) |
                  {"ipa_sha256", "bundle_instruction_sha256", "testflight_upgrade_claimed",
                   "installed_binary_extraction_claimed"})
-    for field in ADHOC_DIGESTS:
+    for field in digests:
         digest(proof[field])
-    for field, expected in ADHOC_POLICY.items():
+    for field, expected in policy.items():
         require(proof[field] == expected)
     require(proof["ipa_sha256"] == candidate["ipa_sha256"])
     exact_object(proof["bundle_instruction_sha256"], {"app", "notification-service", "share-extension"})
@@ -188,9 +194,57 @@ def validate_candidate(candidate):
     require(matches(candidate["apple_build"], r"[0-9]+") and int(candidate["apple_build"]) > 0)
 
 
+def validate_receipt_v4(receipt, candidate):
+    exact_object(receipt, {"schema_version", "contract", "release", "installation", "checks", "crash_check"})
+    require(type(receipt["schema_version"]) is int and receipt["schema_version"] == 4)
+    require(receipt["contract"] == CONTRACT_V4)
+    exact_object(receipt["release"], RELEASE_KEYS)
+    require(receipt["release"] == candidate)
+    installation = receipt["installation"]
+    require(isinstance(installation, dict))
+    require(installation.get("channel") in ("testflight", ADHOC_CHANNEL))
+    extra = {"production_adhoc"} if installation["channel"] == ADHOC_CHANNEL else set()
+    exact_object(installation, {"channel", "device", "previous_build", "installed_build", "storage",
+                                "evidence_sha256"} | extra)
+    if extra:
+        validate_adhoc_proof(installation["production_adhoc"], candidate,
+                             digests=ADHOC_DIGESTS_V4, policy=ADHOC_POLICY_V4)
+    for field, expected in {"device": "physical-iphone", "installed_build": candidate["apple_build"],
+                            "storage": "preserved-app-data-and-keychain"}.items():
+        require(installation[field] == expected)
+    previous = installation["previous_build"]
+    require(matches(previous, r"[0-9]+"))
+    require(0 < int(previous) < int(candidate["apple_build"]))
+    digest(installation["evidence_sha256"])
+    exact_object(receipt["checks"], PHASES_V4)
+    for name, (minimum, state) in PHASES_V4.items():
+        phase = receipt["checks"][name]
+        exact_object(phase, PHASE_KEYS)
+        require(phase["status"] == "passed" and phase["process_state"] == state)
+        duration(phase["observed_seconds"], minimum)
+        count(phase["process_samples"], minimum=2)
+        count(phase["unexpected_exits"], exact=0)
+        count(phase["process_replacements"], exact=0)
+        digest(phase["evidence_sha256"])
+    crash = receipt["crash_check"]
+    exact_object(crash, {"status", "unexpected_reports", "unexpected_exits", "evidence_sha256"})
+    require(crash["status"] == "passed")
+    count(crash["unexpected_reports"], exact=0)
+    count(crash["unexpected_exits"], exact=0)
+    digest(crash["evidence_sha256"])
+    return {"schema_version": 4, "contract": CONTRACT_V4,
+            "release": {key: candidate[key] for key in sorted(RELEASE_KEYS)},
+            "installation": dict(installation),
+            "checks": {name: dict(receipt["checks"][name]) for name in PHASES_V4},
+            "crash_check": dict(crash)}
+
+
 def validate_receipt(receipt, **candidate):
     """Return only this exact schema; no raw private evidence belongs here."""
     validate_candidate(candidate)
+    require(isinstance(receipt, dict))
+    if type(receipt.get("schema_version")) is int and receipt.get("schema_version") == 4:
+        return validate_receipt_v4(receipt, candidate)
     exact_object(receipt, {"schema_version", "contract", "release", "installation", "checks", "crash_check", "quality"})
     require(type(receipt["schema_version"]) is int and receipt["schema_version"] == 3)
     require(receipt["contract"] == CONTRACT)
