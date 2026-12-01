@@ -11,8 +11,12 @@ struct LookupPermit;
 
 impl LookupPermit {
     fn try_acquire() -> Option<Self> {
+        #[allow(
+            deprecated,
+            reason = "The Linux release toolchain uses Rust 1.93, before Atomic::try_update stabilized."
+        )]
         ACTIVE_LOOKUPS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_CONCURRENT_LOOKUPS).then_some(current + 1)
             })
             .ok()
