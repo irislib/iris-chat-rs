@@ -560,9 +560,7 @@ fn chat_read_sync_merges_device_alias_progress_without_reviving_old_chat() {
     expected
         .seen_messages
         .extend(pair.a.chat_read_states[&alias_id].exact_messages());
-    let devices = AppKeys::new(vec![DeviceEntry::new(peer_device.public_key(), 1)]);
-    pair.a
-        .migrate_verified_device_owner_threads(peer.public_key(), &devices);
+    pair.a.migrate_direct_thread_alias(&alias_id, &owner_id);
     assert!(!pair.a.threads.contains_key(&alias_id));
     assert!(!pair.a.chat_read_states.contains_key(&alias_id));
     assert!(!pair

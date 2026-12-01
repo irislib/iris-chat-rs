@@ -85,6 +85,7 @@ class IrisConnectionService : ConnectionService() {
             // Always enter the activity before acquiring microphone/camera while-in-use permissions.
             private fun openCall() { startActivity(Intent(this@IrisConnectionService, MainActivity::class.java)
                 .setAction("to.iris.chat.ANSWER_CALL").putExtra("callId", call.callId)
+                .putExtra(to.iris.chat.core.AppContainer.EXTRA_CALL_ANSWER_TOKEN, container.internalCallAnswerToken)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)) }
             private fun end(action: String) {
                 container.callRuntime.recordPushProbe("telecom_end_action", call.callId, action)

@@ -62,7 +62,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         package = rust.split("      - name: Verify protocol package\n", 1)[1].split("      - name:", 1)[0]
         self.assertNotIn("        if:", package)
         self.assertIn("cargo package --manifest-path chat-protocol/Cargo.toml --locked", package)
-        self.assertEqual((ROOT / "scripts/test_rust.sh").read_text().count("<<'BATCHED_CPU_RECEIPT'"), 1)
+        self.assertIn("verify_batched_retry_cpu.py", (ROOT / "scripts/test_rust.sh").read_text())
         release = (ROOT / ".github/workflows/release.yml").read_text()
         fast = (ROOT / "scripts/test_fast.sh").read_text()
         self.assertIn("scripts/verify.sh fast", release)
@@ -433,8 +433,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                         for item in changed))
         self.assertIn("scripts/test_release_publish_guard", contract)
         guard = (ROOT / "scripts/test_release_publish_guard").read_text()
-        self.assertIn("unittest discover", guard)
-        self.assertIn("-p 'test_*.py'", guard)
+        self.assertIn("loader.discover", guard)
+        self.assertIn('pattern="test_*.py"', guard)
 
     def test_release_metadata_and_mixed_changes_select_the_required_workflows(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text()

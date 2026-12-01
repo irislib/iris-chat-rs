@@ -58,7 +58,12 @@ host_dynamic_lib() {
     Linux) ext="so" ;;
     *) ext="dylib" ;;
   esac
-  printf '%s/%s/libiris_chat_core.%s\n' "$(target_root)" "$PROFILE" "$ext"
+  printf '%s/debug/libiris_chat_core.%s\n' "$(target_root)" "$ext"
+}
+
+target_dynamic_lib() {
+  local target="$1"
+  printf '%s/%s/%s/libiris_chat_core.dylib\n' "$(macos_rust_target_root)" "$target" "$PROFILE"
 }
 
 target_static_lib() {
@@ -96,28 +101,44 @@ macos_rust_target_root() {
 build_host() {
   (
     cd "$CORE_DIR"
-    if [[ "$PROFILE" == "release" ]]; then
-      cargo build --release --locked
-    else
-      cargo build --locked
-    fi
+    cargo build --lib --locked
   )
 }
 
-run_macos_gen_swift() {
-  local lib_path
-  build_host
-  lib_path="$(host_dynamic_lib)"
-  rm -rf "$IOS_BINDINGS_DIR"
+generate_swift_bindings_from_lib() {
+  local lib_path="$1"
+  local staging_dir
+  staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/iris-macos-bindings.XXXXXX")"
+  trap 'rm -rf "$staging_dir"' RETURN
   mkdir -p "$IOS_BINDINGS_DIR"
   (
     cd "$CORE_DIR"
     cargo run -q --locked --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" -- generate \
       --library "$lib_path" \
       --language swift \
-      --out-dir "$IOS_BINDINGS_DIR" \
+      --out-dir "$staging_dir" \
       --config "$CORE_DIR/uniffi.toml"
   )
+  local file name
+  for file in "$staging_dir"/*; do
+    [[ -f "$file" ]] || continue
+    name="$(basename "$file")"
+    if [[ ! -f "$IOS_BINDINGS_DIR/$name" ]] || ! cmp -s "$file" "$IOS_BINDINGS_DIR/$name"; then
+      cp "$file" "$IOS_BINDINGS_DIR/$name"
+    fi
+  done
+  for file in "$IOS_BINDINGS_DIR"/*; do
+    [[ -f "$file" ]] || continue
+    name="$(basename "$file")"
+    if [[ ! -f "$staging_dir/$name" ]]; then
+      rm -f "$file"
+    fi
+  done
+}
+
+run_macos_gen_swift() {
+  build_host
+  generate_swift_bindings_from_lib "$(host_dynamic_lib)"
 }
 
 run_macos_rust() {
@@ -159,6 +180,10 @@ run_macos_rust() {
           exit 2
           ;;
       esac
+      local cargo_target_args=(--lib)
+      if [[ "${IRIS_MACOS_BUILD_CLI:-0}" == "1" ]]; then
+        cargo_target_args=()
+      fi
       target_rustflags="-C linker=$cc_bin -C link-arg=-target -C link-arg=$arch_target -C link-arg=-mmacosx-version-min=${min_version}"
       if [[ "$PROFILE" == "release" ]]; then
         env \
@@ -179,7 +204,7 @@ run_macos_rust() {
           IRIS_APP_VERSION="${IRIS_APP_VERSION_NAME:-}" \
           IRIS_BUILD_GIT_SHA="${IRIS_BUILD_GIT_SHA:-}" \
           IRIS_BUILD_TIMESTAMP_UTC="${IRIS_BUILD_TIMESTAMP_UTC:-}" \
-          cargo build --release --locked --target "$target"
+          cargo build --release --locked --target "$target" ${cargo_target_args[@]+"${cargo_target_args[@]}"}
       else
         env \
           SDKROOT="$sdkroot" \
@@ -199,7 +224,7 @@ run_macos_rust() {
           IRIS_APP_VERSION="${IRIS_APP_VERSION_NAME:-}" \
           IRIS_BUILD_GIT_SHA="${IRIS_BUILD_GIT_SHA:-}" \
           IRIS_BUILD_TIMESTAMP_UTC="${IRIS_BUILD_TIMESTAMP_UTC:-}" \
-          cargo build --locked --target "$target"
+          cargo build --locked --target "$target" ${cargo_target_args[@]+"${cargo_target_args[@]}"}
       fi
     done
   )
@@ -211,9 +236,19 @@ run_macos_xcframework() {
   local output="$MACOS_FRAMEWORKS_DIR/IrisChatCore.xcframework"
   local header_path
   local modulemap_path
+  local first_target
+  local built_dylib
 
-  run_macos_gen_swift
   run_macos_rust
+  # Reuse the already-compiled macOS cdylib for UniFFI metadata instead of
+  # compiling the Rust core a second time in build_host.
+  first_target="$(printf '%s\n' $TARGETS | head -n 1)"
+  built_dylib="$(target_dynamic_lib "$first_target")"
+  if [[ -f "$built_dylib" ]]; then
+    generate_swift_bindings_from_lib "$built_dylib"
+  else
+    run_macos_gen_swift
+  fi
 
   header_path="$(find "$IOS_BINDINGS_DIR" -maxdepth 1 -name '*.h' | head -n 1)"
   modulemap_path="$(find "$IOS_BINDINGS_DIR" -maxdepth 1 -name '*.modulemap' | head -n 1)"

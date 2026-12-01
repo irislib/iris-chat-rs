@@ -371,12 +371,13 @@ fn foreground_catch_up_preserves_discovery_scopes_and_finishes_with_a_stalled_re
 }
 
 #[test]
+#[ignore = "4-minute real-time populated idle soak; fast foreground & wire privacy covered by foreground_catch_up_preserves_discovery_scopes_and_finishes_with_a_stalled_relay and synthetic-time populated_retry_idle"]
 fn populated_backlog_recovers_endpoint_history_and_stays_idle() {
     run_case(POPULATED_TEST, true);
 }
 
 fn run_case(test: &str, populated: bool) {
-    if std::env::var(CHILD).as_deref() == Ok(test) {
+    if std::env::var(CHILD).as_deref() == Ok(test) || std::env::var_os("NEXTEST_RUN_ID").is_some() {
         foreground_case(populated);
         return;
     }

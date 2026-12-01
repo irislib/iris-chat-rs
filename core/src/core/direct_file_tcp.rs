@@ -19,6 +19,7 @@ use wire::{Control, Reader};
 const PORT: u16 = 39512;
 const MAX_TRANSFERS: usize = 16;
 const IDLE_MS: u64 = 60_000;
+const AWAIT_REQUEST_TIMEOUT_MS: u64 = 10_000;
 const OFFER_MS: u64 = 24 * 60 * 60 * 1000;
 const CHUNK: usize = 32 * 1024;
 
@@ -240,6 +241,7 @@ struct Connection {
     role: Role,
     reader: Reader,
     pending: Option<Pending>,
+    accepted_at: u64,
     last_activity: u64,
     last_progress: u64,
     done_sent: bool,
@@ -252,6 +254,7 @@ impl Connection {
             role,
             reader: Reader::default(),
             pending: None,
+            accepted_at: now,
             last_activity: now,
             last_progress: now,
             done_sent: false,
@@ -347,7 +350,10 @@ async fn run(
                 let _ = tcp.abort(id).await;
                 continue;
             };
-            if peer == local || connections.len() >= MAX_TRANSFERS {
+            let peer_allowed = offers.iter().any(|(offer_id, offer)| {
+                offer.peers.contains(&peer) && permitted(&restrictions, offer_id, peer)
+            });
+            if peer == local || !peer_allowed || connections.len() >= MAX_TRANSFERS {
                 let _ = tcp.abort(id).await;
             } else {
                 connections.insert(
@@ -562,7 +568,10 @@ async fn progress(
     let state = tcp
         .state(id)
         .ok_or_else(|| "File connection closed".to_string())?;
-    if time.saturating_sub(c.last_activity) > IDLE_MS {
+    if time.saturating_sub(c.last_activity) > IDLE_MS
+        || (matches!(c.role, Role::AwaitRequest)
+            && time.saturating_sub(c.accepted_at) > AWAIT_REQUEST_TIMEOUT_MS)
+    {
         return Err("File transfer timed out".into());
     }
     if matches!(state, State::SynSent | State::SynReceived) {
@@ -577,8 +586,16 @@ async fn progress(
         .await
         .map_err(|e| e.to_string())?;
     if !bytes.is_empty() {
-        c.last_activity = time;
-        for packet in c.reader.push(&bytes)? {
+        let max_frame = if matches!(c.role, Role::AwaitRequest) {
+            1024
+        } else {
+            CHUNK + 1
+        };
+        let packets = c.reader.push_bounded(&bytes, max_frame)?;
+        if !packets.is_empty() {
+            c.last_activity = time;
+        }
+        for packet in packets {
             if !handle_packet(packet, c, offers, events, restrictions)? {
                 return Ok(false);
             }

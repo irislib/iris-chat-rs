@@ -155,8 +155,15 @@ final class SingleInstanceCoordinator: NSObject {
     func claimOrNotifyCurrentLaunch() -> Bool {
         var acquiredFds: [Int32] = []
         for lockPath in Self.lockFilePaths(isolatedRunID: isolatedRunID) {
-            let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+            let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
             guard fd >= 0 else {
+                continue
+            }
+            var st = stat()
+            guard fstat(fd, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == getuid() else {
+                close(fd)
                 continue
             }
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
@@ -211,15 +218,26 @@ final class SingleInstanceCoordinator: NSObject {
     private static func lockFilePaths(isolatedRunID: String?) -> [String] {
         if let isolatedRunID, !isolatedRunID.isEmpty {
             let suffix = lockSuffix(isolatedRunID)
-            return ["/tmp/fi.siriusbusiness.irischat.gui.\(getuid()).\(suffix).lock"]
+            let dir = FileManager.default.temporaryDirectory
+            return [dir.appendingPathComponent("fi.siriusbusiness.irischat.gui.\(suffix).lock").path]
         }
-        var paths = ["/tmp/fi.siriusbusiness.irischat.gui.\(getuid()).lock"]
+        var paths: [String] = []
         if let dir = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent("iris-chat", isDirectory: true) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             paths.append(dir.appendingPathComponent("IrisChatMac.lock").path)
+        }
+        if paths.isEmpty {
+            paths.append(
+                FileManager.default.temporaryDirectory
+                    .appendingPathComponent("fi.siriusbusiness.irischat.gui.lock").path
+            )
         }
         return paths
     }

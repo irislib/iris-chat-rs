@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};

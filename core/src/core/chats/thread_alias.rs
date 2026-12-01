@@ -7,27 +7,64 @@ impl AppCore {
         app_keys: &AppKeys,
     ) -> bool {
         let owner_hex = owner.to_hex();
+        let local_owner_hex = self
+            .logged_in
+            .as_ref()
+            .map(|logged_in| logged_in.owner_pubkey.to_hex());
         let mut changed = false;
         for device in app_keys.get_all_devices() {
             let device_hex = device.identity_pubkey.to_hex();
-            if device_hex != owner_hex {
-                changed |= self.migrate_direct_thread_alias(&device_hex, &owner_hex);
+            if device_hex == owner_hex
+                || !self.threads.contains_key(&device_hex)
+                || local_owner_hex.as_deref() == Some(device_hex.as_str())
+                || self.is_known_local_owner_device_pubkey(device.identity_pubkey)
+                || self.app_keys.contains_key(&device_hex)
+            {
+                continue;
             }
+            // Reject unilateral AppKeys device claims when another owner claims
+            // the same key or when the protocol engine already attributes the
+            // device to a different owner.
+            if self.app_keys.iter().any(|(known_owner, known)| {
+                known_owner != &owner_hex
+                    && known
+                        .devices
+                        .iter()
+                        .any(|entry| entry.identity_pubkey_hex == device_hex)
+            }) {
+                continue;
+            }
+            if self
+                .protocol_engine
+                .as_ref()
+                .and_then(|engine| engine.owner_hint_for_device(device.identity_pubkey))
+                .is_some_and(|hint| hint.owner != owner)
+            {
+                continue;
+            }
+            changed |= self.migrate_direct_thread_alias(&device_hex, &owner_hex);
         }
         changed
     }
 
-    fn migrate_direct_thread_alias(&mut self, from_chat_id: &str, to_chat_id: &str) -> bool {
+    pub(in crate::core) fn migrate_direct_thread_alias(
+        &mut self,
+        from_chat_id: &str,
+        to_chat_id: &str,
+    ) -> bool {
         if from_chat_id == to_chat_id || !self.threads.contains_key(from_chat_id) {
             return false;
         }
 
         let from_label = self.owner_display_label(from_chat_id);
         let to_label = self.owner_display_label(to_chat_id);
+        let Some(from_thread) = self.threads.get(from_chat_id) else {
+            return false;
+        };
         // An inactive thread holds only its newest message. Commit the full
         // durable move before removing either live thread or its fingerprints.
         let migrated = match self.app_store.migrate_direct_thread_history(
-            &self.threads[from_chat_id],
+            from_thread,
             self.threads.get(to_chat_id),
             to_chat_id,
             &from_label,

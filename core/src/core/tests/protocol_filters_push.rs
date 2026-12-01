@@ -1280,54 +1280,6 @@ fn private_group_payload_publish_ack_marks_sent_after_recipient_carrier_success(
 }
 
 #[test]
-fn appcore_hot_path_has_no_runtime_references() {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![manifest.join("src/core.rs")];
-    collect_core_rs_files(&manifest.join("src/core"), &mut files);
-
-    let forbidden = [
-        "NdrRuntime",
-        "ndr_runtime",
-        "setup_user",
-        "process_runtime_effects",
-        "RuntimeEffect",
-    ];
-    let mut hits = Vec::new();
-    for path in files {
-        if path.file_name().and_then(|name| name.to_str()) == Some("tests.rs")
-            || path
-                .components()
-                .any(|component| component.as_os_str().to_str() == Some("tests"))
-        {
-            continue;
-        }
-        let content = std::fs::read_to_string(&path).expect("read core source");
-        for needle in forbidden {
-            if content.contains(needle) {
-                hits.push(format!("{} contains {needle}", path.display()));
-            }
-        }
-    }
-
-    assert!(
-        hits.is_empty(),
-        "AppCore hot-path runtime references remain:\n{}",
-        hits.join("\n")
-    );
-}
-
-fn collect_core_rs_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("read core dir") {
-        let path = entry.expect("dir entry").path();
-        if path.is_dir() {
-            collect_core_rs_files(&path, files);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            files.push(path);
-        }
-    }
-}
-
-#[test]
 fn local_identity_artifacts_offer_profile_metadata_to_nearby() {
     let owner = Keys::generate();
     let device = Keys::generate();

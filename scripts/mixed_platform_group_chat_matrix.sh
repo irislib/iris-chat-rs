@@ -413,6 +413,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
       IRIS_DEFAULT_RELAYS="$(local_ios_relay_url)" \
       IRIS_RELAY_SET_ID="$(local_relay_set_id)" \
       IRIS_TRUSTED_TEST_BUILD=true \
+      IRIS_IOS_RUST_TARGETS=aarch64-apple-ios-sim \
       ./scripts/ios-build ios-xcframework
     ./scripts/ios-build ios-xcodeproj
   )

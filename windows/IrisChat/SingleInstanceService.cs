@@ -14,6 +14,8 @@ public sealed class SingleInstanceService : IDisposable
 {
     private const string BaseMutexName = @"Local\IrisChat.Windows";
     private const string BasePipeName = "IrisChat.Windows.Launch";
+    private const int MaxPayloadBytes = 64 * 1024;
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(2);
 
     private readonly Mutex _mutex;
     private readonly string _pipeName;
@@ -63,11 +65,28 @@ public sealed class SingleInstanceService : IDisposable
 
     private static (string MutexName, string PipeName) InstanceNames()
     {
+        var userScope = CurrentUserScopeDigest();
         var testRunId = Environment.GetEnvironmentVariable("IRIS_UI_TEST_RUN_ID")?.Trim();
-        if (string.IsNullOrEmpty(testRunId)) return (BaseMutexName, BasePipeName);
+        if (string.IsNullOrEmpty(testRunId))
+            return (BaseMutexName, $"{BasePipeName}.{userScope}");
 
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(testRunId)))[..16];
-        return ($@"{BaseMutexName}.{digest}", $"{BasePipeName}.{digest}");
+        return ($@"{BaseMutexName}.{digest}", $"{BasePipeName}.{userScope}.{digest}");
+    }
+
+    private static string CurrentUserScopeDigest()
+    {
+        string identity;
+        try
+        {
+            identity = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value
+                ?? $"{Environment.UserDomainName}\\{Environment.UserName}";
+        }
+        catch
+        {
+            identity = $"{Environment.UserDomainName}\\{Environment.UserName}";
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..16];
     }
 
     public static void ForwardToPrimary(string[] args) => SignalPrimary(args, InstanceNames().PipeName);
@@ -78,7 +97,11 @@ public sealed class SingleInstanceService : IDisposable
         {
             try
             {
-                using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out);
+                using var client = new NamedPipeClientStream(
+                    ".",
+                    pipeName,
+                    PipeDirection.Out,
+                    PipeOptions.CurrentUserOnly);
                 client.Connect(300);
                 using var writer = new StreamWriter(client, new UTF8Encoding(false));
                 writer.Write(JsonSerializer.Serialize(args));
@@ -102,16 +125,22 @@ public sealed class SingleInstanceService : IDisposable
                     PipeDirection.In,
                     maxNumberOfServerInstances: 1,
                     PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await server.WaitForConnectionAsync(token);
-                using var reader = new StreamReader(server, Encoding.UTF8);
-                var payload = await reader.ReadToEndAsync(token);
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                readCts.CancelAfter(ReadTimeout);
+                var payload = await ReadBoundedUtf8Async(server, MaxPayloadBytes, readCts.Token);
+                if (payload == null) continue;
                 var args = JsonSerializer.Deserialize<string[]>(payload) ?? [];
                 onLaunchArgs(args);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 break;
+            }
+            catch (OperationCanceledException)
+            {
+                // Individual client read timed out; keep listening for valid launches.
             }
             catch
             {
@@ -121,5 +150,21 @@ public sealed class SingleInstanceService : IDisposable
                 }
             }
         }
+    }
+
+    private static async Task<string?> ReadBoundedUtf8Async(Stream stream, int maxBytes, CancellationToken token)
+    {
+        using var ms = new MemoryStream();
+        var buffer = new byte[4096];
+        var total = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, token);
+            if (read == 0) break;
+            total += read;
+            if (total > maxBytes) return null;
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 }

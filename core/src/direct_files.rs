@@ -37,9 +37,18 @@ pub(crate) fn valid_filename(name: &str) -> bool {
         && name.len() <= 240
         && name != "."
         && name != ".."
-        && !name
-            .chars()
-            .any(|c| c.is_control() || "/\\<>:\"|?*".contains(c))
+        && !name.chars().any(|c| {
+            c.is_control()
+                || "/\\<>:\"|?*".contains(c)
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
 }
 
 pub(crate) fn valid_transfer_id(id: &str) -> bool {

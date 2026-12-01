@@ -47,10 +47,16 @@ impl AppStore {
             "DELETE FROM pending_message_reads WHERE chat_id = ?1 AND created_at_secs <= ?2",
             params![chat_id, deleted_at as i64],
         )?;
-        tx.execute(
+        let deleted_messages = tx.execute(
             "DELETE FROM messages WHERE chat_id = ?1 AND created_at_secs <= ?2",
             params![chat_id, deleted_at as i64],
         )?;
+        if deleted_messages > 0 {
+            let _ = tx.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                [],
+            );
+        }
         if !keep_thread {
             tx.execute(
                 "DELETE FROM message_request_arrivals WHERE chat_id = ?1",

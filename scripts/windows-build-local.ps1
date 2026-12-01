@@ -124,9 +124,9 @@ function Build-Rust {
     Push-Location $Core
     try {
         if ($RustProfile -eq 'release') {
-            Invoke-Checked { cargo build --locked --features desktop-media --target $Target --release } 'cargo build'
+            Invoke-Checked { cargo build --lib --locked --features desktop-media --target $Target --release } 'cargo build'
         } else {
-            Invoke-Checked { cargo build --locked --features desktop-media --target $Target } 'cargo build'
+            Invoke-Checked { cargo build --lib --locked --features desktop-media --target $Target } 'cargo build'
         }
     } finally {
         Pop-Location
@@ -283,7 +283,7 @@ switch ($Command) {
         Import-VisualStudioEnvironment
         Add-ToolPaths
         Push-Location $Core
-        try { Invoke-Checked { cargo test --locked --release --features desktop-media --lib desktop_call -- --nocapture } 'desktop media tests' }
+        try { Invoke-Checked { cargo test --locked --release --features desktop-media --target $Target --lib desktop_call -- --nocapture } 'desktop media tests' }
         finally { Pop-Location }
         Invoke-Checked { dotnet run --project (Join-Path $Root 'windows\CallTests\CallTests.csproj') -c Release -- (Join-Path $Root 'work\call-ui') } 'Windows call UI tests'
     }

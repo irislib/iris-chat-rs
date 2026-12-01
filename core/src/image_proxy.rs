@@ -45,7 +45,15 @@ pub fn proxied_image_url(
     square: bool,
 ) -> String {
     let input = original_src.trim();
-    if input.is_empty() || !preferences.image_proxy_enabled {
+    if input.is_empty() {
+        return String::new();
+    }
+    if !preferences.image_proxy_enabled {
+        if let Ok(source_url) = Url::parse(input) {
+            if is_http_url(&source_url) && is_disallowed_image_host(&source_url, false) {
+                return String::new();
+            }
+        }
         return original_src.to_string();
     }
     if input.starts_with("data:") || input.starts_with("blob:") {
@@ -60,12 +68,15 @@ pub fn proxied_image_url(
     }
 
     let proxy_base = resolved_proxy_url(preferences);
-    let Ok(proxy_url) = Url::parse(&proxy_base) else {
+    let proxy_url_opt = Url::parse(&proxy_base).ok().filter(is_http_url);
+    let allow_loopback_source = proxy_url_opt.as_ref().is_some_and(is_loopback_url);
+    if is_disallowed_image_host(&source_url, allow_loopback_source) {
+        return String::new();
+    }
+
+    let Some(proxy_url) = proxy_url_opt else {
         return proxy_failure_fallback(original_src, preferences);
     };
-    if !is_http_url(&proxy_url) {
-        return proxy_failure_fallback(original_src, preferences);
-    }
     // A string prefix also matches attacker-controlled hosts and userinfo.
     // Only URLs within the configured proxy's origin and path are already proxied.
     let proxy_path = proxy_url.path().trim_end_matches('/');
@@ -165,6 +176,64 @@ fn hex_value(value: u8) -> Option<u8> {
 
 fn is_http_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn is_disallowed_image_host(url: &Url, allow_loopback: bool) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() || lower.ends_with(".local") || lower.ends_with(".internal") {
+                return true;
+            }
+            if lower == "localhost" || lower.ends_with(".localhost") {
+                return !allow_loopback;
+            }
+            false
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            if ip.is_loopback() {
+                return !allow_loopback;
+            }
+            ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                if mapped.is_loopback() {
+                    return !allow_loopback;
+                }
+                return mapped.is_private()
+                    || mapped.is_link_local()
+                    || mapped.is_unspecified()
+                    || mapped.is_broadcast()
+                    || mapped.is_multicast();
+            }
+            if ip.is_loopback() {
+                return !allow_loopback;
+            }
+            ip.is_unspecified()
+                || ip.is_multicast()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        None => true,
+    }
 }
 
 fn normalized_dimension(value: Option<u32>, fallback: Option<u32>) -> Option<u32> {

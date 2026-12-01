@@ -261,7 +261,26 @@ fn mobile_push_subscription_body_json(
     serde_json::to_string(&payload).ok()
 }
 
+pub(in crate::core) fn is_allowed_mobile_push_base_url(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => match url.host() {
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 fn resolve_mobile_push_url(base_url: &str, path: &str) -> Option<String> {
+    if !is_allowed_mobile_push_base_url(base_url) {
+        return None;
+    }
     let mut url = url::Url::parse(base_url.trim()).ok()?;
     let base_path = url.path().trim_end_matches('/');
     let normalized_path = path.trim_start_matches('/');

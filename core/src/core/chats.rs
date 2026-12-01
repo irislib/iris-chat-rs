@@ -4,6 +4,7 @@ mod direct_queue;
 mod group_send;
 mod helpers;
 mod page_merge;
+mod sender_identity;
 mod thread_alias;
 
 use self::direct_queue::is_queued_direct_text_message;
@@ -1192,10 +1193,23 @@ impl AppCore {
             return true;
         }
         if is_group_chat_id(&chat_id) {
-            if !is_outgoing && kind == CHAT_MESSAGE_KIND {
-                if let Some(group_id) =
-                    parse_group_id_from_chat_id(&chat_id).filter(|id| !self.groups.contains_key(id))
-                {
+            if !is_outgoing {
+                let Some(group_id) = parse_group_id_from_chat_id(&chat_id) else {
+                    return true;
+                };
+                if let Some(group) = self.groups.get(&group_id) {
+                    let local_hex = local_owner.to_hex();
+                    let sender_hex = effective_sender_owner.to_hex();
+                    let local_is_member = group.members.iter().any(|m| m.to_string() == local_hex);
+                    let sender_is_member =
+                        group.members.iter().any(|m| m.to_string() == sender_hex);
+                    if !local_is_member || !sender_is_member {
+                        return true;
+                    }
+                } else if kind == CHAT_MESSAGE_KIND {
+                    if !self.should_accept_direct_runtime_message(effective_sender_owner, None) {
+                        return true;
+                    }
                     self.request_missing_group_context(
                         effective_sender_owner,
                         Some(group_id),
@@ -1204,6 +1218,14 @@ impl AppCore {
                     // Keep the authenticated delivery pending until group
                     // metadata arrives, including across an offline restart.
                     return false;
+                } else if kind == RECEIPT_KIND
+                    && self.threads.contains_key(&chat_id)
+                    && self.should_accept_direct_runtime_message(effective_sender_owner, None)
+                {
+                    // Allow direct receipts for an already-existing group thread
+                    // from an accepted peer when group metadata is not loaded.
+                } else {
+                    return true;
                 }
             }
             self.cache_direct_group_preview_carrier(outer_event_id.as_deref());
@@ -1358,121 +1380,6 @@ impl AppCore {
         }
         parse_runtime_rumor(content)
             .is_some_and(|rumor| first_tag_value(rumor.tags.iter(), "l").is_some())
-    }
-
-    fn direct_message_display_sender_owner(
-        &self,
-        sender_owner: PublicKey,
-        sender_device: Option<PublicKey>,
-        conversation_owner: Option<PublicKey>,
-    ) -> PublicKey {
-        let Some(logged_in) = self.logged_in.as_ref() else {
-            return sender_owner;
-        };
-        if let Some(owner) = sender_device
-            .and_then(|device| self.direct_owner_for_known_device_pubkey(device))
-            .or_else(|| self.direct_owner_for_known_device_pubkey(sender_owner))
-        {
-            return owner;
-        }
-        if let Some(conversation_owner) = conversation_owner {
-            if conversation_owner != logged_in.owner_pubkey
-                && (sender_owner == logged_in.owner_pubkey
-                    || self.is_known_local_owner_device_pubkey(sender_owner)
-                    || sender_device
-                        .is_some_and(|device| self.is_known_local_owner_device_pubkey(device)))
-            {
-                return logged_in.owner_pubkey;
-            }
-        }
-        sender_owner
-    }
-
-    pub(super) fn runtime_rumor_pubkey_matches_authenticated_sender(
-        &self,
-        sender_owner: PublicKey,
-        sender_device: Option<PublicKey>,
-        rumor_pubkey: PublicKey,
-    ) -> bool {
-        if rumor_pubkey == sender_owner {
-            return true;
-        }
-        if sender_device.is_some_and(|device| rumor_pubkey == device) {
-            return true;
-        }
-        self.direct_owner_for_known_device_pubkey(rumor_pubkey)
-            .is_some_and(|owner| owner == sender_owner)
-    }
-
-    pub(super) fn should_accept_direct_runtime_message(
-        &mut self,
-        sender_owner: PublicKey,
-        _chat_id: Option<&str>,
-    ) -> bool {
-        let Some(local_owner) = self
-            .logged_in
-            .as_ref()
-            .map(|logged_in| logged_in.owner_pubkey)
-        else {
-            return false;
-        };
-        let sender_hex = sender_owner.to_hex();
-        // Blocked peers are dropped regardless of any other setting,
-        // including self-sync rumors from a linked device that
-        // happens to share a session with the blocked peer. This is
-        // the local-ingest guard; the same blocklist also keeps the
-        // peer out of the nostr + push subscriptions in the first
-        // place, but events can still arrive via mirrored relays.
-        if sender_owner != local_owner && self.is_owner_blocked(&sender_hex) {
-            self.push_debug_log(
-                "runtime_rumor.blocked_sender.skip",
-                format!("sender_owner={sender_hex}"),
-            );
-            return false;
-        }
-        self.direct_request_access(&sender_hex) != message_requests::RequestAccess::Denied
-    }
-
-    fn direct_owner_for_known_device_pubkey(&self, device_pubkey: PublicKey) -> Option<PublicKey> {
-        let device_hex = device_pubkey.to_hex();
-        for known in self.app_keys.values() {
-            if known
-                .devices
-                .iter()
-                .any(|device| device.identity_pubkey_hex == device_hex)
-            {
-                return PublicKey::parse(&known.owner_pubkey_hex).ok();
-            }
-        }
-
-        let hint = self
-            .protocol_engine
-            .as_ref()
-            .and_then(|protocol_engine| protocol_engine.owner_hint_for_device(device_pubkey))?;
-        hint.verified.then_some(hint.owner)
-    }
-
-    fn is_known_local_owner_device_pubkey(&self, device_pubkey: PublicKey) -> bool {
-        let Some(logged_in) = self.logged_in.as_ref() else {
-            return false;
-        };
-        if device_pubkey == logged_in.device_keys.public_key() {
-            return true;
-        }
-        let owner_hex = logged_in.owner_pubkey.to_hex();
-        if self.app_keys.get(&owner_hex).is_some_and(|app_keys| {
-            app_keys
-                .devices
-                .iter()
-                .any(|device| device.identity_pubkey_hex == device_pubkey.to_hex())
-        }) {
-            return true;
-        }
-        self.protocol_engine
-            .as_ref()
-            .is_some_and(|protocol_engine| {
-                protocol_engine.is_known_local_owner_device(device_pubkey)
-            })
     }
 
     #[allow(clippy::too_many_arguments)]

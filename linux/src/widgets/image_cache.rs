@@ -10,6 +10,10 @@ use gtk::glib;
 use gtk::prelude::ObjectExt;
 use iris_chat_core::{image_load_urls, AttachmentDownloadResult, PreferencesSnapshot};
 
+const MAX_HTTP_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CACHED_IMAGES: usize = 160;
+const MAX_CACHED_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+
 static BYTES_CACHE: LazyLock<Mutex<HashMap<String, Vec<u8>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -139,9 +143,11 @@ fn cached_texture(url: &str) -> Option<gdk::Texture> {
 
 fn cache_texture(url: &str, texture: &gdk::Texture) {
     TEXTURES.with(|textures| {
-        textures
-            .borrow_mut()
-            .insert(url.to_string(), texture.clone());
+        let mut map = textures.borrow_mut();
+        if map.len() >= MAX_CACHED_IMAGES && !map.contains_key(url) {
+            map.clear();
+        }
+        map.insert(url.to_string(), texture.clone());
     });
 }
 
@@ -237,8 +243,19 @@ fn load_image_bytes(
         .ok()
         .and_then(|client| client.get(url).send().ok())
         .and_then(|response| response.error_for_status().ok())
-        .and_then(|response| response.bytes().ok())
-        .map(|bytes| bytes.to_vec())
+        .and_then(|response| {
+            use std::io::Read;
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_HTTP_IMAGE_BYTES as u64)
+            {
+                return None;
+            }
+            let mut buf = Vec::new();
+            let mut limited = response.take((MAX_HTTP_IMAGE_BYTES + 1) as u64);
+            limited.read_to_end(&mut buf).ok()?;
+            (buf.len() <= MAX_HTTP_IMAGE_BYTES).then_some(buf)
+        })
 }
 
 fn complete_fetch(url_for_main: String, generation: u64, bytes: Option<Vec<u8>>) {
@@ -248,10 +265,16 @@ fn complete_fetch(url_for_main: String, generation: u64, bytes: Option<Vec<u8>>)
         return;
     }
     if let Some(bytes) = &bytes {
-        BYTES_CACHE
-            .lock()
-            .unwrap()
-            .insert(url_for_main.clone(), bytes.clone());
+        if bytes.len() <= MAX_CACHED_TOTAL_BYTES {
+            let mut cache = BYTES_CACHE.lock().unwrap();
+            let current_bytes: usize = cache.values().map(Vec::len).sum();
+            if cache.len() >= MAX_CACHED_IMAGES
+                || current_bytes.saturating_add(bytes.len()) > MAX_CACHED_TOTAL_BYTES
+            {
+                cache.clear();
+            }
+            cache.insert(url_for_main.clone(), bytes.clone());
+        }
     }
     IN_FLIGHT.lock().unwrap().remove(&url_for_main);
     let callbacks = WAITERS.with(|waiters| {

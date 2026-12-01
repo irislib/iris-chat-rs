@@ -212,7 +212,7 @@ build_linux_docker() {
     -e IRIS_APP_VERSION_CODE \
     -e IRIS_BUILD_GIT_SHA \
     -e IRIS_BUILD_TIMESTAMP_UTC \
-    -e IRIS_CLI_LINUX_BUILD_JOBS="${IRIS_CLI_LINUX_BUILD_JOBS:-2}" \
+    -e IRIS_CLI_LINUX_BUILD_JOBS="${IRIS_CLI_LINUX_BUILD_JOBS:-}" \
     --entrypoint /bin/bash \
     "$image" -c '
       set -Eeuo pipefail
@@ -223,7 +223,11 @@ build_linux_docker() {
         exit 1
       }
       bash ../linux/scripts/pinned-apt.sh debian cmake libclang-dev libdbus-1-dev pkg-config
-      cargo build --release --bin iris --locked --jobs "$IRIS_CLI_LINUX_BUILD_JOBS"
+      job_args=()
+      if [[ -n "${IRIS_CLI_LINUX_BUILD_JOBS:-}" ]]; then
+        job_args=(--jobs "$IRIS_CLI_LINUX_BUILD_JOBS")
+      fi
+      cargo build --release --bin iris --locked "${job_args[@]}"
     '
   package_target "$target" "$target_dir/release/iris"
 }

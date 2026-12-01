@@ -218,16 +218,22 @@ impl TestRelay {
                             let Ok((stream, _)) = accept_result else {
                                 break;
                             };
-                            let websocket = match accept_async(stream).await {
-                                Ok(websocket) => websocket,
-                                Err(error) => {
-                                    eprintln!("Ignoring failed test relay websocket handshake: {error}");
-                                    continue;
-                                }
-                            };
                             let state = state.clone();
                             let client_id = next_client_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             tokio::spawn(async move {
+                                let websocket = match tokio::time::timeout(
+                                    StdDuration::from_secs(10),
+                                    accept_async(stream),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(websocket)) => websocket,
+                                    Ok(Err(error)) => {
+                                        eprintln!("Ignoring failed test relay websocket handshake: {error}");
+                                        return;
+                                    }
+                                    Err(_) => return,
+                                };
                                 handle_connection(client_id, websocket, state).await;
                             });
                         }
@@ -339,16 +345,23 @@ pub fn run_forever(bind_addr: &str) -> Result<()> {
                 .accept()
                 .await
                 .with_context(|| format!("accept relay client on {bind_addr}"))?;
-            let websocket = match accept_async(stream).await {
-                Ok(websocket) => websocket,
-                Err(error) => {
-                    eprintln!("Ignoring failed websocket handshake on {bind_addr}: {error}");
-                    continue;
-                }
-            };
             let state = state.clone();
+            let bind_addr_for_task = bind_addr.clone();
             let client_id = next_client_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
+                let websocket =
+                    match tokio::time::timeout(StdDuration::from_secs(10), accept_async(stream))
+                        .await
+                    {
+                        Ok(Ok(websocket)) => websocket,
+                        Ok(Err(error)) => {
+                            eprintln!(
+                            "Ignoring failed websocket handshake on {bind_addr_for_task}: {error}"
+                        );
+                            return;
+                        }
+                        Err(_) => return,
+                    };
                 handle_connection(client_id, websocket, state).await;
             });
         }

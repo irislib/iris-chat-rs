@@ -5,9 +5,10 @@ pub(super) fn download_asset(url: &str, destination: &Path) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let output = curl_command(UPDATE_DOWNLOAD_TIMEOUT_SECS)
+    let output = curl_command(url, UPDATE_DOWNLOAD_TIMEOUT_SECS)?
         .arg("-o")
         .arg(destination)
+        .arg("--")
         .arg(url)
         .output()
         .with_context(|| format!("failed to run curl for {url}"))?;
@@ -20,7 +21,19 @@ pub(super) fn download_asset(url: &str, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn curl_command(max_time: &str) -> Command {
+pub(super) fn curl_command(url: &str, max_time: &str) -> Result<Command> {
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid update URL: {url}"))?;
+    let allow_loopback_http = parsed.scheme() == "http"
+        && match parsed.host() {
+            Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+    anyhow::ensure!(
+        parsed.scheme() == "https" || allow_loopback_http,
+        "update URL must use https://"
+    );
     let mut command = Command::new("curl");
     command.args([
         "-fsSL",
@@ -31,7 +44,12 @@ pub(super) fn curl_command(max_time: &str) -> Command {
         "-H",
     ]);
     command.arg(format!("User-Agent: {UPDATE_USER_AGENT}"));
-    command
+    if parsed.scheme() == "https" {
+        command.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    } else {
+        command.args(["--proto", "=http", "--proto-redir", "=http"]);
+    }
+    Ok(command)
 }
 
 pub(super) fn selected_download_path(

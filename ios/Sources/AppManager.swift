@@ -254,15 +254,36 @@ final class FileAccountSecretStore: AccountSecretStore, PendingDeviceLinkSecretS
             return
         }
         do {
+            let parent = url.deletingLastPathComponent()
             try fileManager.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
+                at: parent,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
             )
-            try data.write(to: url, options: .atomic)
-            try? fileManager.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: url.path
-            )
+            let tempURL = parent.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+            let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR)
+            guard fd >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let writeOk: Bool = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return true }
+                var written = 0
+                while written < data.count {
+                    let n = write(fd, base.advanced(by: written), data.count - written)
+                    if n <= 0 { return false }
+                    written += n
+                }
+                return fsync(fd) == 0
+            }
+            close(fd)
+            guard writeOk else {
+                try? fileManager.removeItem(at: tempURL)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if rename(tempURL.path, url.path) != 0 {
+                try? fileManager.removeItem(at: tempURL)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
         } catch {
             NSLog("Iris Chat file secret save failed: %@", "\(error)")
         }

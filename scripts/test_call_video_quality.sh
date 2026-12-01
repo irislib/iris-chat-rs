@@ -51,6 +51,6 @@ SWIFT
     "$BUILD_DIR/call-video-quality"
 fi
 if [[ "$MODE" != codec ]]; then
-    cargo test --manifest-path "$ROOT/core/Cargo.toml" --locked --lib \
+    IRIS_CALL_QUALITY_SECS=6 cargo test --manifest-path "$ROOT/core/Cargo.toml" --locked --lib \
         calls_sustained_video_quality_over_local_fips_udp -- --nocapture
 fi

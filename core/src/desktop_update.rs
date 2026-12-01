@@ -494,9 +494,10 @@ fn download_asset(
     emit(DownloadEvent::Started {
         content_length: None,
     });
-    let output = curl_command(UPDATE_DOWNLOAD_TIMEOUT_SECS)
+    let output = curl_command(url, UPDATE_DOWNLOAD_TIMEOUT_SECS)?
         .arg("-o")
         .arg(destination)
+        .arg("--")
         .arg(url)
         .output()
         .with_context(|| format!("failed to run curl for {url}"))?;
@@ -554,7 +555,8 @@ fn read_url(url: &str, max_time: &str) -> Result<Vec<u8>> {
     if let Some(path) = local_file_url_path(url)? {
         return fs::read(&path).with_context(|| format!("failed to read {}", path.display()));
     }
-    let output = curl_command(max_time)
+    let output = curl_command(url, max_time)?
+        .arg("--")
         .arg(url)
         .output()
         .with_context(|| format!("failed to run curl for {url}"))?;
@@ -579,7 +581,19 @@ fn local_file_url_path(value: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn curl_command(max_time: &str) -> Command {
+fn curl_command(url: &str, max_time: &str) -> Result<Command> {
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid update URL: {url}"))?;
+    let allow_loopback_http = parsed.scheme() == "http"
+        && match parsed.host() {
+            Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+    anyhow::ensure!(
+        parsed.scheme() == "https" || allow_loopback_http,
+        "update URL must use https://"
+    );
     let mut command = Command::new("curl");
     command.args([
         "-fsSL",
@@ -590,7 +604,12 @@ fn curl_command(max_time: &str) -> Command {
         "-H",
     ]);
     command.arg(format!("User-Agent: {UPDATE_USER_AGENT}"));
-    command
+    if parsed.scheme() == "https" {
+        command.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    } else {
+        command.args(["--proto", "=http", "--proto-redir", "=http"]);
+    }
+    Ok(command)
 }
 
 fn selected_download_path(

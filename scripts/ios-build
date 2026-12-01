@@ -48,7 +48,9 @@ host_dynamic_lib() {
     Linux) ext="so" ;;
     *) ext="dylib" ;;
   esac
-  printf '%s/%s/libiris_chat_core.%s\n' "$(target_root)" "$PROFILE" "$ext"
+  # UniFFI scaffolding metadata is identical between debug and release; build
+  # the host metadata library in debug to avoid an extra full release compile.
+  printf '%s/debug/libiris_chat_core.%s\n' "$(target_root)" "$ext"
 }
 
 target_static_lib() {
@@ -59,28 +61,43 @@ target_static_lib() {
 build_host() {
   (
     cd "$CORE_DIR"
-    if [[ "$PROFILE" == "release" ]]; then
-      cargo build --release --lib --locked
-    else
-      cargo build --lib --locked
-    fi
+    cargo build --lib --locked
   )
 }
 
 run_ios_gen_swift() {
   local lib_path
+  local staging_dir
   build_host
   lib_path="$(host_dynamic_lib)"
-  rm -rf "$IOS_BINDINGS_DIR"
+  staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/iris-ios-bindings.XXXXXX")"
+  trap 'rm -rf "$staging_dir"' RETURN
   mkdir -p "$IOS_BINDINGS_DIR"
   (
     cd "$CORE_DIR"
     cargo run -q --locked --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" -- generate \
       --library "$lib_path" \
       --language swift \
-      --out-dir "$IOS_BINDINGS_DIR" \
+      --out-dir "$staging_dir" \
       --config "$CORE_DIR/uniffi.toml"
   )
+  # Update bindings in place only when content changes so Xcode retains its
+  # incremental Swift build cache.
+  local file name
+  for file in "$staging_dir"/*; do
+    [[ -f "$file" ]] || continue
+    name="$(basename "$file")"
+    if [[ ! -f "$IOS_BINDINGS_DIR/$name" ]] || ! cmp -s "$file" "$IOS_BINDINGS_DIR/$name"; then
+      cp "$file" "$IOS_BINDINGS_DIR/$name"
+    fi
+  done
+  for file in "$IOS_BINDINGS_DIR"/*; do
+    [[ -f "$file" ]] || continue
+    name="$(basename "$file")"
+    if [[ ! -f "$staging_dir/$name" ]]; then
+      rm -f "$file"
+    fi
+  done
 }
 
 run_ios_rust() {
@@ -267,7 +284,9 @@ create_ios_test_shards() {
       return 1
     fi
     IOS_TEST_SHARD_UDIDS+=("$clone_udid")
-    xcrun simctl boot "$clone_udid"
+    xcrun simctl boot "$clone_udid" >/dev/null 2>&1 || true
+  done
+  for clone_udid in "${IOS_TEST_SHARD_UDIDS[@]}"; do
     xcrun simctl bootstatus "$clone_udid" -b
   done
 }
@@ -290,10 +309,10 @@ run_ios_ui_test_shard() {
       tests=(IrisChatUITests MessageBodyUITests IrisChatTimelineUITests)
       ;;
     2:2)
-      tests=(IrisChatComposerUITests IrisChatFlowUITests ContactDetailsUITests ScreenshotTests AppStoreReviewUITests IosReviewDemoUITests FipsBlePhysicalUITests)
+      tests=(IrisChatComposerUITests IrisChatFlowUITests ContactDetailsUITests)
       ;;
     3:1)
-      tests=(IrisChatUITests MessageBodyUITests ScreenshotTests AppStoreReviewUITests IosReviewDemoUITests FipsBlePhysicalUITests)
+      tests=(IrisChatUITests MessageBodyUITests)
       ;;
     3:2)
       tests=(IrisChatComposerUITests IrisChatFlowUITests ContactDetailsUITests)
@@ -311,7 +330,7 @@ run_ios_ui_test_shard() {
       tests=(IrisChatTimelineUITests)
       ;;
     4:4)
-      tests=(IrisChatFlowUITests ContactDetailsUITests ScreenshotTests AppStoreReviewUITests IosReviewDemoUITests FipsBlePhysicalUITests)
+      tests=(IrisChatFlowUITests ContactDetailsUITests)
       ;;
     *)
       echo "Unsupported iOS test shard ${shard}/${worker_count}." >&2

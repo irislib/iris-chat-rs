@@ -430,6 +430,21 @@ fn decrypt_mobile_push_notification_inner(
         [name, value, ..] if name == "l" && !value.is_empty() => Some(value.clone()),
         _ => None,
     });
+    let mut group_membership_verified = false;
+    if let Some(id) = group_id.as_deref() {
+        if sender_owner != owner_pubkey {
+            match lookup_group_membership(
+                &data_dir,
+                id,
+                &owner_pubkey.to_hex(),
+                &sender_owner.to_hex(),
+            ) {
+                GroupMembershipLookup::Allowed => group_membership_verified = true,
+                GroupMembershipLookup::Denied => return suppressed_resolution(),
+                GroupMembershipLookup::UnknownGroup => {}
+            }
+        }
+    }
 
     decrypted_mobile_push_resolution(
         payload_object,
@@ -437,6 +452,7 @@ fn decrypt_mobile_push_notification_inner(
         sender_owner,
         owner_pubkey,
         group_id,
+        group_membership_verified,
         rumor.kind as u64,
         rumor.content,
         inner_json,
@@ -490,6 +506,7 @@ fn authenticated_group_mobile_push_resolution(
         sender,
         local_owner,
         Some(message.group_id),
+        true,
         rumor.kind as u64,
         rumor.content,
         inner_json,
@@ -514,6 +531,7 @@ fn decrypted_mobile_push_resolution(
     sender_owner: nostr::PublicKey,
     local_owner: nostr::PublicKey,
     group_id: Option<String>,
+    group_membership_verified: bool,
     inner_kind: u64,
     inner_content: String,
     inner_json: String,
@@ -542,7 +560,7 @@ fn decrypted_mobile_push_resolution(
         return read_state::dismissed_resolution();
     }
     if inner_kind == MOBILE_PUSH_CHAT_MESSAGE_KIND
-        && group_id.is_none()
+        && !group_membership_verified
         && sender_owner != local_owner
         && !request_policy::allows_in_data_dir(
             data_dir,
@@ -1051,6 +1069,49 @@ fn lookup_group_name(data_dir: &str, group_id: &str) -> Option<String> {
         .ok()?;
     let trimmed = name.trim().to_string();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+enum GroupMembershipLookup {
+    Allowed,
+    Denied,
+    UnknownGroup,
+}
+
+fn lookup_group_membership(
+    data_dir: &str,
+    group_id: &str,
+    local_owner_hex: &str,
+    sender_owner_hex: &str,
+) -> GroupMembershipLookup {
+    let Some(conn) = open_lookup_connection(data_dir) else {
+        return GroupMembershipLookup::UnknownGroup;
+    };
+    let group_json: Option<String> = conn
+        .query_row(
+            "SELECT group_json FROM groups WHERE group_id = ?1",
+            [group_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    let Some(group_json) = group_json else {
+        return GroupMembershipLookup::UnknownGroup;
+    };
+    let Ok(group) = serde_json::from_str::<GroupSnapshot>(&group_json) else {
+        return GroupMembershipLookup::Denied;
+    };
+    let local_member = group
+        .members
+        .iter()
+        .any(|member| member.to_string() == local_owner_hex);
+    let sender_member = group
+        .members
+        .iter()
+        .any(|member| member.to_string() == sender_owner_hex);
+    if local_member && sender_member {
+        GroupMembershipLookup::Allowed
+    } else {
+        GroupMembershipLookup::Denied
+    }
 }
 
 pub(crate) fn resolve_mobile_push_notification(

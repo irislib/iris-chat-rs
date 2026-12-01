@@ -24,13 +24,37 @@ public static class PlatformClipboard
 
 public static class PlatformDocumentOpener
 {
+    private static readonly System.Collections.Generic.HashSet<string> DangerousOpenExtensions =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".bat", ".cmd", ".com", ".pif", ".scr", ".msi", ".msp", ".mst",
+            ".lnk", ".url", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1",
+            ".psm1", ".psd1", ".hta", ".reg", ".inf", ".cpl", ".msc", ".jar",
+            ".appref-ms", ".iso", ".img", ".vhd", ".vhdx", ".chm", ".scf", ".shs",
+            ".application", ".gadget", ".dll", ".ocx", ".terminal", ".command",
+        };
+
     public static bool Open(string path)
     {
         try
         {
+            var fullPath = Path.GetFullPath(path);
+            var ext = Path.GetExtension(fullPath);
+            if (!string.IsNullOrEmpty(ext) && DangerousOpenExtensions.Contains(ext))
+            {
+                // Never directly execute received executable/script/shortcut files;
+                // reveal them in File Explorer so the user decides explicitly.
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"/select,\"{fullPath.Replace("\"", string.Empty)}\"",
+                    UseShellExecute = false,
+                });
+                return true;
+            }
             Process.Start(new ProcessStartInfo
             {
-                FileName = path,
+                FileName = fullPath,
                 UseShellExecute = true,
             });
             return true;

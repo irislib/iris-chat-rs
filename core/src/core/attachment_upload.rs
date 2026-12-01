@@ -472,7 +472,12 @@ async fn upload_files_locally(
     let mut uploaded = Vec::with_capacity(attachments.len());
     for attachment in attachments {
         let session = store.begin(progress.clone())?;
-        let nhash = upload_file_to_store(&attachment.file_path, session.clone()).await?;
+        let nhash = upload_file_to_store_with_hint(
+            &attachment.file_path,
+            Some(attachment.filename.as_str()),
+            session.clone(),
+        )
+        .await?;
         staged.push((session, nhash.clone()));
         uploaded.push((nhash, attachment.filename.clone()));
     }
@@ -530,6 +535,14 @@ async fn upload_file_to_store<S: Store + 'static>(
     path: &Path,
     store: Arc<S>,
 ) -> anyhow::Result<String> {
+    upload_file_to_store_with_hint(path, None, store).await
+}
+
+async fn upload_file_to_store_with_hint<S: Store + 'static>(
+    path: &Path,
+    filename_hint: Option<&str>,
+    store: Arc<S>,
+) -> anyhow::Result<String> {
     let tree = HashTree::new(HashTreeConfig {
         encrypted: true,
         ..HashTreeConfig::new(store)
@@ -544,9 +557,20 @@ async fn upload_file_to_store<S: Store + 'static>(
     let mut prefix = Vec::with_capacity(32);
     (&mut file).take(32).read_to_end(&mut prefix).await?;
     file.rewind().await?;
-    let format = photo_metadata::detect(&prefix, path).map_err(anyhow::Error::msg)?;
-    let is_video =
-        format.is_none() && video_metadata::detect(&prefix, path).map_err(anyhow::Error::msg)?;
+    let hint_path = filename_hint.map(Path::new);
+    let format = match photo_metadata::detect(&prefix, path).map_err(anyhow::Error::msg)? {
+        Some(detected) => Some(detected),
+        None => match hint_path {
+            Some(hint) => photo_metadata::detect(&prefix, hint).map_err(anyhow::Error::msg)?,
+            None => None,
+        },
+    };
+    let is_video = format.is_none()
+        && (video_metadata::detect(&prefix, path).map_err(anyhow::Error::msg)?
+            || match hint_path {
+                Some(hint) => video_metadata::detect(&prefix, hint).map_err(anyhow::Error::msg)?,
+                None => false,
+            });
     let mut cleaner = None;
     let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if format.is_some() || is_video {
         // Parse fully before any bytes reach the store, then stream the cleaned
@@ -667,8 +691,17 @@ async fn download_hashtree_attachment_base64_with_limit(
     // Capture one account before starting HTTP; a later account switch must
     // neither replace its cache nor supply a different account's peer route.
     let local = current_local_store();
-    let fallback = blossom_read_store_with_local(local.clone())?;
-    let bytes = readiness::read(&cid, local, fallback, max_bytes, Duration::from_secs(8)).await?;
+    let effective_limit = max_bytes.min(MAX_ATTACHMENT_BYTES);
+    let fallback =
+        blossom_read_store_with_local_and_limit(local.clone(), effective_limit.saturating_add(64))?;
+    let bytes = readiness::read(
+        &cid,
+        local,
+        fallback,
+        effective_limit,
+        Duration::from_secs(8),
+    )
+    .await?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
@@ -686,8 +719,16 @@ async fn read_hashtree_attachment<S: Store + 'static>(
     Ok(bytes)
 }
 
+#[allow(dead_code)]
 fn blossom_read_store_with_local(
     local: Option<Arc<AttachmentChunkStore>>,
+) -> anyhow::Result<Arc<UploadingBlossomStore>> {
+    blossom_read_store_with_local_and_limit(local, MAX_ATTACHMENT_BYTES + 64)
+}
+
+fn blossom_read_store_with_local_and_limit(
+    local: Option<Arc<AttachmentChunkStore>>,
+    max_blob_bytes: u64,
 ) -> anyhow::Result<Arc<UploadingBlossomStore>> {
     let (read_servers, write_servers) = blossom_servers_from_config();
     Ok(Arc::new(
@@ -697,7 +738,8 @@ fn blossom_read_store_with_local(
             Vec::new(),
             None,
         )?
-        .with_local(local),
+        .with_local(local)
+        .with_max_blob_bytes(max_blob_bytes),
     ))
 }
 
@@ -785,6 +827,7 @@ struct UploadingBlossomStore {
     uploaded: AsyncRwLock<HashSet<String>>,
     progress: Option<Arc<AtomicU64>>,
     local: Option<Arc<AttachmentChunkStore>>,
+    max_blob_bytes: u64,
 }
 
 impl UploadingBlossomStore {
@@ -801,15 +844,22 @@ impl UploadingBlossomStore {
             client,
             download_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             uploaded: AsyncRwLock::new(HashSet::new()),
             progress,
             local: None,
+            max_blob_bytes: MAX_ATTACHMENT_BYTES + 64,
         })
     }
 
     fn with_local(mut self, local: Option<Arc<AttachmentChunkStore>>) -> Self {
         self.local = local;
+        self
+    }
+
+    fn with_max_blob_bytes(mut self, max_blob_bytes: u64) -> Self {
+        self.max_blob_bytes = max_blob_bytes.min(MAX_ATTACHMENT_BYTES + 64);
         self
     }
 }
@@ -867,13 +917,9 @@ impl Store for UploadingBlossomStore {
         // Bound the HTTP body as well as the assembled tree. A single oversized
         // blob or a server that omits Content-Length must not fill memory first.
         for server in self.client.read_servers() {
-            if let Ok(Some(data)) = download_attachment_blob(
-                &self.download_client,
-                server,
-                &key,
-                MAX_ATTACHMENT_BYTES + 64,
-            )
-            .await
+            if let Ok(Some(data)) =
+                download_attachment_blob(&self.download_client, server, &key, self.max_blob_bytes)
+                    .await
             {
                 if let Some(local) = &self.local {
                     let _ = local.put(*hash, data.clone()).await;
@@ -910,72 +956,6 @@ impl Store for UploadingBlossomStore {
         let mut uploaded = self.uploaded.write().await;
         removed |= uploaded.remove(&key);
         Ok(removed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_filename_uses_input_basename_then_path_fallback() {
-        assert_eq!(
-            display_filename("nested/photo.png", Path::new("/tmp/source.bin")),
-            "photo.png"
-        );
-        assert_eq!(
-            display_filename("", Path::new("/tmp/source.bin")),
-            "source.bin"
-        );
-        assert_eq!(display_filename("", Path::new("/")), "attachment");
-    }
-
-    #[test]
-    fn prepares_multiple_outgoing_attachments() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let first = dir.path().join("first.bin");
-        let second = dir.path().join("second.bin");
-        fs::write(&first, b"one").expect("write first");
-        fs::write(&second, b"two").expect("write second");
-
-        let prepared = prepare_outgoing_attachments(&[
-            OutgoingAttachment {
-                file_path: first.to_string_lossy().to_string(),
-                filename: "nested/photo.png".to_string(),
-            },
-            OutgoingAttachment {
-                file_path: second.to_string_lossy().to_string(),
-                filename: String::new(),
-            },
-        ])
-        .expect("prepared");
-
-        assert_eq!(prepared.len(), 2);
-        assert_eq!(prepared[0].filename, "photo.png");
-        assert_eq!(prepared[0].size_bytes, 3);
-        assert_eq!(prepared[1].filename, "second.bin");
-        assert_eq!(prepared[1].size_bytes, 3);
-    }
-
-    #[test]
-    fn outgoing_attachments_obey_the_download_size_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("large.bin");
-        let file = fs::File::create(&path).unwrap();
-        let attachment = OutgoingAttachment {
-            file_path: path.to_string_lossy().into_owned(),
-            filename: String::new(),
-        };
-
-        file.set_len(MAX_ATTACHMENT_BYTES).unwrap();
-        let prepared = prepare_outgoing_attachments(std::slice::from_ref(&attachment)).unwrap();
-        assert_eq!(prepared[0].size_bytes, MAX_ATTACHMENT_BYTES);
-
-        file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
-        assert_eq!(
-            prepare_outgoing_attachments(&[attachment]).unwrap_err(),
-            "Attachment is too large (64 MB maximum)."
-        );
     }
 }
 

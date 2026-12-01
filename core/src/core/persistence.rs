@@ -77,6 +77,14 @@ impl AppCore {
         if debug_path.exists() {
             let _ = fs::remove_file(debug_path);
         }
+        let recent_peers_path = self.data_dir.join("fips-recent-peers.json");
+        if recent_peers_path.exists() {
+            let _ = fs::remove_file(recent_peers_path);
+        }
+        let direct_files_dir = self.data_dir.join("direct-files");
+        if direct_files_dir.exists() {
+            let _ = fs::remove_dir_all(direct_files_dir);
+        }
     }
 
     pub(super) fn persist_debug_snapshot_best_effort(&mut self) {

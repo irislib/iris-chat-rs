@@ -8,6 +8,16 @@ fn private_block_mobile_push_uses_committed_open_interval_before_preferences_sav
     let target = peer.public_key().to_hex();
     let (mut core, _, dir) = logged_in_test_core_with_updates("block-push-atomic", &owner, &device);
     core.app_store.bind_account(owner.public_key()).unwrap();
+    let shared = test_group_snapshot(
+        "shared",
+        "Shared",
+        peer.public_key(),
+        vec![owner.public_key(), peer.public_key()],
+        vec![peer.public_key()],
+        1,
+    );
+    core.apply_group_roster_snapshot(shared, 200);
+    core.persist_best_effort_inner();
     let invite = core
         .protocol_engine
         .as_ref()
@@ -54,7 +64,8 @@ fn private_block_mobile_push_uses_committed_open_interval_before_preferences_sav
     };
     let before = resolve();
     assert!(before.should_show, "positive cached preview: {before:?}");
-    assert_eq!(before.body, "older shared context");
+    assert_eq!(before.title, "Shared");
+    assert!(before.body.ends_with("older shared context"));
     // Fail only the later preference write. The production signed-event and
     // normalized-interval transaction must already be durable at this boundary.
     let shared = core.app_store.shared();
@@ -99,5 +110,6 @@ fn private_block_mobile_push_uses_committed_open_interval_before_preferences_sav
         after.should_show,
         "closed intervals retain earlier group context"
     );
-    assert_eq!(after.body, "older shared context");
+    assert_eq!(after.title, "Shared");
+    assert!(after.body.ends_with("older shared context"));
 }

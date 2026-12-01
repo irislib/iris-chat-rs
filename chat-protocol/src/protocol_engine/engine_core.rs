@@ -321,6 +321,13 @@ impl ProtocolEngine {
                     continue;
                 }
                 if user.owner_pubkey != provisional_owner {
+                    let device_bound_to_owner = record.claimed_owner_pubkey
+                        == Some(user.owner_pubkey)
+                        || record.active_session.is_some()
+                        || !record.inactive_sessions.is_empty();
+                    if !device_bound_to_owner {
+                        continue;
+                    }
                     if self.verified_app_keys_owners.contains(&user.owner_pubkey)
                         && user.roster.as_ref().is_some_and(|roster| {
                             roster.get_device(&record.device_pubkey).is_some()

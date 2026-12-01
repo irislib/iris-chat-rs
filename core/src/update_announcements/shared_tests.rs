@@ -6,7 +6,10 @@ use nostr_pubsub::InMemoryEventBus;
 #[test]
 fn shared_message_servers_work_without_peer_observations() {
     const CHILD: &str = "IRIS_TEST_SHARED_UPDATE_SERVERS_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if std::env::var_os(CHILD).is_none()
+        && !(std::env::var_os("NEXTEST_RUN_ID").is_some()
+            && std::env::var_os("IRIS_UPDATE_HTREE_REF").is_none())
+    {
         // Exercise the app's registered provider path without another core
         // instance in this parallel test process replacing its registration.
         let result = std::process::Command::new(std::env::current_exe().unwrap())

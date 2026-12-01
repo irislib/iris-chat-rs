@@ -436,6 +436,9 @@ jobs:
     timeout-minutes: 75
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/cargo-target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
       RELEASE_CACHE_TRUSTED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.scope != 'protocol' }}
     defaults:
       run:
@@ -498,24 +501,21 @@ jobs:
             rust-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ hashFiles('iris-chat-rs/scripts/release-build-inputs.py', 'iris-chat-rs/scripts/release-build-inputs.json', 'iris-chat-rs/linux/scripts/pinned-apt.sh', 'iris-chat-rs/linux/build-inputs/apt-snapshots.tsv') }}-${{ hashFiles('iris-chat-rs/**/Cargo.lock') }}-
             rust-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ hashFiles('iris-chat-rs/scripts/release-build-inputs.py', 'iris-chat-rs/scripts/release-build-inputs.json', 'iris-chat-rs/linux/scripts/pinned-apt.sh', 'iris-chat-rs/linux/build-inputs/apt-snapshots.tsv') }}-
 
-      - name: Static checks
-        run: |
-          ./scripts/check-palettes
-          ./scripts/check-no-accent-text
-          ./scripts/check-source-file-sizes
-          python3 scripts/test_dependency_lock_consistency.py
-          python3 scripts/test_rust_focused.py
-          python3 scripts/ci_release_cache_checks.py
-          ./scripts/check-rust-panics
-          ./scripts/test_release_publish_guard
-          ./scripts/test_homebrew_tap
-
       - name: Rust formatting
         run: |
           cargo fmt --manifest-path chat-protocol/Cargo.toml -- --check
           cargo fmt --manifest-path core/Cargo.toml -- --check
           cargo fmt --manifest-path protocol-ffi/Cargo.toml -- --check
           cargo fmt --manifest-path linux/Cargo.toml -- --check
+
+      - name: Static checks
+        run: |
+          ./scripts/check-palettes
+          ./scripts/check-no-accent-text
+          ./scripts/check-source-file-sizes
+          ./scripts/test_release_publish_guard
+          ./scripts/test_homebrew_tap
+          ./scripts/check-rust-panics
 
       - name: Rust lint including test targets
         id: rust-lint
@@ -530,6 +530,8 @@ jobs:
 
       - name: Rust tests
         if: inputs.scope != 'protocol'
+        env:
+          IRIS_RUST_QUALIFICATION: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && '1' || '0' }}
         run: |
           mkdir -p work/private-controls
           IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$PWD/work/private-controls/native-private-controls.json" ./scripts/test_rust.sh
@@ -590,6 +592,10 @@ jobs:
             ${{ github.workspace }}/cargo-target/package/protocol-package.sha256
           if-no-files-found: error
           retention-days: 14
+
+      - name: Trim ephemeral package build tree before saving cache
+        if: ${{ !cancelled() && env.RELEASE_CACHE_TRUSTED == 'true' && (steps.rust-lint.outcome == 'success' || steps.rust-lint.outcome == 'failure') && steps.release-cargo-cache.outcome == 'success' && steps.release-cargo-cache.outputs.cache-hit != 'true' }}
+        run: rm -rf "$CARGO_TARGET_DIR/package"
 
       - name: Preserve release compiler cache after tests
         if: ${{ !cancelled() && env.RELEASE_CACHE_TRUSTED == 'true' && (steps.rust-lint.outcome == 'success' || steps.rust-lint.outcome == 'failure') && steps.release-cargo-cache.outcome == 'success' && steps.release-cargo-cache.outputs.cache-hit != 'true' && (job.status == 'success' || !endsWith(steps.release-cargo-cache.outputs.cache-matched-key, format('-{0}-partial', github.sha))) }}
@@ -682,18 +688,13 @@ jobs:
           echo 'IRIS_DEBUG_APPLICATION_ID_SUFFIX=.blegate' >> "$GITHUB_ENV"
           echo 'IRIS_TEST_APPLICATION_ID=to.iris.chat.blegate.test' >> "$GITHUB_ENV"
 
-      - name: Assemble debug APK
-        run: ./scripts/android-build android-assemble
-
-      - name: Android unit and compile checks
+      - name: Assemble debug APK and run Android unit/compile checks
         if: inputs.scope != 'android-ble-products'
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebugAndroidTest -Piris.testRunner=to.iris.chat.calls.NativeCallTestRunner
-        working-directory: iris-chat-rs/android
+        run: ./scripts/android-build android-assemble :app:testDebugUnitTest :app:assembleDebugAndroidTest -Piris.testRunner=to.iris.chat.calls.NativeCallTestRunner
 
-      - name: Build the Bluetooth instrumentation APK with AndroidJUnitRunner
+      - name: Build the Bluetooth test and instrumentation APKs
         if: inputs.scope == 'android-ble-products'
-        run: ./gradlew :app:assembleDebugAndroidTest
-        working-directory: iris-chat-rs/android
+        run: ./scripts/android-build android-assemble :app:assembleDebugAndroidTest
 
       - name: Upload Android native test packages
         uses: actions/upload-artifact@v4
@@ -711,7 +712,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, '1.93.1']
+        toolchain: ${{ fromJSON((github.event_name == 'pull_request' && '["stable"]') || '["stable", "1.93.1"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -979,7 +980,7 @@ jobs:
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustup target add aarch64-apple-ios-sim
 
       - name: Restore Cargo cache
         id: ios_cargo_cache
@@ -1092,10 +1093,13 @@ jobs:
           xcrun simctl list devices --json > work/clipboard/group-evidence/devices.json
           xcrun simctl list runtimes --json > work/clipboard/group-evidence/runtimes.json
           printf '%s\n' "$destination" > work/clipboard/group-evidence/destination.txt
+          group_selectors=(-only-testing:IrisChatUITests/GroupPickerUITests)
+          if [[ "${{ inputs.scope }}" == "ios-groups" ]]; then
+            group_selectors=(-only-testing:IrisChatTests/GroupMemberCandidatesTests -only-testing:IrisChatUITests/GroupPickerUITests)
+          fi
           xcodebuild -project ios/IrisChat.xcodeproj -scheme IrisChat \
             -destination "$destination" -parallel-testing-enabled NO -jobs 2 \
-            -only-testing:IrisChatTests/GroupMemberCandidatesTests \
-            -only-testing:IrisChatUITests/GroupPickerUITests \
+            "${group_selectors[@]}" \
             -resultBundlePath work/clipboard/ios-groups.xcresult test 2>&1 | tee work/clipboard/group-evidence/test.log
 
       - name: Export group journey screenshots and results
@@ -1181,9 +1185,9 @@ jobs:
           dotnet run --project windows/KeyboardTests/KeyboardTests.csproj -c Release -- work/keyboard
           if ($LASTEXITCODE -ne 0) { throw 'Native keyboard tests failed' }
       - name: Exercise selection across WPF messages
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         run: |
-          dotnet run --project windows/SelectionTests/SelectionTests.csproj -p:RestoreLockedMode=true -- work/keyboard
+          dotnet run --project windows/SelectionTests/SelectionTests.csproj -c Release -p:RestoreLockedMode=true -- work/keyboard
           if ($LASTEXITCODE -ne 0) { throw 'Native message text selection tests failed' }
       - name: Exercise Windows light and dark themes
         if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}

@@ -39,10 +39,11 @@ case "${1:-}" in
     write_android_local_properties
     ;;
   android-assemble)
+    shift
     if [[ ! -f "$ANDROID_DIR/local.properties" ]]; then
       write_android_local_properties || true
     fi
-    run_gradle :app:assembleDebug
+    run_gradle :app:assembleDebug "$@"
     ;;
   -h|--help|help)
     usage

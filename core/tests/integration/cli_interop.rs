@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};

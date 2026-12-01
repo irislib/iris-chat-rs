@@ -862,10 +862,11 @@ impl AppCore {
     /// rumor / the legacy `picture` SQL column, so users who upgrade keep
     /// seeing pictures set under the old scheme until someone changes them.
     pub(super) fn group_picture_url(&self, group: &GroupSnapshot) -> Option<String> {
-        group
+        let raw = group
             .picture
             .clone()
-            .or_else(|| self.group_pictures.get(&group.group_id).cloned())
+            .or_else(|| self.group_pictures.get(&group.group_id).cloned());
+        normalize_profile_url(raw)
     }
 
     pub(super) fn can_use_chats(&self) -> bool {

@@ -1,10 +1,19 @@
 use super::*;
+use tokio_tungstenite::{connect_async_with_config, tungstenite::protocol::WebSocketConfig};
+
+const RAW_PUBLISH_MAX_WS_BYTES: usize = 256 * 1024;
 
 /// One event on a fresh send-only connection. No account signer, receiver
 /// subscriptions, or other recipients share its authentication context.
 pub(super) async fn publish_event_raw(relay_url: &RelayUrl, event: &Event) -> anyhow::Result<()> {
     let event_id = event.id.to_hex();
-    let (mut socket, _) = connect_async(relay_url.as_str()).await?;
+    let config = WebSocketConfig {
+        max_message_size: Some(RAW_PUBLISH_MAX_WS_BYTES),
+        max_frame_size: Some(RAW_PUBLISH_MAX_WS_BYTES),
+        ..WebSocketConfig::default()
+    };
+    let (mut socket, _) =
+        connect_async_with_config(relay_url.as_str(), Some(config), false).await?;
     let event_wire = serde_json::json!(["EVENT", event]).to_string();
     socket.send(Message::Text(event_wire.clone())).await?;
     let mut auth_id = None;

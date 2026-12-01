@@ -510,3 +510,64 @@ async fn attachment_download_accepts_exact_limit_and_checks_hash() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn display_filename_uses_input_basename_then_path_fallback() {
+    assert_eq!(
+        display_filename("nested/photo.png", Path::new("/tmp/source.bin")),
+        "photo.png"
+    );
+    assert_eq!(
+        display_filename("", Path::new("/tmp/source.bin")),
+        "source.bin"
+    );
+    assert_eq!(display_filename("", Path::new("/")), "attachment");
+}
+
+#[test]
+fn prepares_multiple_outgoing_attachments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("first.bin");
+    let second = dir.path().join("second.bin");
+    fs::write(&first, b"one").expect("write first");
+    fs::write(&second, b"two").expect("write second");
+
+    let prepared = prepare_outgoing_attachments(&[
+        OutgoingAttachment {
+            file_path: first.to_string_lossy().to_string(),
+            filename: "nested/photo.png".to_string(),
+        },
+        OutgoingAttachment {
+            file_path: second.to_string_lossy().to_string(),
+            filename: String::new(),
+        },
+    ])
+    .expect("prepared");
+
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].filename, "photo.png");
+    assert_eq!(prepared[0].size_bytes, 3);
+    assert_eq!(prepared[1].filename, "second.bin");
+    assert_eq!(prepared[1].size_bytes, 3);
+}
+
+#[test]
+fn outgoing_attachments_obey_the_download_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.bin");
+    let file = fs::File::create(&path).unwrap();
+    let attachment = OutgoingAttachment {
+        file_path: path.to_string_lossy().into_owned(),
+        filename: String::new(),
+    };
+
+    file.set_len(MAX_ATTACHMENT_BYTES).unwrap();
+    let prepared = prepare_outgoing_attachments(std::slice::from_ref(&attachment)).unwrap();
+    assert_eq!(prepared[0].size_bytes, MAX_ATTACHMENT_BYTES);
+
+    file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+    assert_eq!(
+        prepare_outgoing_attachments(&[attachment]).unwrap_err(),
+        "Attachment is too large (64 MB maximum)."
+    );
+}

@@ -3,14 +3,32 @@
 set -Eeuo pipefail
 
 protocol_only=0
-if [[ $# -ne 0 ]]; then
-    if [[ $# -eq 1 && "$1" == --protocol-only ]]; then
-        protocol_only=1
-    else
-        echo "usage: scripts/test_rust.sh [--protocol-only]" >&2
-        exit 2
-    fi
-fi
+qualification="${IRIS_RUST_QUALIFICATION:-0}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --protocol-only)
+            if [[ "$protocol_only" == 1 ]]; then
+                echo "usage: scripts/test_rust.sh [--protocol-only] [--qualification]" >&2
+                exit 2
+            fi
+            protocol_only=1
+            # Focused protocol qualification runs include the durable checkpoint
+            # and Linux batched-CPU gates unless explicitly opted out.
+            if [[ -z "${IRIS_RUST_QUALIFICATION:-}" ]]; then
+                qualification=1
+            fi
+            shift
+            ;;
+        --qualification)
+            qualification=1
+            shift
+            ;;
+        *)
+            echo "usage: scripts/test_rust.sh [--protocol-only] [--qualification]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -44,16 +62,19 @@ PY
     export IRIS_DEVICE_APPROVAL_RELAY_URL="ws://127.0.0.1:${approval_port}"
 fi
 
-# The published ICE archive now carries the consent/candidate fixes. Its exact
-# checksum is pinned by test_dependency_lock_consistency.py; the package's own
-# release checks cover those regressions.
-
 # Preserve the capped-process calibration and peak-memory evidence in Linux
-# release logs; successful output is otherwise hidden by either suite runner.
+# release logs; skip it inside the full core suite below so it never runs twice.
+MEMORY_TEST="core::protocol::anonymous_reads::memory_tests::populated_account_discovery_under_memory_limit"
+ran_linux_memory_gate=0
 if [[ "$protocol_only" == 0 && "$(uname -s)" == "Linux" ]]; then
     cargo test --manifest-path "${ROOT_DIR}/core/Cargo.toml" --locked --lib \
-        core::protocol::anonymous_reads::memory_tests::populated_account_discovery_under_memory_limit \
-        -- --exact --nocapture
+        "${MEMORY_TEST}" -- --exact --nocapture
+    ran_linux_memory_gate=1
+fi
+
+release_job_args=()
+if [[ -n "${IRIS_RUST_RELEASE_JOBS:-}" ]]; then
+    release_job_args=(--jobs "${IRIS_RUST_RELEASE_JOBS}")
 fi
 
 # Prefer cargo-nextest when available: it runs test binaries in parallel
@@ -64,25 +85,24 @@ if [[ "$protocol_only" == 1 ]]; then crates=(chat-protocol); fi
 for crate in "${crates[@]}"; do
     args=(--manifest-path "${ROOT_DIR}/${crate}/Cargo.toml" --locked)
     if command -v cargo-nextest >/dev/null 2>&1; then
-        cargo nextest run --no-fail-fast "${args[@]}"
+        if [[ "$crate" == core && "$ran_linux_memory_gate" == 1 ]]; then
+            cargo nextest run --no-fail-fast "${args[@]}" \
+                -E "not test(=${MEMORY_TEST})"
+        else
+            cargo nextest run --no-fail-fast "${args[@]}"
+        fi
         cargo test -q --doc "${args[@]}"
     elif [[ "$protocol_only" == 1 ]]; then
         # Keep named corruption/rollback results visible in the focused job.
         cargo test "${args[@]}"
+    elif [[ "$crate" == core && "$ran_linux_memory_gate" == 1 ]]; then
+        cargo test -q "${args[@]}" -- --skip "${MEMORY_TEST}"
     else
         cargo test -q "${args[@]}"
     fi
-    # The populated CPU test runs once in the ordinary nonignored core suite.
-    # Nextest captures successful stdout, so CI retains its companion files with
-    # the existing native private-control artifact instead of rerunning it.
-    if [[ "$crate" == core && "$(uname -s)" == Linux && -n "${IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT:-}" ]]; then
-        python3 "$ROOT_DIR/scripts/verify_discovery_idle.py" \
-            "$(dirname "$IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT")/populated-discovery-idle.json" "$ROOT_DIR" 1
-    fi
-    if [[ "$crate" == core && "$(uname -s)" == Linux ]]; then
-        # Serialize the five-relay case after the ordinary core suite. Reuse
-        # this job's target/cache; this may incrementally build optimized core.
-        # The default one-relay test remains nonignored and runs only there.
+    if [[ "$qualification" == 1 && "$crate" == core && "$(uname -s)" == Linux ]]; then
+        # Serialize the five-relay optimized CPU/wire privacy gate after the
+        # ordinary core suite. Reuse this job's target/cache.
         (
             fanout_tmp="$(mktemp -d "${TMPDIR:-/tmp}/iris-discovery-fanout.XXXXXX")"
             trap 'rm -rf "$fanout_tmp"' EXIT
@@ -90,17 +110,17 @@ for crate in "${crates[@]}"; do
             IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$fanout_output" \
             CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_DEBUG=1 \
             CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
-                cargo test "${args[@]}" --release --jobs 2 --lib \
+                cargo test "${args[@]}" --release ${release_job_args[@]+"${release_job_args[@]}"} --lib \
                 core::tests::populated_discovery_idle::populated_account_five_relay_discovery_stays_quiet_and_targeted_demand_progresses \
                 -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$fanout_tmp/run.log"
             python3 "$ROOT_DIR/scripts/verify_discovery_idle.py" \
                 "$(dirname "$fanout_output")/populated-discovery-five-relay.json" "$ROOT_DIR" 5 "$fanout_tmp/run.log"
         )
     fi
-    if [[ "$crate" == chat-protocol ]]; then
+    if [[ "$qualification" == 1 && "$crate" == chat-protocol ]]; then
         # A large pending protocol backlog is independent of visible message
         # history. Keep this allocation/serialization/durability regression in
-        # both CI and the tagged release gate, with its aggregate work counts.
+        # main CI and the tagged release gate, with its aggregate work counts.
         if ! checkpoint_output="$(cargo test "${args[@]}" --lib \
             protocol_engine::tests::checkpoint_fanout_tests::checkpoint_backlog_production_counts_are_durable \
             -- --ignored --exact --test-threads=1 --nocapture 2>&1)"; then
@@ -129,92 +149,10 @@ for crate in "${crates[@]}"; do
                 fi
                 CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_DEBUG=1 \
                 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
-                    cargo test "${args[@]}" --release --jobs 2 --lib \
+                    cargo test "${args[@]}" --release ${release_job_args[@]+"${release_job_args[@]}"} --lib \
                     protocol_engine::tests::batched_retry_cpu_tests::restored_backlog_batched_retry_stays_within_cpu_budget \
                     -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$batched_log"
-                python3 - "$batched_log" "$batched_receipt" <<'BATCHED_CPU_RECEIPT'
-import json
-import math
-from pathlib import Path
-import re
-import sys
-
-text = Path(sys.argv[1]).read_text()
-assert re.findall(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", text) == [("ok", "1", "0", "0")], "Required batched retry test did not pass exactly once"
-assert "running 1 test\n" in text
-assert "protocol_engine::tests::batched_retry_cpu_tests::restored_backlog_batched_retry_stays_within_cpu_budget" in text
-rows = re.findall(r"batched_retry_cpu (\{[^\n]+\})", text)
-assert len(rows) == 1, "Require exactly one complete batched retry receipt"
-result = json.loads(rows[0])
-expected = {
-    "schema": "iris-batched-retry-cpu/v4", "fixture": "restored-multi-author-multi-epoch-backlog-v4", "synthetic": True,
-    "inbound_ciphertext_format": "canonical-base64-nip44-v2-corrupt-mac",
-    "inbound_ciphertext_format_checked": 4214,
-    "pending_inbound": 4214, "initially_due_inbound": 102, "fanouts": 24990,
-    "initially_due_fanouts": 10462, "ciphertexts": 23437, "remote_sends": 44,
-    "expiring_controls": 2, "initial_remote_sends": 46, "retired_expiring_controls": 2,
-        "checkpoint_bytes": 350224384, "outer_batch": True, "ack_and_flush_in_turn": True,
-    "continuation_min_delay_ms": 25, "history_recovery_duty_percent": 2,
-    "history_authors": 16, "history_key_states": 46, "history_distributions": 30,
-    "liveness_delay_ms": 2000, "settle_seconds": 180,
-    "measurement_windows": 2, "window_seconds": 60, "debug_assertions": False,
-    "initially_ready": True, "group_deliveries": 1, "acknowledged_deliveries": 2,
-    "acknowledged_setup_deliveries": 1, "acknowledged_group_deliveries": 1,
-    "repeated_search_starts": 0, "wire_effect_count": 0, "remaining_inbound": 4214,
-    "remaining_ciphertexts": 23436, "remaining_remote_sends": 44,
-    "preservation_checked": True, "restart_checked": True, "restart_ready": True,
-}
-assert all(type(result[key]) is type(value) and result[key] == value for key, value in expected.items()), "Batched workload or completion assertions changed"
-assert all(type(result[key]) is int for key in ("inbound_decoded_min_bytes", "inbound_decoded_max_bytes"))
-assert 387 <= result["inbound_decoded_min_bytes"] <= result["inbound_decoded_max_bytes"] <= 2115, "Inbound ciphertext sizes differ from the representative workload"
-assert result["remaining_fanouts"] >= 24990 and result["search_starts"] > 0
-assert all(type(result[key]) in (int, float) and math.isfinite(result[key]) and 0 <= result[key] <= 180
-           for key in ("restore_seconds", "readiness_seconds", "first_valid_delivery_seconds")), "Recovery deadline not met"
-slices = result["slices"]
-emitted = [json.loads(row) for row in re.findall(r"batched_retry_slice (\{[^\n]+\})", text)]
-assert len(slices) == 5 and emitted == slices, "Require three settling and two measured slices"
-counts = ("search_starts", "repeated_search_starts", "input_generation_changes", "ready_candidates", "engine_attempts", "key_trials", "blind_work_calls")
-previous = None
-elapsed_sum = 0.0
-for index, row in enumerate(slices):
-    assert (row["stage"], row["stage_index"]) == (("settle", index) if index < 3 else ("measure", index - 3)), "Slice order changed"
-    for key in ("elapsed_seconds", "recovery_elapsed_seconds", "cpu_seconds", "cpu_percent_one_core", "work_seconds", "max_turn_seconds"):
-        assert type(row[key]) in (int, float) and math.isfinite(row[key]) and row[key] >= 0, f"Invalid slice metric {key}"
-    assert row["elapsed_seconds"] >= 60
-    elapsed_sum += row["elapsed_seconds"]
-    assert row["recovery_elapsed_seconds"] + 0.001 >= elapsed_sum
-    assert math.isclose(row["cpu_percent_one_core"], 100 * row["cpu_seconds"] / row["elapsed_seconds"], rel_tol=1e-8, abs_tol=1e-8)
-    phases = row["phase_work_seconds"]
-    assert set(phases) == {"retirement", "group_inputs", "group_fanouts", "inbound", "remote_sends", "local_siblings", "flush", "decrypt_cursor_nested"}
-    assert all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in phases.values())
-    assert sum(value for name, value in phases.items() if name != "decrypt_cursor_nested") <= row["work_seconds"] + 0.01
-    assert phases["decrypt_cursor_nested"] <= phases["group_inputs"] + 0.01
-    for key in ("turns", "continuations", "acknowledged_deliveries", "puts", "read_bytes", "written_bytes", "remote_deadline_updates", "expired_control_retirements"):
-        assert type(row[key]) is int and row[key] >= 0, f"Invalid slice counter {key}"
-    assert all(type(row["due_at_start"][key]) is int and row["due_at_start"][key] >= 0 for key in ("inbound", "fanouts", "remote_sends"))
-    before, after = row["progress_before"], row["progress_after"]
-    for progress in (before, after):
-        assert all(type(progress[key]) is int and progress[key] >= 0 for key in counts)
-        assert all(type(progress[key]) is bool for key in ("active_cursor", "prepared_result"))
-        assert progress["repeated_search_starts"] == 0, "Candidate re-admitted under unchanged inputs"
-    assert all(after[key] >= before[key] for key in ("search_starts", "input_generation_changes", "key_trials", "blind_work_calls"))
-    assert previous is None or before == previous, "Audit reset between slices"
-    previous = after
-    assert row["expired_control_retirements"] == int(index >= 3), "Require real timed durable retirement in each measured minute"
-    if index >= 3:
-        assert after["key_trials"] > before["key_trials"], "Measured history recovery must make blind-search progress"
-        assert row["turns"] > 0 and row["remote_deadline_updates"] > 0 and row["puts"] > 0, "Measured slice must include recurring due work and flush"
-        assert row["cpu_percent_one_core"] <= 5, "Batched retry exceeded 5% of one CPU"
-assert sum(row["acknowledged_deliveries"] for row in slices) == 2
-assert all(result[key] == previous[key] for key in ("search_starts", "repeated_search_starts", "input_generation_changes"))
-restart = result["restart_progress"]
-assert all(type(restart[key]) is int and restart[key] >= 0 for key in counts)
-assert all(type(restart[key]) is bool for key in ("active_cursor", "prepared_result"))
-assert restart["search_starts"] == restart["repeated_search_starts"] == 0, "Restart readiness ran a key search"
-if len(sys.argv) > 2 and sys.argv[2]:
-    Path(sys.argv[2]).write_text(json.dumps(result, indent=2) + "\n")
-print("Batched protocol CPU, progress and restart evidence verified")
-BATCHED_CPU_RECEIPT
+                python3 "$ROOT_DIR/scripts/verify_batched_retry_cpu.py" "$batched_log" "$batched_receipt"
             )
         fi
     fi

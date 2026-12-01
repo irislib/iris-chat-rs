@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
+import base64
 import json
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -21,13 +23,14 @@ ZAPSTORE_NPUB = "npub1wyvg2agqh7sq0y6pga3rayr45uhr0fg5ucz4yjg36rmv4t8yrvrsslkwpm
 
 
 class DistributeTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
-        self.release = self.root / "release"
-        self.release.mkdir()
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._class_dir = tempfile.TemporaryDirectory()
+        root = Path(cls._class_dir.name)
+        cls._template_release = root / "release"
+        cls._template_release.mkdir()
         for name in names(TAG):
-            (self.release / name).write_bytes(name.encode())
+            (cls._template_release / name).write_bytes(name.encode())
         # A real archive with an executable exercises extraction and the public
         # updater gate; only the network-facing command result is simulated.
         cli = textwrap.dedent(r"""
@@ -46,11 +49,11 @@ class DistributeTests(unittest.TestCase):
         """).lstrip().encode()
         for name in names(TAG):
             if name.startswith("iris-v"):
-                with tarfile.open(self.release / name, "w:gz") as archive:
+                with tarfile.open(cls._template_release / name, "w:gz") as archive:
                     entry = tarfile.TarInfo("iris/iris")
                     entry.mode, entry.size = 0o755, len(cli)
                     archive.addfile(entry, io.BytesIO(cli))
-        self.manifest = self.release / f"iris-chat-{TAG}-manifest.json"
+        cls._template_manifest = cls._template_release / f"iris-chat-{TAG}-manifest.json"
         subprocess.run(
             [
                 str(ROOT / "scripts" / "release-manifest.py"),
@@ -60,33 +63,23 @@ class DistributeTests(unittest.TestCase):
                 "--commit",
                 "abc123",
                 "--asset-dir",
-                str(self.release),
+                str(cls._template_release),
                 "--out",
-                str(self.manifest),
+                str(cls._template_manifest),
             ],
             check=True,
         )
-
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        self.log = self.root / "commands.log"
-        self.zapstore_config = self.root / "generated-zapstore.yaml"
-        self.hashtree_nsec = self.root / "htree-nsec"
-        self.zapstore_nsec = self.root / "zapstore-nsec"
-        self.hashtree_nsec.write_text("hashtree-secret\n")
-        self.zapstore_nsec.write_text("zapstore-secret\n")
-        self.hashtree_config = self.root / "release profile"
-        self.global_config = self.root / "unrelated profile"
-        self.global_config.mkdir()
-        (self.global_config / "keys").write_text("unrelated identity\n")
-        self.notes = (
+        cls._template_notes = (
             "# Iris Chat Release Notes\n\n"
             f"## {TAG}\n\n"
             "### GitHub\n\n- Change.\n\n"
             "### Apple\n\n- Change.\n\n"
             "### Zapstore\n\n- Change.\n"
         )
-        self.write_stub(
+        cls._template_notes_b64 = base64.b64encode(cls._template_notes.encode("utf-8")).decode("ascii")
+        cls._shared_bin = root / "bin"
+        cls._shared_bin.mkdir()
+        cls._write_stub(
             "gh",
             r"""
             #!/usr/bin/env bash
@@ -138,7 +131,7 @@ class DistributeTests(unittest.TestCase):
             exit 2
             """,
         )
-        self.write_stub(
+        cls._write_stub(
             "haps",
             r"""
             #!/usr/bin/env python3
@@ -168,7 +161,7 @@ class DistributeTests(unittest.TestCase):
                 sys.exit('Haps publication failed')
             """,
         )
-        self.write_stub(
+        cls._write_stub(
             "nak",
             r"""
             #!/usr/bin/env bash
@@ -188,7 +181,7 @@ class DistributeTests(unittest.TestCase):
             fi
             """,
         )
-        self.write_stub(
+        cls._write_stub(
             "htree",
             r"""
             #!/usr/bin/env bash
@@ -221,7 +214,7 @@ class DistributeTests(unittest.TestCase):
             esac
             """,
         )
-        self.write_stub(
+        cls._write_stub(
             "zsp",
             r"""
             #!/usr/bin/env bash
@@ -236,7 +229,7 @@ class DistributeTests(unittest.TestCase):
             exit 0
             """,
         )
-        self.write_stub(
+        cls._write_stub(
             "curl",
             r"""
             #!/usr/bin/env bash
@@ -265,7 +258,7 @@ class DistributeTests(unittest.TestCase):
             fi
             """,
         )
-        self.write_stub(
+        cls._write_stub(
             "git",
             r"""
             #!/usr/bin/env bash
@@ -277,17 +270,52 @@ class DistributeTests(unittest.TestCase):
             """,
         )
 
-    def tearDown(self) -> None:
-        self.directory.cleanup()
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._class_dir.cleanup()
 
-    def write_stub(self, name: str, source: str) -> None:
-        path = self.bin / name
+    @classmethod
+    def _write_stub(cls, name: str, source: str) -> None:
+        path = cls._shared_bin / name
         path.write_text(textwrap.dedent(source).lstrip())
         path.chmod(0o755)
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.release = self.root / "release"
+        shutil.copytree(self._template_release, self.release)
+        self.manifest = self.release / self._template_manifest.name
+        self.bin = self._shared_bin
+        self.log = self.root / "commands.log"
+        self.zapstore_config = self.root / "generated-zapstore.yaml"
+        self.hashtree_nsec = self.root / "htree-nsec"
+        self.zapstore_nsec = self.root / "zapstore-nsec"
+        self.hashtree_nsec.write_text("hashtree-secret\n")
+        self.zapstore_nsec.write_text("zapstore-secret\n")
+        self.hashtree_config = self.root / "release profile"
+        self.global_config = self.root / "unrelated profile"
+        self.global_config.mkdir()
+        (self.global_config / "keys").write_text("unrelated identity\n")
+        self.notes = self._template_notes
+        self._upgrade_receipt_manifest = None
+        self._upgrade_receipt_path = None
+
+    def tearDown(self) -> None:
+        self.directory.cleanup()
 
     def environment(self) -> dict[str, str]:
         env = os.environ.copy()
         release_assets = [*names(TAG), f"iris-chat-{TAG}-manifest.json"]
+        manifest_bytes = self.manifest.read_bytes() if self.manifest.exists() else None
+        if self._upgrade_receipt_path is None or self._upgrade_receipt_manifest != manifest_bytes:
+            self._upgrade_receipt_path = str(receipt_fixture(self.root / "upgrade-evidence", self.manifest))
+            self._upgrade_receipt_manifest = manifest_bytes
+        notes_b64 = (
+            self._template_notes_b64
+            if self.notes == self._template_notes
+            else base64.b64encode(self.notes.encode("utf-8")).decode("ascii")
+        )
         env.update(
             {
                 "PATH": f"{self.bin}:{env['PATH']}",
@@ -304,9 +332,7 @@ class DistributeTests(unittest.TestCase):
                         "url": "https://example.invalid/release",
                     }
                 ),
-                "FAKE_RELEASE_NOTES_BASE64": subprocess.check_output(
-                    ["base64"], input=self.notes, text=True
-                ).strip(),
+                "FAKE_RELEASE_NOTES_BASE64": notes_b64,
                 "FAKE_HASHTREE_NPUB": HASHTREE_NPUB,
                 "FAKE_ZAPSTORE_NPUB": ZAPSTORE_NPUB,
                 "FAKE_ZAPSTORE_CONFIG": str(self.zapstore_config),
@@ -320,7 +346,8 @@ class DistributeTests(unittest.TestCase):
                 "IRIS_HASHTREE_DATA_DIR": str(self.root / "htree-data"),
                 "IRIS_HASHTREE_EXPECTED_ROOT": "verified-previous-root",
                 "IRIS_ZAPSTORE_NSEC_PATH": str(self.zapstore_nsec),
-                "IRIS_ANDROID_UPGRADE_RECEIPT": str(receipt_fixture(self.root / "upgrade-evidence", self.manifest)),
+                "IRIS_ANDROID_UPGRADE_RECEIPT": self._upgrade_receipt_path,
+                "IRIS_DISTRIBUTE_DAEMON_POLL_SECONDS": "0.05",
             }
         )
         return env

@@ -152,5 +152,10 @@ pub(super) fn home_dir() -> PathBuf {
 
 pub(super) fn ensure_dir(path: PathBuf) -> PathBuf {
     let _ = std::fs::create_dir_all(&path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
     path
 }

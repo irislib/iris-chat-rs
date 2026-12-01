@@ -14,6 +14,7 @@ import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
 import to.iris.chat.core.AppManager
 import to.iris.chat.account.AccountBootstrapState
@@ -34,7 +35,13 @@ import java.net.URL
 
 @RunWith(AndroidJUnit4::class)
 class RealRelayHarnessTest : PhysicalBleHarnessBase() {
-    @get:Rule
+    @get:Rule(order = 0)
+    val requireExplicitHarnessRule = TestRule { base, _ ->
+        requireHarnessInvocation("RealRelayHarnessTest requires targeted -e class invocation")
+        base
+    }
+
+    @get:Rule(order = 1)
     override val activityRule = ActivityScenarioRule(MainActivity::class.java)
 
     @Test

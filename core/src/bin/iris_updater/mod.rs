@@ -475,7 +475,8 @@ fn manifest_url() -> String {
 }
 
 fn fetch_manifest(url: &str) -> Result<ReleaseManifest> {
-    let output = curl_command(UPDATE_MANIFEST_TIMEOUT_SECS)
+    let output = curl_command(url, UPDATE_MANIFEST_TIMEOUT_SECS)?
+        .arg("--")
         .arg(url)
         .output()
         .with_context(|| format!("failed to run curl for {url}"))?;

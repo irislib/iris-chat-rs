@@ -114,6 +114,9 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/cargo-target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         working-directory: iris-chat-rs
@@ -163,9 +166,9 @@ jobs:
         id: release-gate
         run: |
           set -Eeuo pipefail
-          python3 scripts/test_release_notes.py
           mkdir -p work/private-controls
-          IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$PWD/work/private-controls/native-private-controls.json" scripts/verify.sh fast
+          IRIS_RUST_QUALIFICATION=1 IRIS_FAST_SKIP_PY_CONTRACTS=1 \
+            IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$PWD/work/private-controls/native-private-controls.json" scripts/verify.sh fast
           scripts/test_release_publish_guard
           scripts/test_homebrew_tap
 

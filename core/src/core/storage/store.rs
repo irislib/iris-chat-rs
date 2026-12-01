@@ -297,7 +297,15 @@ impl AppStore {
             for table in TABLES_TO_CLEAR {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
             }
+            tx.execute("DELETE FROM messages_fts", [])?;
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
+                [],
+            )?;
             tx.commit()?;
+            conn.execute_batch("VACUUM;")?;
+            #[cfg(not(target_os = "ios"))]
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
         self.cache = PersistCache::default();
         Ok(())
@@ -327,10 +335,16 @@ impl AppStore {
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
-        conn.execute(
+        let deleted = conn.execute(
             "DELETE FROM messages WHERE chat_id = ?1 AND id = ?2",
             params![chat_id, message_id],
         )?;
+        if deleted > 0 {
+            let _ = conn.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                [],
+            );
+        }
         if let Some(entry) = self.cache.threads.get_mut(chat_id) {
             entry.messages.remove(message_id);
         }
@@ -367,6 +381,12 @@ impl AppStore {
                  WHERE expires_at_secs IS NOT NULL AND expires_at_secs <= ?1",
                 [now_secs as i64],
             )?;
+            if deleted > 0 {
+                let _ = tx.execute(
+                    "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                    [],
+                );
+            }
             tx.commit()?;
             (deleted, chat_ids)
         };
@@ -647,6 +667,7 @@ impl AppStore {
 const TABLES_TO_CLEAR: &[&str] = &[
     "mesh_group_envelopes",
     "direct_file_transfers",
+    "message_request_arrivals",
     "pending_message_reads",
     "messages",
     "threads",

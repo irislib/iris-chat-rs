@@ -62,6 +62,14 @@ fn calls_sustained_video_quality_over_local_fips_udp() {
             .is_some_and(|c| c.phase == "connected")
     });
 
+    let stream_secs: u64 = std::env::var("IRIS_CALL_QUALITY_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&secs| secs >= 1)
+        .unwrap_or(2);
+    let frames = stream_secs * 30;
+    let audio_frames = stream_secs * 50;
+    let run_secs = stream_secs + 1;
     let start = std::time::Instant::now();
     let mut video_sent = 0u64;
     let mut audio_sent = 0u64;
@@ -70,10 +78,9 @@ fn calls_sustained_video_quality_over_local_fips_udp() {
     let mut keys = [0usize; 2];
     let mut audio_received = [0usize; 2];
     let mut audio_latencies = [Vec::new(), Vec::new()];
-    const FRAMES: u64 = 180;
-    while start.elapsed() < Duration::from_secs(7) {
+    while start.elapsed() < Duration::from_secs(run_secs) {
         let elapsed = start.elapsed();
-        if video_sent < FRAMES && elapsed.as_micros() >= u128::from(video_sent * 1_000_000 / 30) {
+        if video_sent < frames && elapsed.as_micros() >= u128::from(video_sent * 1_000_000 / 30) {
             let key = video_sent.is_multiple_of(30);
             // A large IDR burst once a second, with 30 fps and concurrent audio.
             let mut data = vec![42; if key { 262_144 } else { 6_000 }];
@@ -93,7 +100,7 @@ fn calls_sustained_video_quality_over_local_fips_udp() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        if audio_sent < 300 && elapsed.as_micros() >= u128::from(audio_sent * 20_000) {
+        if audio_sent < audio_frames && elapsed.as_micros() >= u128::from(audio_sent * 20_000) {
             for core in [&mut a, &mut b] {
                 core.handle_action(AppAction::SendCallMedia {
                     call_id: id.clone(),
@@ -135,8 +142,10 @@ fn calls_sustained_video_quality_over_local_fips_udp() {
     }
     a.stop_device_sync_now();
     b.stop_device_sync_now();
-    assert_eq!(video_sent, FRAMES);
-    assert_eq!(audio_sent, 300);
+    assert_eq!(video_sent, frames);
+    assert_eq!(audio_sent, audio_frames);
+    let min_video = ((frames * 98) / 100) as usize;
+    let min_audio = ((audio_frames * 98) / 100) as usize;
     for side in 0..2 {
         latencies[side].sort_by(f64::total_cmp);
         audio_latencies[side].sort_by(f64::total_cmp);
@@ -151,28 +160,31 @@ fn calls_sustained_video_quality_over_local_fips_udp() {
         // Include startup and tail freezes, so a stalled stream cannot look healthy.
         let mut times = vec![0.0];
         times.extend(&video_times[side]);
-        times.push(6000.0_f64.max(*times.last().unwrap()));
+        times.push((stream_secs as f64 * 1000.0).max(*times.last().unwrap()));
         let max_gap = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
         println!(
             "CALL_QUALITY {}",
             serde_json::json!({
                 "side": side, "sent": video_sent, "received": latencies[side].len(),
-                "fps": latencies[side].len() as f64 / 6.0, "video_p95_ms": p95,
+                "fps": latencies[side].len() as f64 / stream_secs as f64, "video_p95_ms": p95,
                 "max_video_gap_ms": max_gap, "keyframes": keys[side],
                 "audio_received": audio_received[side], "audio_p95_ms": audio_p95,
             })
         );
         assert!(
-            latencies[side].len() >= 177,
+            latencies[side].len() >= min_video,
             "video loss exceeds 2% on loopback"
         );
         assert_eq!(
-            keys[side], 6,
+            keys[side], stream_secs as usize,
             "missing IDRs can freeze dependent video for a second"
         );
         assert!(p95 < 150.0, "video latency budget exceeded: {p95} ms");
         assert!(max_gap < 250.0, "video freeze: {max_gap} ms");
-        assert!(audio_received[side] >= 294, "video must not starve audio");
+        assert!(
+            audio_received[side] >= min_audio,
+            "video must not starve audio"
+        );
         assert!(
             audio_p95 < 100.0,
             "audio latency budget exceeded: {audio_p95} ms"

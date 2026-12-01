@@ -83,7 +83,7 @@ pub use attachment_upload::{
     download_hashtree_attachment, download_hashtree_attachment_with_limit,
 };
 mod attachments;
-mod calls;
+pub(crate) mod calls;
 pub(crate) mod direct_file_tcp;
 pub(crate) mod direct_files;
 pub(crate) use calls::push::{build_call_push_subscription_request, resolve_call_push_invite};

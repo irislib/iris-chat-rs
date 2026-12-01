@@ -226,7 +226,7 @@ jobs:
       - name: Install build tools
         run: |
           set -Eeuo pipefail
-          python3 scripts/release-build-inputs.py --install --work "$RUNNER_TEMP/iris-release-rust" --target aarch64-apple-ios --target aarch64-apple-ios-sim --tools ios
+          python3 scripts/release-build-inputs.py --install --work "$RUNNER_TEMP/iris-release-rust" --target aarch64-apple-ios --tools ios
       - name: Retain reviewed build inputs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -694,7 +694,7 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then tools=(--tools macos-cli); fi
           python3 scripts/release-build-inputs.py --install --work "$RUNNER_TEMP/iris-release-rust" --target "${{ matrix.target }}" "${tools[@]}"
       - name: Retain reviewed build inputs
-        if: always()
+        if: always() && runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: build-inputs-${{ matrix.platform }}-${{ needs.metadata.outputs.version_name }}-${{ needs.metadata.outputs.short_sha }}

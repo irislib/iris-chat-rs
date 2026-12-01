@@ -30,6 +30,7 @@ struct SettingsScreen: View {
     @State private var selectedPage: SettingsPage?
     @State private var supportBundleBusy = false
     @State private var supportBundleShareItem: SupportBundleShareItem?
+    @State private var supportBundleTempFileURL: URL?
     @State private var deviceRosterInput = ""
     @State private var showingDeviceRosterScanner = false
     @State private var scannedDeviceInput: String?
@@ -79,7 +80,12 @@ struct SettingsScreen: View {
             preferences: manager.state.preferences,
             manager: manager
         )
-        .sheet(item: $supportBundleShareItem) { item in
+        .sheet(item: $supportBundleShareItem, onDismiss: {
+            if let tempURL = supportBundleTempFileURL {
+                try? FileManager.default.removeItem(at: tempURL)
+                supportBundleTempFileURL = nil
+            }
+        }) { item in
             SupportBundleShareSheet(item: item)
         }
         .sheet(isPresented: $showingCallQuality) {
@@ -745,6 +751,10 @@ struct SettingsScreen: View {
                 manager.copyToClipboard(json)
                 return
             }
+            if let oldURL = supportBundleTempFileURL {
+                try? FileManager.default.removeItem(at: oldURL)
+            }
+            supportBundleTempFileURL = url
             supportBundleShareItem = SupportBundleShareItem(url: url)
         }
     }
@@ -764,6 +774,7 @@ struct SettingsScreen: View {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         do {
             try Data(json.utf8).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             return url
         } catch {
             return nil

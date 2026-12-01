@@ -90,13 +90,16 @@ class ReleaseInputPinTests(unittest.TestCase):
             self.assertIn(f'PROFILE="${{IRIS_{platform.upper()}_RUST_PROFILE:-debug}}"', script)
             host = script.split("build_host() {\n", 1)[1].split("\n}\n", 1)[0]
             targets = script.split(f"run_{platform}_rust() {{\n", 1)[1].split("\n}\n", 1)[0]
-            for scope, body in (("host", host), ("targets", targets)):
-                with self.subTest(platform=platform, scope=scope):
-                    commands = re.findall(r"^\s*cargo build([^\n]*)$", body, re.MULTILINE)
-                    self.assertEqual(len(commands), 2)
-                    for command in commands:
-                        self.assertIn("--locked", command.split())
-                    self.assertNotIn("--release", commands[1].split())
+            host_commands = re.findall(r"^\s*cargo build([^\n]*)$", host, re.MULTILINE)
+            self.assertGreaterEqual(len(host_commands), 1)
+            for command in host_commands:
+                self.assertIn("--locked", command.split())
+                self.assertNotIn("--release", command.split())
+            target_commands = re.findall(r"^\s*cargo build([^\n]*)$", targets, re.MULTILINE)
+            self.assertEqual(len(target_commands), 2)
+            for command in target_commands:
+                self.assertIn("--locked", command.split())
+            self.assertNotIn("--release", target_commands[1].split())
 
 
     def test_release_contract_runs_when_reviewed_build_inputs_change(self) -> None:

@@ -110,3 +110,88 @@ pub(super) fn parse_local_rendezvous_addr(value: &str) -> Result<SocketAddrV4, S
     }
     Ok(address)
 }
+
+impl AppCore {
+    pub(super) fn same_host_endpoint_config(&self) -> Option<DeviceSyncConfig> {
+        let logged_in = self.logged_in.as_ref()?;
+        let owner_hex = logged_in.owner_pubkey.to_hex();
+        let device_hex = logged_in.device_keys.public_key().to_hex();
+        let local_npub = fips_peer_from_hex(&device_hex)?.npub();
+        Some(DeviceSyncConfig {
+            key: format!("{owner_hex}:{device_hex}:local-only"),
+            owner_hex,
+            local_npub,
+            roster_at: 0,
+            secret_hex: logged_in.device_keys.secret_key().to_secret_hex(),
+            relay_urls: Vec::new(),
+            siblings: Vec::new(),
+            peers: Vec::new(),
+            nearby_ip_enabled: false,
+        })
+    }
+
+    pub(super) fn device_sync_config(&self) -> Option<DeviceSyncConfig> {
+        let logged_in = self.logged_in.as_ref()?;
+        let owner_hex = logged_in.owner_pubkey.to_hex();
+        let local_hex = logged_in.device_keys.public_key().to_hex();
+        let local_npub = fips_peer_from_hex(&local_hex)?.npub();
+        let roster = self.app_keys.get(&owner_hex);
+        let roster_at = self.device_sync_roster_at().unwrap_or_default();
+        let siblings = roster
+            .into_iter()
+            .flat_map(|roster| roster.devices.iter())
+            .filter(|device| self.device_sync_peer_is_authorized(&device.identity_pubkey_hex))
+            .filter_map(|device| fips_peer_from_hex(&device.identity_pubkey_hex))
+            .collect::<Vec<_>>();
+        let mut peer_by_npub = BTreeMap::new();
+        for peer in self
+            .app_keys
+            .values()
+            .flat_map(|known| known.devices.iter())
+            .filter(|device| device.identity_pubkey_hex != local_hex)
+            .filter_map(|device| fips_peer_from_hex(&device.identity_pubkey_hex))
+        {
+            peer_by_npub.insert(peer.npub(), peer);
+        }
+        for peer in &siblings {
+            peer_by_npub.insert(peer.npub(), *peer);
+        }
+        let peers = peer_by_npub.into_values().collect::<Vec<_>>();
+        let relay_urls = logged_in
+            .relay_urls
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let ble_requested = self.pending_host_ble.is_some() || self.host_ble_attached;
+        let nearby_ip_enabled =
+            self.preferences.nearby_enabled && self.preferences.nearby_lan_enabled;
+        if peers.is_empty() && siblings.is_empty() && !ble_requested && !nearby_ip_enabled {
+            return None;
+        }
+        let key = format!(
+            "{}:{}:{:?}:{}:{}:{}:{}",
+            owner_hex,
+            roster_at,
+            siblings,
+            peers
+                .iter()
+                .map(FipsPeerIdentity::npub)
+                .collect::<Vec<_>>()
+                .join(","),
+            relay_urls.join(","),
+            ble_requested,
+            nearby_ip_enabled
+        );
+        Some(DeviceSyncConfig {
+            key,
+            owner_hex,
+            local_npub,
+            roster_at,
+            secret_hex: logged_in.device_keys.secret_key().to_secret_hex(),
+            relay_urls,
+            siblings,
+            peers,
+            nearby_ip_enabled,
+        })
+    }
+}

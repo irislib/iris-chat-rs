@@ -137,7 +137,7 @@ jobs:
             scheme=IrisChatPhysical
             destination=generic/platform=iOS
           else
-            IRIS_MACOS_RUST_TARGETS=aarch64-apple-darwin ./scripts/macos-build macos-xcframework
+            IRIS_MACOS_BUILD_CLI=1 IRIS_MACOS_RUST_TARGETS=aarch64-apple-darwin ./scripts/macos-build macos-xcframework
             ./scripts/macos-build macos-xcodeproj
             project=macos/IrisChatMac.xcodeproj
             scheme=IrisChatMacUI

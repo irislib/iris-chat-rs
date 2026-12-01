@@ -125,28 +125,32 @@ fn prepare_platform(download: &Path) -> Result<Prepared> {
     ))
 }
 
-/// macOS: the running app's signer must also have signed the update.
+/// macOS: the running app's Apple-anchored signer and bundle ID must match the update.
 #[cfg(target_os = "macos")]
 pub(super) fn check_signature(running_app: Option<&Path>, prepared: &Prepared) -> Result<()> {
     let (Some(running_app), Prepared::AppBundle { bundle, .. }) = (running_app, prepared) else {
         return Ok(());
     };
     // Development builds are not signed by a team; nothing to compare.
-    let Some(team) = signing_team(running_app) else {
+    let Some((team, identifier)) = signing_identity(running_app) else {
         return Ok(());
     };
+    let requirement = format!(
+        "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\""
+    );
     run_tool(
         std::process::Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
+            .args(["--verify", "--deep", "--strict", "-R"])
+            .arg(&requirement)
             .arg(bundle),
         "verify the update's signature",
     )?;
-    match signing_team(bundle) {
-        Some(update_team) if update_team == team => Ok(()),
-        other => Err(anyhow!(
-            "update is signed by {}, expected {team}",
-            other.as_deref().unwrap_or("nobody")
+    match signing_identity(bundle) {
+        Some((update_team, update_id)) if update_team == team && update_id == identifier => Ok(()),
+        Some((update_team, update_id)) => Err(anyhow!(
+            "update is signed by {update_team} ({update_id}), expected {team} ({identifier})"
         )),
+        None => Err(anyhow!("update is not validly signed by {team}")),
     }
 }
 
@@ -156,18 +160,38 @@ pub(super) fn check_signature(_running_app: Option<&Path>, _prepared: &Prepared)
 }
 
 #[cfg(target_os = "macos")]
-fn signing_team(bundle: &Path) -> Option<String> {
+fn signing_identity(bundle: &Path) -> Option<(String, String)> {
     let output = std::process::Command::new("/usr/bin/codesign")
         .args(["-dv", "--verbose=2"])
         .arg(bundle)
         .output()
         .ok()?;
-    String::from_utf8_lossy(&output.stderr)
+    if !output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let team = stderr
         .lines()
         .find_map(|line| line.strip_prefix("TeamIdentifier="))
         .map(str::trim)
-        .filter(|team| !team.is_empty() && *team != "not set")
-        .map(str::to_owned)
+        .filter(|team| {
+            !team.is_empty()
+                && *team != "not set"
+                && team.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(str::to_owned)?;
+    let identifier = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Identifier="))
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+        .map(str::to_owned)?;
+    Some((team, identifier))
 }
 
 /// Install the prepared update. On macOS the new bundle replaces the old one

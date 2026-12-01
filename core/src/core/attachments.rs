@@ -209,23 +209,68 @@ fn parse_file_link(link: &str) -> Option<MessageAttachmentSnapshot> {
         return None;
     }
 
-    let filename = percent_decode(filename_encoded);
+    let filename = sanitize_attachment_filename(&percent_decode(filename_encoded));
     Some(MessageAttachmentSnapshot {
         uploaded_urls: Vec::new(),
         nhash: nhash.to_string(),
-        filename,
+        filename: filename.clone(),
         filename_encoded: filename_encoded.to_string(),
         htree_url: format!("htree://{nhash}/{filename_encoded}"),
         is_image: has_extension(
-            filename_encoded,
+            &filename,
             &["jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "avif"],
         ),
-        is_video: has_extension(filename_encoded, &["mp4", "webm", "mov", "avi", "mkv"]),
-        is_audio: has_extension(
-            filename_encoded,
-            &["mp3", "wav", "ogg", "flac", "m4a", "aac"],
-        ),
+        is_video: has_extension(&filename, &["mp4", "webm", "mov", "avi", "mkv"]),
+        is_audio: has_extension(&filename, &["mp3", "wav", "ogg", "flac", "m4a", "aac"]),
     })
+}
+
+fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let basename = raw
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    let cleaned: String = basename
+        .chars()
+        .filter(|&ch| !ch.is_control() && !is_bidi_format_char(ch) && !"/\\<>:\"|?*".contains(ch))
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return "attachment".to_string();
+    }
+    const MAX_BYTES: usize = 200;
+    if trimmed.len() <= MAX_BYTES {
+        return trimmed.to_string();
+    }
+    let (stem, ext) = match trimmed.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 16 => (s, Some(e)),
+        _ => (trimmed, None),
+    };
+    let budget = match ext {
+        Some(e) => MAX_BYTES.saturating_sub(e.len() + 1),
+        None => MAX_BYTES,
+    };
+    let mut end = budget.min(stem.len());
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    match ext {
+        Some(e) if end > 0 => format!("{}.{}", &stem[..end], e),
+        Some(e) => format!("attachment.{e}"),
+        None if end > 0 => stem[..end].to_string(),
+        None => "attachment".to_string(),
+    }
 }
 
 fn is_valid_nhash(nhash: &str) -> bool {

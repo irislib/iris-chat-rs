@@ -59,6 +59,7 @@ class IrisCallService : Service() {
             .setAction("end").setData(uri).putExtra("callId", call.callId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val answer = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java)
             .setAction("to.iris.chat.ANSWER_CALL").setData(uri).putExtra("callId", call.callId)
+            .putExtra(to.iris.chat.core.AppContainer.EXTRA_CALL_ANSWER_TOKEN, container.internalCallAnswerToken)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val person = Person.Builder().setName(call.peerName.ifBlank { "Iris call" }).setImportant(true).build()

@@ -444,6 +444,13 @@ impl AppCore {
 
     pub(super) fn set_mobile_push_server_url(&mut self, url: &str) {
         let normalized = url.trim().to_string();
+        if !normalized.is_empty()
+            && !super::mobile_push::subscriptions::is_allowed_mobile_push_base_url(&normalized)
+        {
+            self.state.toast = Some("Push server URL must use https://".to_string());
+            self.emit_state();
+            return;
+        }
         if self.preferences.mobile_push_server_url == normalized {
             return;
         }

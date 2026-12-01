@@ -196,7 +196,11 @@ class MainActivity : ComponentActivity() {
                 returnAfterCallId = intent?.getStringExtra("callId")
             }
             if (intent?.action == "to.iris.chat.ANSWER_CALL") {
-                intent.getStringExtra("callId")?.let(container.callRuntime::requestAnswer)
+                val provided = intent.getStringExtra(AppContainer.EXTRA_CALL_ANSWER_TOKEN)?.toByteArray()
+                val expected = container.internalCallAnswerToken.toByteArray()
+                if (provided != null && java.security.MessageDigest.isEqual(provided, expected)) {
+                    intent.getStringExtra("callId")?.let(container.callRuntime::requestAnswer)
+                }
             }
             intent?.action = null
             return

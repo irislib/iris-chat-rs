@@ -285,6 +285,8 @@ public partial class Avatar : UserControl
             : Array.Empty<string>();
     }
 
+    private const int MaxAvatarBytes = 10 * 1024 * 1024;
+
     private static async Task<byte[]?> LoadImageBytesAsync(string url, bool isProxy)
     {
         if (TryParseNhash(url, out var nhash))
@@ -296,9 +298,16 @@ public partial class Avatar : UserControl
         if (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
             url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
-            return isProxy ? await LoadProxyImageBytesAsync(url) : await Http.GetByteArrayAsync(url);
+            return isProxy ? await LoadProxyImageBytesAsync(url) : await LoadDirectImageBytesAsync(url);
         }
-        return File.Exists(url) ? await File.ReadAllBytesAsync(url) : null;
+        return null;
+    }
+
+    private static async Task<byte[]?> LoadDirectImageBytesAsync(string url)
+    {
+        using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+        response.EnsureSuccessStatusCode();
+        return await ReadBoundedBytesAsync(response, MaxAvatarBytes);
     }
 
     private static async Task<byte[]?> LoadProxyImageBytesAsync(string url)
@@ -307,7 +316,7 @@ public partial class Avatar : UserControl
         var current = origin;
         for (var redirects = 0; redirects < 10; redirects++)
         {
-            using var response = await ProxyHttp.GetAsync(current);
+            using var response = await ProxyHttp.GetAsync(current, HttpCompletionOption.ResponseHeadersRead);
             var status = (int)response.StatusCode;
             if (status is 301 or 302 or 303 or 307 or 308)
             {
@@ -320,9 +329,28 @@ public partial class Avatar : UserControl
                 continue;
             }
             response.EnsureSuccessStatusCode();
-            return await response.Content.ReadAsByteArrayAsync();
+            return await ReadBoundedBytesAsync(response, MaxAvatarBytes);
         }
         return null;
+    }
+
+    private static async Task<byte[]?> ReadBoundedBytesAsync(HttpResponseMessage response, int maxBytes)
+    {
+        if (response.Content.Headers.ContentLength is long declared && declared > maxBytes)
+            return null;
+        await using var stream = await response.Content.ReadAsStreamAsync();
+        using var ms = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        var total = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer);
+            if (read == 0) break;
+            total += read;
+            if (total > maxBytes) return null;
+            ms.Write(buffer, 0, read);
+        }
+        return ms.ToArray();
     }
 
     private static BitmapImage? DecodeAvatarImage(byte[] data)

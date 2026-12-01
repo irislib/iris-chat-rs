@@ -1,9 +1,33 @@
 //! Bounded normal invite-response discovery. No URLs or recipient keys come from a push.
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LOOKUP_BUDGET: Duration = Duration::from_millis(1800);
+const MAX_CONCURRENT_LOOKUPS: usize = 2;
+
+static ACTIVE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+struct LookupPermit;
+
+impl LookupPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_LOOKUPS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONCURRENT_LOOKUPS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for LookupPermit {
+    fn drop(&mut self) {
+        ACTIVE_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub(super) async fn fetch(id: EventId, urls: Vec<String>) -> Option<Event> {
+    let _permit = LookupPermit::try_acquire()?;
     search(Some(id), None, urls, |event| Some(event.clone())).await
 }
 
@@ -76,13 +100,15 @@ pub(super) fn recover_preview(
     wake: CallWake,
     urls: Vec<String>,
 ) -> Option<ProtocolDecryptedMessage> {
+    let permit = LookupPermit::try_acquire()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // FFI may be called on a small Swift cooperative stack. Poll network futures
     // on a bounded dedicated stack, never on the caller's stack/runtime.
-    std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name("call-bootstrap".into())
         .stack_size(4 * 1024 * 1024)
         .spawn(move || {
+            let _permit = permit;
             let recover = || {
                 let mut engine = super::super::super::mobile_push::direct_message_preview_engine(
                     &data_dir,
@@ -90,10 +116,17 @@ pub(super) fn recover_preview(
                     &keys,
                 )?;
                 let recipient = engine.local_invite_response_pubkey();
-                let id = wake
-                    .bootstrap_event_id
-                    .as_deref()
-                    .and_then(|id| EventId::from_hex(id).ok());
+                // Never subscribe to an untrusted push bootstrapEventId on the
+                // same socket as the locally derived invite-response pubkey;
+                // doing so would let a relay link the victim's device pubkey to
+                // its ephemeral invite-response key via an attacker-chosen ID.
+                let id = if recipient.is_some() {
+                    None
+                } else {
+                    wake.bootstrap_event_id
+                        .as_deref()
+                        .and_then(|id| EventId::from_hex(id).ok())
+                };
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -109,7 +142,7 @@ pub(super) fn recover_preview(
                 }))
             };
             let _ = tx.send(recover());
-        })
-        .ok()?;
+        });
+    spawn.ok()?;
     rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
 }

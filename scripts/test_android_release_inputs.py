@@ -208,7 +208,9 @@ class AndroidReleaseInputTests(unittest.TestCase):
             binary = work / "cargo-ndk/bin/cargo-ndk"
             binary.parent.mkdir(parents=True)
             binary.write_text("fixture")
+        (self.root / "scripts").symlink_to(MODULE.ROOT / "scripts")
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_ENV": str(envfile), "GITHUB_PATH": str(pathfile)}), \
+                patch.object(MODULE, "ROOT", self.root), \
                 patch.object(MODULE.Path, "home", return_value=self.root / "home"), \
                 patch.object(MODULE.platform, "system", return_value="Linux"), \
                 patch.object(MODULE.platform, "machine", return_value="x86_64"), \

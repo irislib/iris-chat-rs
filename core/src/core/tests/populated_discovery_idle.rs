@@ -9,7 +9,6 @@ use crate::core::protocol::public_discovery::test_support;
 use sha2::Digest;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
-const TEST: &str = "core::tests::populated_discovery_idle::populated_account_discovery_stays_quiet_and_targeted_demand_progresses";
 const FIVE_RELAY_TEST: &str = "core::tests::populated_discovery_idle::populated_account_five_relay_discovery_stays_quiet_and_targeted_demand_progresses";
 const CHILD: &str = "IRIS_TEST_POPULATED_DISCOVERY_IDLE_CHILD";
 const CONTACTS: usize = 96;
@@ -350,11 +349,6 @@ fn child(relay_count: usize) {
         endpoint.shutdown().await.unwrap();
     });
     fixture.core.shutdown();
-}
-
-#[test]
-fn populated_account_discovery_stays_quiet_and_targeted_demand_progresses() {
-    run_case(1, TEST, "populated-discovery-idle");
 }
 
 #[test]

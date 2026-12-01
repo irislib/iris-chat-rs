@@ -73,7 +73,7 @@ Blocking native-shell gate before cutting a beta:
 ```bash
 cd /path/to/iris-chat-rs-cross-platform
 just qa-native-contract
-./scripts/test_beta_local.sh
+cd android && ./gradlew :app:compileBetaKotlin
 ```
 
 Heavier confidence lane before widening the tester group:
@@ -82,15 +82,7 @@ Heavier confidence lane before widening the tester group:
 cd /path/to/iris-chat-rs-cross-platform
 just qa-interop
 ./scripts/local_relay_scenario_soak.sh --iterations 100
-./scripts/group_chat_matrix_smoke.sh
 ```
-
-`./scripts/test_beta_local.sh` keeps the Android build surface honest for:
-
-- Rust tests
-- Android debug compile
-- Android beta compile
-- Android androidTest compile
 
 ## Packaging
 

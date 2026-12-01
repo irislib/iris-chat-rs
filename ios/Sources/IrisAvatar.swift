@@ -116,6 +116,8 @@ enum IrisAvatarImageCache {
     }
 }
 
+private let maxHttpAvatarBytes = 10 * 1024 * 1024
+
 func loadIrisHttpAvatarImage(
     urls: [String],
     originalURL: String,
@@ -129,10 +131,27 @@ func loadIrisHttpAvatarImage(
         do {
             let redirectDelegate = allowOriginalRedirects && urlString == originalURL
                 ? nil : IrisImageProxyRedirectDelegate(origin: url)
-            let (data, response) = try await session.data(for: URLRequest(url: url), delegate: redirectDelegate)
+            let (bytes, response) = try await session.bytes(for: URLRequest(url: url), delegate: redirectDelegate)
             guard !Task.isCancelled else { return nil }
             guard let response = response as? HTTPURLResponse,
                   (200..<300).contains(response.statusCode),
+                  response.expectedContentLength <= Int64(maxHttpAvatarBytes) else {
+                continue
+            }
+            var data = Data()
+            if response.expectedContentLength > 0 {
+                data.reserveCapacity(Int(response.expectedContentLength))
+            }
+            var exceeded = false
+            for try await byte in bytes {
+                if data.count >= maxHttpAvatarBytes {
+                    exceeded = true
+                    break
+                }
+                data.append(byte)
+            }
+            guard !exceeded,
+                  !Task.isCancelled,
                   let image = await loadIrisAvatarImage(data: data, maxPixelSize: maxPixelSize) else {
                 continue
             }

@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-
-set -Eeuo pipefail
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IRIS_SOURCE_FILE_SIZE_SCOPE=rust exec "${ROOT_DIR}/scripts/check-source-file-sizes"

@@ -329,6 +329,7 @@ val buildRustHostDebug by tasks.registering(Exec::class) {
     commandLine(
         cargoBinary.absolutePath,
         "build",
+        "--lib",
         "--locked",
         "--manifest-path",
         rustManifestPath.absolutePath,
@@ -424,6 +425,7 @@ fun registerRustAndroidTask(
                 "--manifest-path",
                 rustManifestPath.absolutePath,
                 "build",
+                "--lib",
                 "--locked",
             )
         if (releaseMode) {

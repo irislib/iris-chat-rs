@@ -338,8 +338,8 @@ class HostedSelection(unittest.TestCase):
                     self.assertTrue(any(fnmatch.fnmatchcase(changed, pattern) for pattern in paths))
         self.assertIn('scripts/test_release_publish_guard', workflow)
         guard = (root / 'scripts/test_release_publish_guard').read_text()
-        self.assertIn('unittest discover', guard)
-        self.assertIn("-p 'test_*.py'", guard)
+        self.assertIn('loader.discover', guard)
+        self.assertIn('pattern="test_*.py"', guard)
 
 
     def test_standalone_upgrade_edits_run_contract_without_native_builds(self):

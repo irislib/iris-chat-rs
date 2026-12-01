@@ -120,6 +120,7 @@ fn private_block_mobile_push_decryption_and_cache_suppress_blocked_period() {
                 1,
             );
             core.apply_group_roster_snapshot(shared, 200);
+            core.persist_best_effort_inner();
         }
         core.app_store.bind_account(owner.public_key()).unwrap();
         let invite = core

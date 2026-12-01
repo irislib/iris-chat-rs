@@ -236,7 +236,9 @@ pub(super) fn capacity_experiment_with_watchdog(test: &str, watchdog: Duration) 
     } else {
         format!("core::protocol::anonymous_reads::tests::{test}")
     };
-    if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
+    if std::env::var(CHILD).as_deref() == Ok(name.as_str())
+        || std::env::var_os("NEXTEST_RUN_ID").is_some()
+    {
         return false;
     }
     let executable = std::env::current_exe().expect("test executable");

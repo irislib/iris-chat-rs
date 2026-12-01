@@ -119,6 +119,7 @@ impl BoundedBlossomStore {
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("could not start profile blob client: {error}"))?;
         Ok(Self {

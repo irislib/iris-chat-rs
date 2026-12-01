@@ -9,22 +9,22 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 PLATFORM_LOCKS = (ROOT / "core" / "Cargo.lock", ROOT / "linux" / "Cargo.lock")
 EXPECTED = {
-    "hashtree-blossom": "0.3.0",
-    "hashtree-resolver": "0.3.0",
-    "hashtree-updater": "0.3.0",
-    "nvpn-fips-core": "0.4.123",
-    "nvpn-fips-endpoint": "0.4.123",
+    "hashtree-blossom": "0.3.1",
+    "hashtree-resolver": "0.3.2",
+    "hashtree-updater": "0.3.1",
+    "nvpn-fips-core": "0.4.125",
+    "nvpn-fips-endpoint": "0.4.125",
     "nvpn-fips-tcp": "0.2.6",
-    "nvpn-fips-tcp-endpoint": "0.2.57",
-    "hashtree-config": "0.2.83",
-    "hashtree-core": "0.3.1",
-    "hashtree-index": "0.3.0",
-    "hashtree-lmdb": "0.3.0",
-    "hashtree-fips-transport": "0.5.0",
-    "hashtree-network": "0.3.0",
+    "nvpn-fips-tcp-endpoint": "0.2.59",
+    "hashtree-config": "0.2.84",
+    "hashtree-core": "0.3.3",
+    "hashtree-index": "0.3.1",
+    "hashtree-lmdb": "0.3.1",
+    "hashtree-fips-transport": "0.5.3",
+    "hashtree-network": "0.4.1",
     "nostr-pubsub": "0.1.24",
-    "nostr-pubsub-fips": "0.6.5",
-    "nostr-pubsub-reconcile": "0.1.3",
+    "nostr-pubsub-fips": "0.6.8",
+    "nostr-pubsub-reconcile": "0.1.4",
     "nostr-pubsub-relay": "0.1.16",
     "nostr-pubsub-social-graph": "0.3.2",
     "nostr-social-graph": "0.2.4",
@@ -150,18 +150,18 @@ class DependencyLockConsistencyTests(unittest.TestCase):
 
     def test_core_manifest_pins_gated_fips_stack_exactly(self):
         manifest = (ROOT / "core" / "Cargo.toml").read_text(encoding="utf-8")
-        self.assertRegex(manifest, r'(?m)^nvpn-fips-core = \{ version = "=0\.4\.123",', "fips-core must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^nvpn-fips-endpoint = \{ version = "=0\.4\.123" \}$', "fips-endpoint must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nvpn-fips-core = \{ version = "=0\.4\.125",', "fips-core must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nvpn-fips-endpoint = \{ version = "=0\.4\.125" \}$', "fips-endpoint must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp = \{ version = "=0\.2\.6" \}$', "fips-tcp must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp-endpoint = \{ version = "=0\.2\.57" \}$', "fips-tcp-endpoint must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-config = "=0\.2\.83"$', "Hashtree config must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-core = "=0\.3\.1"$', "Hashtree core must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-fips-transport = "=0\.5\.0"$', "Hashtree/FIPS transport must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-network = "=0\.3\.0"$', "Hashtree network must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp-endpoint = \{ version = "=0\.2\.59" \}$', "fips-tcp-endpoint must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-config = "=0\.2\.84"$', "Hashtree config must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-core = "=0\.3\.3"$', "Hashtree core must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-fips-transport = "=0\.5\.3"$', "Hashtree/FIPS transport must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-network = "=0\.4\.1"$', "Hashtree network must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-identity = "=0\.6\.0"$', "nostr-identity must stay on the gated release")
         self.assertIn(f'nostr-pubsub = "={EXPECTED["nostr-pubsub"]}"', manifest.splitlines())
-        self.assertRegex(manifest, r'(?m)^nostr-pubsub-fips = "=0\.6\.5"$', "nostr-pubsub-fips must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^nostr-pubsub-reconcile = "=0\.1\.3"$', "nostr-pubsub-reconcile must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nostr-pubsub-fips = "=0\.6\.8"$', "nostr-pubsub-fips must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nostr-pubsub-reconcile = "=0\.1\.4"$', "nostr-pubsub-reconcile must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-relay = "=0\.1\.16"$', "nostr-pubsub-relay must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-social-graph = "=0\.2\.4"$', "Direct graph consumer needs the accepted graph release")
         # Direct and pubsub/memory consumers share the reviewed revision-aware graph.
@@ -175,7 +175,7 @@ class DependencyLockConsistencyTests(unittest.TestCase):
     def test_revision_aware_provider_archives_are_the_accepted_tuple(self):
         checksums = {
             "nostr-pubsub": "aaf0527b041e92a7c1c5a404e07457cd917e85644dae2f1ca43b9f5c2ea498f5",
-            "nostr-pubsub-fips": "3ed00bcf7627f4b9ab1c4185d72d130637b32a9e9270c11edcc113208eacdea6",
+            "nostr-pubsub-fips": "b18f9e50b9fd71fd6a05f19f47cc5d17d93856432e5d2fe1e7876dea5cc40e7d",
             "nostr-pubsub-social-graph": "d5f30fb3320c0c24c66763a2aafa06b79f300611003e733f5268fbe5c5c00539",
             "nostr-social-memory": "4b28fbf489df058c877fba6d660d041883683d40272b5dbb8cf56679f1c105a1",
         }

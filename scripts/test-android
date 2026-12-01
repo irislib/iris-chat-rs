@@ -15,11 +15,6 @@ resolve_serial() {
   "$ROOT/scripts/run_android_emulators.sh" --headless "$ANDROID_TEST_AVD" | awk 'END { print $2 }'
 }
 
-(
-  cd "$ANDROID_DIR"
-  ./gradlew :app:compileDebugKotlin :app:compileDebugAndroidTestKotlin
-)
-
 serial="$(resolve_serial)"
 if [[ -z "${serial:-}" ]]; then
   echo "No Android device or emulator available." >&2
@@ -28,5 +23,5 @@ fi
 
 (
   cd "$ANDROID_DIR"
-  ANDROID_SERIAL="$serial" ./gradlew :app:connectedDebugAndroidTest
+  ANDROID_SERIAL="$serial" ./gradlew :app:testDebugUnitTest :app:connectedDebugAndroidTest
 )

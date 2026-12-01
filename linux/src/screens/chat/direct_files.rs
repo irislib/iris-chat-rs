@@ -35,7 +35,38 @@ pub(super) fn card(
                 open.set_widget_name(&format!("chatDirectTransferOpen-{}", transfer.id));
                 let path = path.clone();
                 open.connect_clicked(move |_| {
-                    let file = gtk::gio::File::for_path(&path);
+                    let target = std::path::Path::new(&path);
+                    let dangerous =
+                        target
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "desktop"
+                                        | "sh"
+                                        | "bash"
+                                        | "zsh"
+                                        | "py"
+                                        | "pl"
+                                        | "rb"
+                                        | "appimage"
+                                        | "run"
+                                        | "bin"
+                                        | "exe"
+                                        | "jar"
+                                        | "msi"
+                                        | "bat"
+                                        | "cmd"
+                                        | "ps1"
+                                )
+                            });
+                    let open_target = if dangerous {
+                        target.parent().unwrap_or(target)
+                    } else {
+                        target
+                    };
+                    let file = gtk::gio::File::for_path(open_target);
                     let _ = gtk::gio::AppInfo::launch_default_for_uri(
                         file.uri().as_str(),
                         gtk::gio::AppLaunchContext::NONE,

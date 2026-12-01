@@ -2,7 +2,9 @@ package to.iris.chat.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.runtime.compositionLocalOf
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.currentCoroutineContext
@@ -48,6 +50,8 @@ internal suspend fun loadHttpImage(
     return null
 }
 
+private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
 private fun readImage(source: String, allowCrossOriginRedirects: Boolean): ByteArray? {
     var url = URL(source)
     val initialUrl = url
@@ -59,7 +63,11 @@ private fun readImage(source: String, allowCrossOriginRedirects: Boolean): ByteA
             connection.readTimeout = 15_000
             connection.instanceFollowRedirects = false
             val status = connection.responseCode
-            if (status in 200..299) return connection.inputStream.use { it.readBytes() }
+            if (status in 200..299) {
+                val declared = connection.contentLengthLong
+                if (declared > MAX_IMAGE_BYTES) return null
+                return connection.inputStream.use { readBounded(it, MAX_IMAGE_BYTES) }
+            }
             if (status !in listOf(301, 302, 303, 307, 308)) return null
             val location = connection.getHeaderField("Location") ?: return null
             val redirected = URL(url, location)
@@ -70,6 +78,20 @@ private fun readImage(source: String, allowCrossOriginRedirects: Boolean): ByteA
         }
     }
     return null
+}
+
+private fun readBounded(input: InputStream, maxBytes: Int): ByteArray? {
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
 }
 
 private fun sameOrigin(first: URL, second: URL): Boolean =

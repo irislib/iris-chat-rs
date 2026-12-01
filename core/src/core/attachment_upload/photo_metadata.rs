@@ -216,7 +216,7 @@ fn jpeg(source: &Source) -> Result<Plan> {
             0xee if body.starts_with(b"Adobe") => {
                 jpeg_segment(&mut out, marker, slice(&body, 0, 12)?)
             }
-            0xe0..=0xef | 0xfe => {} // All other application records and comments.
+            0xe0..=0xef | 0xf0..=0xfd | 0xfe => {} // All other application, reserved, and comment records.
             _ => jpeg_segment(&mut out, marker, &body),
         }
         at += len;

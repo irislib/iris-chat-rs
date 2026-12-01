@@ -176,6 +176,7 @@ impl DirectFileDestination for DirectoryDestination {
         }
         for (partial, path) in state.partial.iter().zip(&state.paths) {
             fs::rename(partial, path)?;
+            mark_downloaded_file_quarantine(path);
         }
         #[cfg(unix)]
         {
@@ -193,5 +194,52 @@ impl DirectFileDestination for DirectoryDestination {
         if let Ok(mut state) = self.state.lock() {
             state.take();
         }
+    }
+}
+
+fn mark_downloaded_file_quarantine(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let _ = fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn setxattr(
+                path: *const c_char,
+                name: *const c_char,
+                value: *const c_void,
+                size: usize,
+                position: u32,
+                options: c_int,
+            ) -> c_int;
+        }
+        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let value = format!("0081;{secs:x};Iris Chat;");
+            let attr = c"com.apple.quarantine";
+            // Safety: `c_path` and `attr` are NUL-terminated C strings, and `value`
+            // points to `value.len()` valid bytes for the duration of the syscall.
+            unsafe {
+                let _ = setxattr(
+                    c_path.as_ptr(),
+                    attr.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = path;
     }
 }

@@ -189,10 +189,26 @@ enum PlatformClipboard {
 }
 
 enum PlatformDocumentOpener {
+    #if os(macOS)
+    private static let dangerousExtensions: Set<String> = [
+        "app", "terminal", "command", "tool", "sh", "zsh", "bash", "csh", "ksh",
+        "scpt", "scptd", "applescript", "workflow", "action", "inetloc", "webloc",
+        "fileloc", "pkg", "mpkg", "dmg", "iso", "jar", "exe", "bat", "cmd", "ps1",
+        "vbs", "js", "hta", "lnk", "mobileconfig", "prefpane", "osax", "plugin",
+        "xpc", "kext", "py", "rb", "pl",
+    ]
+    #endif
+
     static func open(_ url: URL) -> Bool {
         #if os(iOS)
         return IrisDocumentInteractionPresenter.shared.present(url)
         #elseif os(macOS)
+        let ext = url.pathExtension.lowercased()
+        if url.isFileURL && dangerousExtensions.contains(ext) {
+            // Never directly execute received scripts/terminals/bundles; reveal in Finder instead.
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            return true
+        }
         return NSWorkspace.shared.open(url)
         #else
         return false

@@ -301,7 +301,11 @@ parallel_step_start "Homebrew tap packaging" "${ROOT_DIR}/scripts/test_homebrew_
 fast_status=0
 prereq_status=0
 if [[ "$RUN_FAST" == "1" ]]; then
-  run_step "fast local tests" "${ROOT_DIR}/scripts/test_fast.sh" || fast_status=$?
+  rust_qual=0
+  if [[ "$MODE" == "full" ]]; then
+    rust_qual=1
+  fi
+  run_step "fast local tests" env IRIS_FAST_SKIP_PY_CONTRACTS=1 IRIS_RUST_QUALIFICATION="$rust_qual" "${ROOT_DIR}/scripts/test_fast.sh" || fast_status=$?
 else
   echo "Skipping fast local tests; caller supplied an already-passed fast tier."
 fi

@@ -134,14 +134,54 @@ impl AppCore {
             self.calls.dispositions.pop_front();
         }
     }
+    pub(super) fn call_owner_authorizes_device(&self, owner: &str, device: &str) -> bool {
+        self.app_keys.get(owner).is_some_and(|keys| {
+            keys.created_at_secs > 0 && keys.devices.iter().any(|d| d.identity_pubkey_hex == device)
+        })
+    }
     fn call_owner(&self, source: &str) -> Option<String> {
-        self.app_keys
-            .values()
-            .find(|keys| {
-                keys.created_at_secs > 0
-                    && keys.devices.iter().any(|d| d.identity_pubkey_hex == source)
-            })
-            .map(|keys| keys.owner_pubkey_hex.clone())
+        if let Some(active) = &self.calls.active {
+            if self.call_owner_authorizes_device(&active.owner, source) {
+                return Some(active.owner.clone());
+            }
+        }
+        if let Ok(source_pk) = PublicKey::from_hex(source) {
+            if let Some(hint) = self
+                .protocol_engine
+                .as_ref()
+                .and_then(|engine| engine.owner_hint_for_device(source_pk))
+                .filter(|hint| hint.verified)
+            {
+                let hint_owner = hint.owner.to_hex();
+                if self.call_owner_authorizes_device(&hint_owner, source) {
+                    return Some(hint_owner);
+                }
+            }
+        }
+        let mut allowed_match: Option<String> = None;
+        let mut any_match: Option<String> = None;
+        let mut any_ambiguous = false;
+        for keys in self.app_keys.values() {
+            if keys.created_at_secs == 0
+                || !keys.devices.iter().any(|d| d.identity_pubkey_hex == source)
+            {
+                continue;
+            }
+            if self.call_contact_allowed(&keys.owner_pubkey_hex) {
+                if allowed_match
+                    .as_deref()
+                    .is_some_and(|existing| existing != keys.owner_pubkey_hex)
+                {
+                    return None;
+                }
+                allowed_match = Some(keys.owner_pubkey_hex.clone());
+            } else if any_match.is_none() {
+                any_match = Some(keys.owner_pubkey_hex.clone());
+            } else if any_match.as_deref() != Some(keys.owner_pubkey_hex.as_str()) {
+                any_ambiguous = true;
+            }
+        }
+        allowed_match.or_else(|| (!any_ambiguous).then_some(any_match).flatten())
     }
     pub(super) fn call_contact_allowed(&self, owner: &str) -> bool {
         !self.is_owner_blocked(owner)
@@ -503,7 +543,7 @@ impl AppCore {
             || active
                 .peer
                 .as_ref()
-                .is_some_and(|p| self.call_owner(p).as_deref() != Some(&active.owner))
+                .is_some_and(|p| !self.call_owner_authorizes_device(&active.owner, p))
         {
             self.finish_call("Call ended");
             return;

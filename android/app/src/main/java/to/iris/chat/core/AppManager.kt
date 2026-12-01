@@ -1135,8 +1135,8 @@ class AppManager(
                 IrisDebugLog.d(
                     TAG,
                     "reconcile rev=${reconciledState.rev} screen=${reconciledState.router.defaultScreen} " +
-                        "chatList=${reconciledState.chatList.size} activeChat=${reconciledState.currentChat?.chatId.orEmpty()} " +
-                        "toast=${reconciledState.toast.orEmpty()}",
+                        "chatList=${reconciledState.chatList.size} hasActiveChat=${reconciledState.currentChat != null} " +
+                        "hasToast=${!reconciledState.toast.isNullOrEmpty()}",
                 )
                 publishState(reconciledState)
                 scheduleMobilePushSyncIfNeeded(reconciledState, cachedAccountBundle?.mobilePushAuthNsec)

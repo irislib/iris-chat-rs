@@ -12,8 +12,10 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
+import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -52,7 +54,9 @@ class AndroidSelfUpdateManager(
     private val dataStore: DataStore<Preferences>,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher,
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .followSslRedirects(false)
+        .build(),
 ) {
     private val appContext = context.applicationContext
     private val stateFlow =
@@ -245,8 +249,10 @@ class AndroidSelfUpdateManager(
         if (assetUrl.isNullOrBlank() || stateFlow.value.downloading) return
         checkMutex.withLock {
             stateFlow.update { it.copy(downloading = true, status = "Downloading ${it.version}") }
+            var downloadedFile: File? = null
             try {
-                val file = downloadApk(assetUrl, stateFlow.value.version)
+                val file = downloadApk(assetUrl)
+                downloadedFile = file
                 verifyDownloadedApk(file)
                 downloadedApk = file
                 stateFlow.update {
@@ -257,6 +263,7 @@ class AndroidSelfUpdateManager(
                     )
                 }
             } catch (error: Exception) {
+                downloadedFile?.delete()
                 downloadedApk = null
                 stateFlow.update {
                     it.copy(
@@ -291,7 +298,7 @@ class AndroidSelfUpdateManager(
             ReleaseManifest(tag = json.optString("tag"), assets = assets)
         }
 
-    private suspend fun downloadApk(assetUrl: String, version: String): File =
+    private suspend fun downloadApk(assetUrl: String): File =
         withContext(ioDispatcher) {
             val downloadDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
             downloadDir.listFiles()?.forEach { file ->
@@ -299,53 +306,97 @@ class AndroidSelfUpdateManager(
                     file.delete()
                 }
             }
-            val fileName =
-                assetUrl
-                    .substringAfterLast('/')
-                    .substringBefore('?')
-                    .takeIf { it.endsWith(".apk", ignoreCase = true) }
-                    ?: "iris-chat-$version.apk"
-            val destination = File(downloadDir, fileName)
+            // Always use a fixed safe filename so untrusted manifest tags or asset URLs
+            // can never traverse outside cacheDir/updates/.
+            val destination = File(downloadDir, PENDING_UPDATE_FILENAME)
             if (destination.exists()) destination.delete()
             copyUrlToFile(assetUrl, destination)
             destination
         }
 
     private fun verifyDownloadedApk(file: File) {
+        val archiveFlags = signingInfoFlags()
         val info =
-            appContext.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            appContext.packageManager.archivePackageInfoCompat(file.absolutePath, archiveFlags)
                 ?: throw IllegalStateException("Downloaded file was not an app")
         if (info.packageName != appContext.packageName) {
             throw IllegalStateException("Downloaded app did not match Iris Chat")
         }
+        val currentInfo = appContext.packageManager.currentPackageInfo(archiveFlags)
         val downloadedVersion = info.longVersionCodeCompat()
-        val currentVersion = appContext.packageManager.currentPackageInfo().longVersionCodeCompat()
+        val currentVersion = currentInfo.longVersionCodeCompat()
         if (downloadedVersion <= currentVersion) {
             throw IllegalStateException("Downloaded app was not newer")
+        }
+        val expectedCerts = currentInfo.signingCertSha256Digests()
+        val downloadedCerts = info.signingCertSha256Digests()
+        if (expectedCerts.isEmpty() || downloadedCerts.isEmpty() || expectedCerts.intersect(downloadedCerts).isEmpty()) {
+            throw IllegalStateException("Downloaded app signature did not match Iris Chat")
         }
     }
 
     private fun readString(url: String): String =
         String(readBytes(url), Charsets.UTF_8)
 
-    private fun readBytes(url: String): ByteArray {
+    private fun validateUpdateUri(url: String): URI {
         val uri = URI(url)
+        val scheme = uri.scheme?.lowercase()
+        if (scheme == "https" && !uri.host.isNullOrBlank()) {
+            return uri
+        }
+        if (BuildConfig.DEBUG) {
+            if (scheme == "file") return uri
+            if (scheme == "http" && uri.host?.lowercase() in setOf("127.0.0.1", "localhost", "10.0.2.2", "::1")) {
+                return uri
+            }
+        }
+        throw IllegalStateException("Update URL must use https://")
+    }
+
+    private fun readBytes(url: String): ByteArray {
+        val uri = validateUpdateUri(url)
         if (uri.scheme.equals("file", ignoreCase = true)) {
-            return File(uri).readBytes()
+            val file = File(uri)
+            if (file.length() > MAX_MANIFEST_BYTES) {
+                throw IllegalStateException("Update manifest is too large")
+            }
+            return file.readBytes()
         }
         val request = Request.Builder().url(url).build()
         httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Update server returned ${response.code}")
             }
-            return response.body.bytes()
+            val body = response.body
+            if (body.contentLength() > MAX_MANIFEST_BYTES) {
+                throw IllegalStateException("Update manifest is too large")
+            }
+            body.byteStream().use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_MANIFEST_BYTES) {
+                        throw IllegalStateException("Update manifest is too large")
+                    }
+                    out.write(buffer, 0, read)
+                }
+                return out.toByteArray()
+            }
         }
     }
 
     private fun copyUrlToFile(url: String, destination: File) {
-        val uri = URI(url)
+        val uri = validateUpdateUri(url)
         if (uri.scheme.equals("file", ignoreCase = true)) {
-            File(uri).copyTo(destination, overwrite = true)
+            val file = File(uri)
+            if (file.length() > MAX_APK_BYTES) {
+                throw IllegalStateException("Downloaded update is too large")
+            }
+            file.copyTo(destination, overwrite = true)
             return
         }
         val request = Request.Builder().url(url).build()
@@ -353,9 +404,23 @@ class AndroidSelfUpdateManager(
             if (!response.isSuccessful) {
                 throw IllegalStateException("Update server returned ${response.code}")
             }
-            response.body.byteStream().use { input ->
+            val body = response.body
+            if (body.contentLength() > MAX_APK_BYTES) {
+                throw IllegalStateException("Downloaded update is too large")
+            }
+            body.byteStream().use { input ->
                 destination.outputStream().use { output ->
-                    input.copyTo(output)
+                    val buffer = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_APK_BYTES) {
+                            throw IllegalStateException("Downloaded update is too large")
+                        }
+                        output.write(buffer, 0, read)
+                    }
                 }
             }
         }
@@ -378,13 +443,45 @@ class AndroidSelfUpdateManager(
             runCatching { getInstallerPackageName(packageName) }.getOrNull()
         }
 
-    private fun PackageManager.currentPackageInfo(): PackageInfo =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0))
+    private fun signingInfoFlags(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
         } else {
             @Suppress("DEPRECATION")
-            getPackageInfo(appContext.packageName, 0)
+            PackageManager.GET_SIGNATURES
         }
+
+    private fun PackageManager.archivePackageInfoCompat(archivePath: String, flags: Int): PackageInfo? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getPackageArchiveInfo(archivePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            getPackageArchiveInfo(archivePath, flags)
+        }
+
+    private fun PackageManager.currentPackageInfo(flags: Int = 0): PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            getPackageInfo(appContext.packageName, flags)
+        }
+
+    private fun PackageInfo.signingCertSha256Digests(): Set<String> {
+        val signatures =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = signingInfo ?: return emptySet()
+                if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
+            } else {
+                @Suppress("DEPRECATION")
+                this.signatures
+            } ?: return emptySet()
+        return signatures.mapTo(mutableSetOf()) { sig ->
+            MessageDigest.getInstance("SHA-256")
+                .digest(sig.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }
+    }
 
     private fun PackageInfo.longVersionCodeCompat(): Long =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -422,6 +519,9 @@ class AndroidSelfUpdateManager(
 
     private companion object {
         private const val ANDROID_APK_SUFFIX = "-android-arm64.apk"
+        private const val PENDING_UPDATE_FILENAME = "pending-update.apk"
+        private const val MAX_MANIFEST_BYTES = 1L * 1024L * 1024L
+        private const val MAX_APK_BYTES = 256L * 1024L * 1024L
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private val AUTO_CHECK_KEY = booleanPreferencesKey("android_self_update_auto_check")
         private val STORE_INSTALLERS =

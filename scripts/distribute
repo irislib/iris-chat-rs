@@ -253,7 +253,7 @@ ensure_hashtree_daemon() {
       >"$DOWNLOAD_DIR/htree-daemon.log" 2>&1 &
     RELEASE_DAEMON_PID=$!
     for attempt in $(seq 60); do
-      sleep 1
+      sleep "${IRIS_DISTRIBUTE_DAEMON_POLL_SECONDS:-1}"
       if hashtree_daemon_running; then
         break
       fi

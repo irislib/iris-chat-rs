@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 
-INPUTS = ['core', 'protocol', 'Cargo.toml', 'Cargo.lock', 'scripts/ios-build',
+INPUTS = ['core', 'chat-protocol', 'Cargo.toml', 'Cargo.lock', 'scripts/ios-build',
           'scripts/build_common.sh', 'scripts/parallel_steps.sh', 'ios/project.yml']
 if not __debug__: raise RuntimeError('Core cache reuse requires active provenance checks')
 

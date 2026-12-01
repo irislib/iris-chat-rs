@@ -23,10 +23,24 @@ actor IrisAttachmentCache {
         "picture-\(safeFilename(nhash))"
     }
 
+    private nonisolated static func isBidiOrControl(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return v < 0x20
+            || v == 0x7F
+            || (v >= 0x80 && v <= 0x9F)
+            || v == 0x061C
+            || v == 0x200E
+            || v == 0x200F
+            || (v >= 0x202A && v <= 0x202E)
+            || (v >= 0x2066 && v <= 0x2069)
+    }
+
     private nonisolated static func safeFilename(_ value: String) -> String {
-        let pieces = value.components(separatedBy: CharacterSet(charactersIn: "/\\:"))
+        let filtered = String(value.unicodeScalars.filter { !isBidiOrControl($0) })
+        let pieces = filtered.components(separatedBy: CharacterSet(charactersIn: "/\\:"))
             .joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         return pieces.isEmpty ? "attachment" : pieces
     }
 
@@ -49,9 +63,23 @@ actor IrisAttachmentCache {
         }
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: destination, options: [.atomic])
+        #if os(macOS)
+        Self.applyQuarantineAttribute(to: destination)
+        #endif
         try prune(protecting: destination)
         return destination
     }
+
+    #if os(macOS)
+    private nonisolated static func applyQuarantineAttribute(to url: URL) {
+        let value = "0081;\(String(Int(Date().timeIntervalSince1970), radix: 16));Iris Chat;"
+        value.withCString { cValue in
+            url.path.withCString { cPath in
+                _ = setxattr(cPath, "com.apple.quarantine", cValue, strlen(cValue), 0, 0)
+            }
+        }
+    }
+    #endif
 
     private func prune(protecting protectedURL: URL) throws {
         let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]

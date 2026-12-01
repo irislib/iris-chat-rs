@@ -319,7 +319,7 @@ impl AppCore {
             if decrypted_offer(&message).is_none()
                 || !self.call_contact_allowed(&message.sender.to_hex())
                 || message.sender_device.is_none_or(|device| {
-                    self.call_owner(&device.to_hex()).as_deref() != Some(&message.sender.to_hex())
+                    !self.call_owner_authorizes_device(&message.sender.to_hex(), &device.to_hex())
                 })
             {
                 return;
@@ -331,19 +331,21 @@ impl AppCore {
         for encrypted in wake.events {
             self.handle_directed_private_event(encrypted, "message servers");
         }
-        if let Some(id) = wake
-            .bootstrap_event_id
-            .and_then(|id| EventId::from_hex(&id).ok())
-        {
-            let urls = self.preferences.nostr_relay_urls.clone();
-            let tx = self.core_sender.clone();
-            self.runtime.spawn(async move {
-                if let Some(bootstrap) = bootstrap::fetch(id, urls).await {
-                    let _ = tx.send(CoreMsg::Internal(Box::new(InternalEvent::RelayEvent(
-                        bootstrap,
-                    ))));
-                }
-            });
+        if self.can_use_chats() {
+            if let Some(id) = wake
+                .bootstrap_event_id
+                .and_then(|id| EventId::from_hex(&id).ok())
+            {
+                let urls = self.preferences.nostr_relay_urls.clone();
+                let tx = self.core_sender.clone();
+                self.runtime.spawn(async move {
+                    if let Some(bootstrap) = bootstrap::fetch(id, urls).await {
+                        let _ = tx.send(CoreMsg::Internal(Box::new(InternalEvent::RelayEvent(
+                            bootstrap,
+                        ))));
+                    }
+                });
+            }
         }
         self.handle_app_foregrounded();
     }
@@ -362,7 +364,7 @@ impl AppCore {
         let Some(device) = device else {
             return true;
         };
-        if self.call_owner(&device.to_hex()).as_deref() != Some(&owner.to_hex())
+        if !self.call_owner_authorizes_device(&owner.to_hex(), &device.to_hex())
             || !self.call_contact_allowed(&owner.to_hex())
         {
             return true;
@@ -453,6 +455,13 @@ pub(crate) fn resolve_call_push_invite(
     // Read existing state without running migrations or acquiring a write lock.
     let connection = super::super::mobile_push::open_lookup_connection(&data_dir)?;
     connection.busy_timeout(Duration::from_millis(200)).ok()?;
+    let bound_owner_hex: Option<String> = connection
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'account_owner_pubkey_hex'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
     let persisted = super::super::storage::AppStore::new(std::sync::Arc::new(
         std::sync::Mutex::new(connection),
     ))
@@ -464,18 +473,36 @@ pub(crate) fn resolve_call_push_invite(
     ) {
         return None;
     }
-    let local_owner = persisted
-        .app_keys
-        .iter()
-        .find(|roster| {
+    let device_hex = keys.public_key().to_hex();
+    let local_owner = if let Some(owner_hex) = bound_owner_hex {
+        let owner = owner_hex.parse::<PublicKey>().ok()?;
+        let roster_authorizes = persisted
+            .app_keys
+            .iter()
+            .find(|roster| roster.owner_pubkey_hex == owner_hex)
+            .is_none_or(|roster| {
+                roster
+                    .devices
+                    .iter()
+                    .any(|device| device.identity_pubkey_hex == device_hex)
+            });
+        if !roster_authorizes {
+            return None;
+        }
+        owner
+    } else {
+        let mut matches = persisted.app_keys.iter().filter(|roster| {
             roster
                 .devices
                 .iter()
-                .any(|device| device.identity_pubkey_hex == keys.public_key().to_hex())
-        })?
-        .owner_pubkey_hex
-        .parse::<PublicKey>()
-        .ok()?;
+                .any(|device| device.identity_pubkey_hex == device_hex)
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        first.owner_pubkey_hex.parse::<PublicKey>().ok()?
+    };
     let prefs = &persisted.preferences;
     if !prefs.video_calls_enabled && !prefs.voice_calls_enabled {
         return None;

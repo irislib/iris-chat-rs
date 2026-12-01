@@ -119,14 +119,18 @@ impl Capture {
                     .map_err(|_| gst::FlowError::Error)?;
                     use gstreamer_video::prelude::*;
                     let data = frame.plane_data(0).map_err(|_| gst::FlowError::Error)?;
-                    let stride = frame.plane_stride()[0] as usize;
-                    let row = info.width() as usize * 4;
-                    if stride < row || data.len() < stride * info.height() as usize {
+                    let stride = usize::try_from(frame.plane_stride()[0])
+                        .map_err(|_| gst::FlowError::Error)?;
+                    let width = info.width() as usize;
+                    let height = info.height() as usize;
+                    let row = width.checked_mul(4).ok_or(gst::FlowError::Error)?;
+                    let required = stride.checked_mul(height).ok_or(gst::FlowError::Error)?;
+                    if stride < row || data.len() < required {
                         return Err(gst::FlowError::Error);
                     }
                     let rgba = data
                         .chunks(stride)
-                        .take(info.height() as usize)
+                        .take(height)
                         .flat_map(|line| line[..row].iter().copied())
                         .collect();
                     media.submit_video_frame(info.width(), info.height(), rgba);
@@ -491,8 +495,15 @@ fn x11_choices(parent: &gtk::Window) -> Vec<(c_ulong, String)> {
     unsafe {
         let display = gtk::prelude::WidgetExt::display(parent);
         let gdk_display = display.to_glib_none().0;
+        if gdk_display.is_null() {
+            return Vec::new();
+        }
         gdk_x11_display_error_trap_push(gdk_display);
         let xdisplay = gdk_x11_display_get_xdisplay(gdk_display);
+        if xdisplay.is_null() {
+            let _ = gdk_x11_display_error_trap_pop(gdk_display);
+            return Vec::new();
+        }
         let root = XDefaultRootWindow(xdisplay);
         let mut result = vec![(root, "Entire screen".into())];
         let atom = XInternAtom(

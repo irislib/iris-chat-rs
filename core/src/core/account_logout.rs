@@ -12,7 +12,7 @@ impl AppCore {
         self.push_debug_log("session.logout", "clearing runtime state");
         let previous_rev = self.state.rev;
         self.stop_pending_linked_device();
-        self.stop_device_sync();
+        self.stop_device_sync_for_logout();
         self.clear_attachment_service();
         self.clear_update_sources();
         self.reset_pending_invite_acceptance();
@@ -45,11 +45,14 @@ impl AppCore {
         self.reset_direct_chat_capability_runtime();
         self.reset_user_discovery_runtime();
         self.groups.clear();
+        self.group_pictures.clear();
         self.chat_message_ttl_seconds.clear();
         self.recent_handshake_peers.clear();
         self.seen_event_ids.clear();
         self.seen_event_order.clear();
         self.typing_floor_secs.clear();
+        self.debug_log.clear();
+        self.debug_event_counters = DebugEventCounters::default();
         self.protocol_subscription_runtime = ProtocolSubscriptionRuntime::default();
         self.reset_public_discovery();
         self.relay_transport_runtime = RelayTransportRuntime::default();

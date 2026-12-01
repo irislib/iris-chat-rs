@@ -67,7 +67,11 @@ public sealed class HashtreeAttachmentCache
             Directory.CreateDirectory(_downloadedDir);
             var key = $"{Safe(attachment.nhash)}-{Safe(attachment.filename)}";
             var path = Path.Combine(_downloadedDir, key);
-            if (!File.Exists(path)) File.WriteAllBytes(path, data);
+            if (!File.Exists(path))
+            {
+                File.WriteAllBytes(path, data);
+                StampMarkOfTheWeb(path);
+            }
             else File.SetLastWriteTime(path, DateTime.Now);
             Prune(path);
             return path;
@@ -124,6 +128,7 @@ public sealed class HashtreeAttachmentCache
             {
                 Directory.CreateDirectory(_downloadedDir);
                 File.WriteAllBytes(path, data);
+                StampMarkOfTheWeb(path);
                 Prune(path);
             }
             catch { /* Cache write is best-effort. */ }
@@ -164,16 +169,38 @@ public sealed class HashtreeAttachmentCache
         }
     }
 
+    private static void StampMarkOfTheWeb(string path)
+    {
+        try
+        {
+            File.WriteAllText(path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+        }
+        catch
+        {
+            // Non-NTFS volumes may not support alternate data streams.
+        }
+    }
+
+    private static bool IsBidiOrControl(char c) =>
+        char.IsControl(c)
+        || c == '\u061C'
+        || c == '\u200E'
+        || c == '\u200F'
+        || (c >= '\u202A' && c <= '\u202E')
+        || (c >= '\u2066' && c <= '\u2069');
+
     private static string Safe(string value)
     {
         var invalid = Path.GetInvalidFileNameChars();
         var s = string.IsNullOrWhiteSpace(value) ? "attachment" : value.Trim();
-        var chars = new char[s.Length];
+        var sb = new System.Text.StringBuilder(s.Length);
         for (int i = 0; i < s.Length; i++)
         {
             var c = s[i];
-            chars[i] = (Array.IndexOf(invalid, c) >= 0 || c == ':' || c == '\\' || c == '/') ? '-' : c;
+            if (IsBidiOrControl(c)) continue;
+            sb.Append((Array.IndexOf(invalid, c) >= 0 || c == ':' || c == '\\' || c == '/') ? '-' : c);
         }
-        return new string(chars);
+        var result = sb.ToString().Trim().Trim('.');
+        return string.IsNullOrEmpty(result) ? "attachment" : result;
     }
 }

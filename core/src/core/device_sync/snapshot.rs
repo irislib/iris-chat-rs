@@ -150,12 +150,36 @@ impl AppCore {
         let mut app_keys_changed = false;
         let mut app_keys_retry_batch = ProtocolRetryBatch::default();
 
+        let max_allowed_ts = unix_now().get().saturating_add(300);
         for app_keys in snapshot.app_keys {
             let Some((owner, mut incoming, created_at)) = app_keys.into_app_keys() else {
                 continue;
             };
+            if created_at > max_allowed_ts {
+                continue;
+            }
             let owner_hex = owner.to_hex();
             let current = self.app_keys.get(&owner_hex).cloned();
+            if owner_hex == local_owner_hex {
+                // An unsigned snapshot from a linked device must never add a new
+                // device to local_owner's roster; only owner-signed AppKeys events
+                // may authorize new devices. Narrowing/revoking an existing device
+                // and updating labels for already-authorized devices remain allowed
+                // within the bounded timestamp window.
+                let Some(existing) = current.as_ref() else {
+                    continue;
+                };
+                let adds_unknown_device = incoming.get_all_devices().iter().any(|device| {
+                    let device_hex = device.identity_pubkey.to_hex();
+                    !existing
+                        .devices
+                        .iter()
+                        .any(|known| known.identity_pubkey_hex == device_hex)
+                });
+                if adds_unknown_device {
+                    continue;
+                }
+            }
             preserve_known_app_key_labels(current.as_ref(), &mut incoming);
             let (_, mut known) = canonical_known_app_keys_snapshot(
                 current.as_ref(),
@@ -221,6 +245,9 @@ impl AppCore {
         }
         let mut group_inputs_changed = false;
         for group in snapshot.groups {
+            if group.updated_at > max_allowed_ts {
+                continue;
+            }
             let legacy_ttl = (!self.groups.contains_key(&group.id)
                 && !self
                     .chat_message_ttl_seconds

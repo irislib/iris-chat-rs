@@ -47,7 +47,17 @@ pub(super) struct Reader {
     bytes: Vec<u8>,
 }
 impl Reader {
+    #[cfg(test)]
     pub(super) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        self.push_bounded(bytes, CHUNK + 1)
+    }
+
+    pub(super) fn push_bounded(
+        &mut self,
+        bytes: &[u8],
+        max_length: usize,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let max_length = max_length.min(CHUNK + 1);
         self.bytes.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut packets = Vec::new();
@@ -59,7 +69,7 @@ impl Reader {
             let length =
                 u32::from_be_bytes(header.try_into().map_err(|_| "Invalid file frame header")?)
                     as usize;
-            if length == 0 || length > CHUNK + 1 {
+            if length == 0 || length > max_length {
                 return Err("Invalid file transfer frame size".into());
             }
             let end = consumed + 4 + length;

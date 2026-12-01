@@ -22,7 +22,88 @@ if [[ -z "${IRIS_VOIP_TEST_NODE:-}" ]]; then
 fi
 export IRIS_VOIP_TEST_NODE
 
-python3 -m unittest discover -s "$ROOT_DIR/scripts" -p 'test_*.py'
+# Discover every scripts/test_*.py suite via unittest discovery and execute
+# discovered modules in parallel across available CPU cores.
+python3 - "$ROOT_DIR/scripts" <<'PY'
+import concurrent.futures
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+
+scripts_dir = Path(sys.argv[1])
+loader = unittest.TestLoader()
+discovered = loader.discover(str(scripts_dir), pattern="test_*.py")
+
+
+def collect_test_ids(suite, by_module):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            collect_test_ids(item, by_module)
+        else:
+            by_module.setdefault(item.__class__.__module__, []).append(item.id())
+
+
+by_module = {}
+collect_test_ids(discovered, by_module)
+if not by_module:
+    sys.exit("unittest discover found no scripts/test_*.py modules")
+
+# Chunk large modules (e.g. test_distribute) so one slow file cannot stall the
+# parallel pool while small modules stay single-invocation to avoid fork overhead.
+CHUNK_THRESHOLD = 16
+CHUNK_SIZE = 10
+tasks = []
+for module_name in sorted(by_module):
+    test_ids = sorted(by_module[module_name])
+    if len(test_ids) > CHUNK_THRESHOLD:
+        for offset in range(0, len(test_ids), CHUNK_SIZE):
+            chunk = test_ids[offset : offset + CHUNK_SIZE]
+            tasks.append((f"{module_name}[{offset // CHUNK_SIZE + 1}]", chunk))
+    else:
+        tasks.append((module_name, [module_name]))
+# Schedule largest chunks/modules first (LPT) to minimize tail latency.
+tasks.sort(key=lambda item: (-len(by_module[item[0].split("[")[0]]), item[0]))
+
+workers = min(len(tasks), max(1, os.cpu_count() or 1))
+if os.environ.get("IRIS_RELEASE_GUARD_WORKERS"):
+    workers = max(1, int(os.environ["IRIS_RELEASE_GUARD_WORKERS"]))
+
+
+def run_task(task):
+    label, targets = task
+    proc = subprocess.run(
+        [sys.executable, "-m", "unittest", *targets],
+        cwd=str(scripts_dir),
+        capture_output=True,
+        text=True,
+    )
+    return label, proc.returncode, proc.stdout, proc.stderr
+
+
+failures = []
+total_tests = 0
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+    for label, rc, stdout, stderr in executor.map(run_task, tasks):
+        match = re.search(r"Ran (\d+) tests?", stderr)
+        if match:
+            total_tests += int(match.group(1))
+        if rc != 0:
+            failures.append((label, rc, stdout, stderr))
+
+if failures:
+    for label, rc, stdout, stderr in failures:
+        print(f"=== FAILED: {label} (exit {rc}) ===", file=sys.stderr)
+        if stdout:
+            print(stdout, file=sys.stderr)
+        if stderr:
+            print(stderr, file=sys.stderr)
+    sys.exit(1)
+suffix = "" if total_tests == 1 else "s"
+print(f"Ran {total_tests} test{suffix} across {len(by_module)} modules ({workers} workers)\n\nOK", file=sys.stderr)
+PY
 
 if "$ROOT_DIR/scripts/distribute" hashtree >/dev/null 2>&1; then
   echo "Distributor accepted a missing --tag." >&2

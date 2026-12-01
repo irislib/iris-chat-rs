@@ -107,7 +107,7 @@ class MainReleaseCacheTests(unittest.TestCase):
                     "job.status": status, "github.sha": "a" * 40}), expected)
         self.assertIn("        id: rust-lint\n", step(self.ci, "Rust lint including test targets"))
         # Cache hits never skip the existing lint, native fixture, CPU/privacy or package checks.
-        for name in ("Static checks", "Rust formatting", "Rust lint including test targets", "Rust tests", "Protocol tests", "Verify protocol package"):
+        for name in ("Rust formatting", "Static checks", "Rust lint including test targets", "Rust tests", "Protocol tests", "Verify protocol package"):
             body = step(self.ci, name)
             self.assertNotIn("cache-hit", body); self.assertNotIn("RELEASE_CACHE_TRUSTED", body)
         self.assertIn('./scripts/test_rust.sh\n', step(self.ci, 'Rust tests'))
@@ -119,6 +119,8 @@ class MainReleaseCacheTests(unittest.TestCase):
         self.assertIn('    timeout-minutes: 75\n', self.ci)
         fixture = 'IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$PWD/work/private-controls/native-private-controls.json"'
         self.assertIn(fixture + ' ./scripts/test_rust.sh', step(self.ci, 'Rust tests'))
+        self.assertIn("IRIS_RUST_QUALIFICATION:", step(self.ci, 'Rust tests'))
+        self.assertIn("IRIS_RUST_QUALIFICATION=1", step(self.release, 'Run hosted release gate'))
         self.assertIn(fixture + ' scripts/verify.sh fast', step(self.release, 'Run hosted release gate'))
         verify = (ROOT / 'scripts/verify.sh').read_text()
         fast = (ROOT / 'scripts/test_fast.sh').read_text()
@@ -132,7 +134,7 @@ class MainReleaseCacheTests(unittest.TestCase):
             command = runner.split(test, 1)[0].rsplit('CARGO_PROFILE_RELEASE_OPT_LEVEL=3', 1)[1]
             self.assertIn('CARGO_PROFILE_RELEASE_DEBUG=1', command)
             self.assertIn('CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false', command)
-            self.assertIn('cargo test "${args[@]}" --release --jobs 2 --lib', command)
+            self.assertIn('cargo test "${args[@]}" --release', command)
 
     def test_existing_core_dispatch_selects_no_unrelated_native_jobs(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text().split('\njobs:\n', 1)[1]

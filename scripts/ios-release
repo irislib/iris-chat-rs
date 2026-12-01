@@ -134,6 +134,7 @@ EOF
 
 prepare_release_inputs() {
   export IRIS_IOS_RUST_PROFILE=release
+  export IRIS_IOS_RUST_TARGETS="${IRIS_IOS_RUST_TARGETS:-aarch64-apple-ios}"
   export IRIS_APP_VERSION="$IRIS_APP_VERSION_NAME"
   export IRIS_BUILD_GIT_SHA
   export IRIS_BUILD_TIMESTAMP_UTC

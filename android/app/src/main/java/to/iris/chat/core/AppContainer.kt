@@ -1,6 +1,7 @@
 package to.iris.chat.core
 
 import android.content.Context
+import java.security.SecureRandom
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,6 +15,8 @@ class AppContainer(context: Context) {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val secureSecretStore: AndroidKeystoreSecretStore = AndroidKeystoreSecretStore()
+    val internalCallAnswerToken: String =
+        ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
     val appManager: AppManager
     val nearbyIrisService: IrisNearbyService
     val callRuntime: IrisCallRuntime
@@ -31,5 +34,9 @@ class AppContainer(context: Context) {
         appManager.setFipsNearbyPeersPublisher(nearbyIrisService::applyFipsPeerSnapshot)
         callRuntime = IrisCallRuntime(appContext, appManager, applicationScope)
         backgroundDelivery = AndroidBackgroundDelivery(appContext, appManager, applicationScope)
+    }
+
+    companion object {
+        const val EXTRA_CALL_ANSWER_TOKEN = "to.iris.chat.CALL_ANSWER_TOKEN"
     }
 }

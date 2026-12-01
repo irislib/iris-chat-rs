@@ -1,0 +1,15 @@
+# Optimize third-party dependencies in dev/test builds while keeping local
+# crate code fast to recompile with full debug assertions and line-level
+# backtraces. This eliminates the macOS >16MB __eh_frame linker warning,
+# shrinks test binaries and CI caches, and speeds up crypto/SQLite tests by
+# 5-20x without changing release builds.
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
