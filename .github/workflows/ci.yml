@@ -8,6 +8,7 @@ on:
     paths-ignore:
       - "**/*.md"
       - "haps.toml"
+      - ".github/workflows/mesh-cache.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-contract.yml"
       - "scripts/test_release_workflow.py"
@@ -34,6 +35,7 @@ on:
     paths-ignore:
       - "**/*.md"
       - "haps.toml"
+      - ".github/workflows/mesh-cache.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-contract.yml"
       - "scripts/test_release_workflow.py"

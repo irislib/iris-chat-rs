@@ -1,0 +1,29 @@
+name: Warm mesh gate cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/mesh-cache.yml"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: Warm pinned Iris Stack companion cache
+    uses: irislib/iris-stack/.github/workflows/product-lab.yml@fc2c0e04ac95ec069b46b7024b8ac8eafb639e7d
+    with:
+      lab_rev: fc2c0e04ac95ec069b46b7024b8ac8eafb639e7d
+      chat_rev: ${{ github.sha }}
+      drive_rev: 82d1e21585287a8327fbe67053d90104bdb62dc2
+      htree_version: 0.3.0

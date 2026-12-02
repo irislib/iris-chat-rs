@@ -310,6 +310,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         expected = [
             '      - "**/*.md"',
             '      - "haps.toml"',
+            '      - ".github/workflows/mesh-cache.yml"',
             '      - ".github/workflows/release.yml"',
             '      - ".github/workflows/release-contract.yml"',
             '      - "scripts/test_release_workflow.py"',
@@ -469,12 +470,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_resource_gate_binds_tag_commit_and_blocks_publication(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        pin = "9bb0e9361afa6b2b031c243af21cebbdefa1de4e"
+        pin = "fc2c0e04ac95ec069b46b7024b8ac8eafb639e7d"
         self.assertIn(f"irislib/iris-stack/.github/workflows/product-lab.yml@{pin}", workflow)
         self.assertIn(f"lab_rev: {pin}", workflow)
         self.assertIn("chat_rev: ${{ needs.validate.outputs.sha }}", workflow)
         self.assertIn("drive_rev: 82d1e21585287a8327fbe67053d90104bdb62dc2", workflow)
         self.assertIn("htree_version: 0.3.0", workflow)
+        warmer = (ROOT / ".github/workflows/mesh-cache.yml").read_text()
+        self.assertIn(f"irislib/iris-stack/.github/workflows/product-lab.yml@{pin}", warmer)
+        self.assertIn(f"lab_rev: {pin}", warmer)
+        self.assertIn("drive_rev: 82d1e21585287a8327fbe67053d90104bdb62dc2", warmer)
+        self.assertIn("htree_version: 0.3.0", warmer)
         release = workflow.split("\n  release:\n", 1)[1]
         self.assertIn("      - mesh-resource\n", release.split("    runs-on:", 1)[0])
         self.assertIn("pattern: iris-*-${{ needs.build.outputs.artifact_suffix }}", release)
