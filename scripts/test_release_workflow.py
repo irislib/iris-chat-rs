@@ -470,7 +470,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_resource_gate_binds_tag_commit_and_blocks_publication(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        pin = "fc2c0e04ac95ec069b46b7024b8ac8eafb639e7d"
+        pin = "5c9262b616dce431a00e8f94b6b7ee593f2b0ce0"
         self.assertIn(f"irislib/iris-stack/.github/workflows/product-lab.yml@{pin}", workflow)
         self.assertIn(f"lab_rev: {pin}", workflow)
         self.assertIn("chat_rev: ${{ needs.validate.outputs.sha }}", workflow)

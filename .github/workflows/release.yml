@@ -188,9 +188,9 @@ jobs:
   mesh-resource:
     name: Relayless recovery and resource budgets
     needs: validate
-    uses: irislib/iris-stack/.github/workflows/product-lab.yml@fc2c0e04ac95ec069b46b7024b8ac8eafb639e7d
+    uses: irislib/iris-stack/.github/workflows/product-lab.yml@5c9262b616dce431a00e8f94b6b7ee593f2b0ce0
     with:
-      lab_rev: fc2c0e04ac95ec069b46b7024b8ac8eafb639e7d
+      lab_rev: 5c9262b616dce431a00e8f94b6b7ee593f2b0ce0
       chat_rev: ${{ needs.validate.outputs.sha }}
       drive_rev: 82d1e21585287a8327fbe67053d90104bdb62dc2
       htree_version: 0.3.0
