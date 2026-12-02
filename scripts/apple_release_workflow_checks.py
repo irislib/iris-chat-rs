@@ -235,7 +235,8 @@ class AppleReleaseWorkflowTests(unittest.TestCase):
             "APP_VERSION" => "2026.10.100",
             "BUILD_NUMBER" => "1",
             "DISTRIBUTION_TARGET" => "testflight",
-            "IPA_PATH" => "attested.ipa"
+            "IPA_PATH" => "attested.ipa",
+            "RUNNER_OS" => "macOS"
           )
           Tempfile.create("iris-testflight-notes") do |notes|
             notes.write("Tagged release notes\n")
