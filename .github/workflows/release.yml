@@ -167,7 +167,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           mkdir -p work/private-controls
-          IRIS_RUST_QUALIFICATION=1 IRIS_FAST_SKIP_PY_CONTRACTS=1 \
+          # Main CI already runs the 18m+ release-mode CPU qualification soak
+          # on every ancestor of main; keep tagged releases fast while still
+          # running full clippy, memory, unit, integration, privacy, and
+          # publication contract checks.
+          IRIS_FAST_SKIP_PY_CONTRACTS=1 \
             IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$PWD/work/private-controls/native-private-controls.json" scripts/verify.sh fast
           scripts/test_release_publish_guard
           scripts/test_homebrew_tap

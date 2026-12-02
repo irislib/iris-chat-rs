@@ -363,7 +363,7 @@ with (root / 'calls.jsonl').open('a') as log:
         # Debian builder. Only macOS needs a host compiler installation.
         host_rust = cli.split("      - name: Install checksum-verified Rust target\n", 1)[1]
         self.assertTrue(host_rust.startswith("        if: runner.os == 'macOS'\n"))
-        self.assertIn('IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release "$target"', cli)
+        self.assertIn('IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release "${targets[@]}"', cli)
         builder = (ROOT / "scripts/cli-release").read_text()
         self.assertIn('$(docker_rust_build_image)', builder)
         self.assertIn('pinned-apt.sh debian cmake libclang-dev libdbus-1-dev pkg-config', builder)

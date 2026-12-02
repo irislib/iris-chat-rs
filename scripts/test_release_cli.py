@@ -20,9 +20,11 @@ class LinuxCliReleaseTests(unittest.TestCase):
             ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "linux/arm64"),
         ):
             entry = workflow.split(f"- runner: {runner}\n", 1)[1].split("    runs-on:", 1)[0].split("          - runner:", 1)[0]
-            self.assertIn(f"target: {target}", entry)
+            self.assertIn(f"targets: {target}", entry)
             self.assertIn(f"docker_platform: {platform}", entry)
-        self.assertIn('IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release "$target"', workflow)
+        mac_entry = workflow.split("- runner: macos-26\n", 1)[1].split("          - runner:", 1)[0]
+        self.assertIn("targets: aarch64-apple-darwin x86_64-apple-darwin", mac_entry)
+        self.assertIn('IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release "${targets[@]}"', workflow)
         self.assertIn('if [[ "$target" == *-unknown-linux-gnu ]]; then', workflow)
         self.assertIn('--archive "$archive" --platform "${{ matrix.docker_platform }}"', workflow)
 

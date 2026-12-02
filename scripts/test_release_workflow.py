@@ -311,7 +311,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             '      - "**/*.md"',
             '      - "haps.toml"',
             '      - ".github/workflows/release.yml"',
-            '      - ".github/workflows/release-checks.yml"',
+            '      - ".github/workflows/release-contract.yml"',
             '      - "scripts/test_release_workflow.py"',
             '      - "scripts/apple_release_workflow_checks.py"',
             '      - "scripts/apple_connect_api.py"',
@@ -327,33 +327,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             '      - "test-fixtures/android-upgrade/releases.json"',
             '      - "scripts/ios_adhoc_prepare.py"',
             '      - "scripts/test_ios_adhoc_prepare.py"',
-            '      - "scripts/ios_ordinary_relaunch.py"',
-            '      - "scripts/qualify_ios_ordinary_relaunch.py"',
-            '      - "scripts/test_ios_ordinary_relaunch.py"',
-            '      - "scripts/ios_relaunch_adapters.py"',
-            '      - "scripts/ios_capture_capacity.py"',
-            '      - "scripts/test_ios_capture_capacity.py"',
-            '      - "scripts/test_ios_relaunch_adapters.py"',
-            '      - "scripts/ios_relaunch_lifecycle.py"',
-            '      - "scripts/test_ios_relaunch_lifecycle.py"',
-            '      - "scripts/ios_quality_observer.py"',
-            '      - "scripts/ios_quality_trace.py"',
-            '      - "scripts/qualify_ios_quality_observer.py"',
-            '      - "scripts/test_ios_quality_observer.py"',
+            '      - "scripts/ios_release_verify.py"',
+            '      - "scripts/test_ios_release_verify.py"',
             '      - "scripts/ios_runtime_acceptance.py"',
             '      - "scripts/test_ios_runtime_acceptance.py"',
             '      - "scripts/test_ios_runtime_workflow.py"',
-            '      - "scripts/ios_early_background_observer.py"',
-            '      - "scripts/test_ios_early_background_observer.py"',
-            '      - "scripts/ios_notification_subscription_reader.py"',
-            '      - "scripts/test_ios_notification_subscription_reader.py"',
-            '      - "scripts/ios_ostrace_capture.py"',
-            '      - "scripts/ios_ostrace_logger.py"',
-            '      - "scripts/test_ios_ostrace_capture.py"',
-            '      - "scripts/ios_voip_background_wake.py"',
-            '      - "scripts/test_ios_voip_background_wake.py"',
-            '      - "scripts/ios_warm_lifecycle.py"',
-            '      - "scripts/test_ios_warm_lifecycle.py"',
         ]
         # Haps recipes have dedicated checks below. Changes to any native app or
         # build input must still trigger the original full platform checks.
@@ -365,18 +343,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 lines.append(line)
             self.assertEqual(lines, expected)
         self.assertEqual(ci.count("    paths-ignore:\n"), 2)
-        quick = (ROOT / ".github/workflows/release-checks.yml").read_text()
-        for path in (".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/release-checks.yml",
+        self.assertFalse((ROOT / ".github/workflows/release-checks.yml").exists())
+        contract = (ROOT / ".github/workflows/release-contract.yml").read_text()
+        for path in (".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/release-contract.yml",
                      "haps.toml", "haps-release.json", "scripts/validate-haps-manifest.py", "scripts/test_haps_manifest.py",
-                     "scripts/test_release_workflow.py", "scripts/apple_connect_api.py", "scripts/test_apple_connect_api.py",
+                     "scripts/test_release_*.py", "scripts/apple_connect_api.py", "scripts/test_apple_connect_api.py",
                      "scripts/run_public_link_phone.py", "scripts/test_ios_harness_retry_contract.py"):
-            self.assertEqual(quick.count(f'      - "{path}"'), 2)
-        for script in ("test_release_workflow.py", "test_release_notes.py", "test_build_common.py", "test_apple_connect_api.py",
-                       "test_ios_harness_retry_contract.py", "test_haps_manifest.py"):
-            self.assertIn(f"python3 scripts/{script}", quick)
-        self.assertIn("node --version", quick)
-        self.assertIn('"scripts/render-release-notes.py"', quick)
-        self.assertIn('"--channel", "validate"', quick)
+            self.assertEqual(contract.count(f'      - "{path}"'), 2)
+        self.assertIn("scripts/test_release_publish_guard", contract)
+        self.assertIn("scripts/test_homebrew_tap", contract)
+        self.assertIn('"scripts/render-release-notes.py"', contract)
+        self.assertIn('"--channel", "validate"', contract)
+        self.assertIn('"scripts/validate-haps-manifest.py"', contract)
 
     def test_standalone_apple_helpers_run_contract_without_native_builds(self) -> None:
         import fnmatch
@@ -384,25 +362,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         contract = (ROOT / ".github/workflows/release-contract.yml").read_text()
         standalone = (
             "scripts/ios_adhoc_prepare.py", "scripts/test_ios_adhoc_prepare.py",
-            "scripts/ios_ordinary_relaunch.py", "scripts/qualify_ios_ordinary_relaunch.py",
-            "scripts/test_ios_ordinary_relaunch.py", "scripts/ios_relaunch_adapters.py",
-            "scripts/ios_capture_capacity.py", "scripts/test_ios_capture_capacity.py",
-            "scripts/test_ios_relaunch_adapters.py", "scripts/ios_relaunch_lifecycle.py",
-            "scripts/test_ios_relaunch_lifecycle.py", "scripts/ios_quality_observer.py",
-            "scripts/ios_quality_trace.py", "scripts/qualify_ios_quality_observer.py",
-            "scripts/test_ios_quality_observer.py", "scripts/ios_runtime_acceptance.py",
+            "scripts/ios_release_verify.py", "scripts/test_ios_release_verify.py",
+            "scripts/ios_runtime_acceptance.py",
             "scripts/test_ios_runtime_acceptance.py", "scripts/test_ios_runtime_workflow.py",
-            "scripts/ios_early_background_observer.py",
-            "scripts/test_ios_early_background_observer.py",
-            "scripts/ios_notification_subscription_reader.py",
-            "scripts/test_ios_notification_subscription_reader.py",
-            "scripts/ios_ostrace_capture.py",
-            "scripts/ios_ostrace_logger.py",
-            "scripts/test_ios_ostrace_capture.py",
-            "scripts/ios_voip_background_wake.py",
-            "scripts/test_ios_voip_background_wake.py",
-            "scripts/ios_warm_lifecycle.py",
-            "scripts/test_ios_warm_lifecycle.py",
         )
         native_inputs = (
             "scripts/native_lab.py", "scripts/test_native_lab.py", "scripts/test_fast.sh",
@@ -428,7 +390,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             for path in native_inputs:
                 with self.subTest(event=event, native_input=path):
                     self.assertFalse(any(fnmatch.fnmatchcase(path, rule) for rule in ignored))
-                    changed = ["scripts/ios_quality_observer.py", path]
+                    changed = ["scripts/ios_release_verify.py", path]
                     self.assertTrue(any(not any(fnmatch.fnmatchcase(item, rule) for rule in ignored)
                                         for item in changed))
         self.assertIn("scripts/test_release_publish_guard", contract)
@@ -437,21 +399,25 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('pattern="test_*.py"', guard)
 
     def test_release_metadata_and_mixed_changes_select_the_required_workflows(self) -> None:
+        import fnmatch
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        quick = (ROOT / ".github/workflows/release-checks.yml").read_text()
+        contract = (ROOT / ".github/workflows/release-contract.yml").read_text()
 
         def paths(workflow, event, key):
             body = re.search(rf"^  {event}:\n(.*?)(?=^  \S|\Z)", workflow, re.M | re.S).group(1)
             block = re.search(rf"^    {key}:\n((?:      - .+\n)+)", body, re.M).group(1)
             return [json.loads(line.removeprefix("      - ")) for line in block.splitlines()]
 
-        def matches(path, pattern):
-            # These trigger lists contain exact paths and one recursive Markdown
-            # pattern; reject a newly broadened pattern instead of guessing it.
+        def matches_ci_ignore(path, pattern):
             if pattern == "**/*.md":
                 return path.endswith(".md")
             self.assertNotRegex(pattern, r"[*?\[!]")
             return path == pattern
+
+        def matches_contract(path, pattern):
+            if pattern.endswith("/**"):
+                return path.startswith(pattern[:-2])
+            return fnmatch.fnmatchcase(path, pattern)
 
         cases = [
             (["RELEASE_NOTES.md", "haps.toml"], False, True),
@@ -462,22 +428,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
             (["haps.toml", "core/src/lib.rs"], True, True),
             (["haps.toml", "ios/Sources/IrisApp.swift"], True, True),
             (["android/app/src/main/java/to/iris/chat/MainActivity.kt"], True, False),
-            (["scripts/linux-release"], True, False),
+            (["scripts/linux-release"], True, True),
             ([".github/workflows/ci.yml"], True, True),
         ]
         for event in ("push", "pull_request"):
             ignored = paths(ci, event, "paths-ignore")
-            included = paths(quick, event, "paths")
+            included = paths(contract, event, "paths")
             for changed, native, metadata in cases:
                 with self.subTest(event=event, changed=changed):
-                    self.assertEqual(any(not any(matches(path, pattern) for pattern in ignored)
+                    self.assertEqual(any(not any(matches_ci_ignore(path, pattern) for pattern in ignored)
                                          for path in changed), native)
-                    self.assertEqual(any(matches(path, pattern) for path in changed for pattern in included), metadata)
+                    self.assertEqual(any(matches_contract(path, pattern) for path in changed for pattern in included), metadata)
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "Haps TOML checks require Python 3.11+")
     def test_release_metadata_step_rejects_stale_versions_and_unlocked_recipes(self) -> None:
-        quick = (ROOT / ".github/workflows/release-checks.yml").read_text()
-        script = textwrap.dedent(re.search(r"          python3 - <<'PY'\n(.*?)          PY", quick, re.S).group(1))
+        contract = (ROOT / ".github/workflows/release-contract.yml").read_text()
+        script = textwrap.dedent(re.search(r"          python3 - <<'PY'\n(.*?)          PY", contract, re.S).group(1))
         original = (ROOT / "haps.toml").read_text()
         locked_recipe = '"--manifest-path", "linux/Cargo.toml", "--locked"'
         self.assertIn(locked_recipe, original)

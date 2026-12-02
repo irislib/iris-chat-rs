@@ -18,8 +18,9 @@ on:
           - testflight
           - testflight-public
           - app-store
+          - public-release
       public_groups:
-        description: "Existing public TestFlight group names, separated by commas; used only for testflight-public."
+        description: "Existing public TestFlight group names, separated by commas; used for testflight-public and public-release."
         required: false
         default: Public
         type: string
@@ -53,7 +54,7 @@ env:
 jobs:
   release:
     name: Distribute tagged IPA
-    runs-on: macos-15
+    runs-on: ${{ inputs.target == 'testflight' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     environment: ios-app-store-release
     steps:
@@ -74,7 +75,7 @@ jobs:
                 exit 2
               fi
               ;;
-            testflight-public|app-store)
+            testflight-public|app-store|public-release)
               if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
                 echo "::error::Run public promotion from the default branch."
                 exit 2
@@ -189,9 +190,13 @@ jobs:
 
           app_path="$(find "$inspect_dir/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
           info_plist="$app_path/Info.plist"
-          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info_plist")"
-          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info_plist")"
-          build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info_plist")"
+          read -r bundle_id version build < <(python3 - "$info_plist" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as handle:
+              info = plistlib.load(handle)
+          print(info["CFBundleIdentifier"], info["CFBundleShortVersionString"], info["CFBundleVersion"])
+          PY
+          )
           source "source/scripts/build_common.sh"
           expected_version="$(apple_marketing_version "${RELEASE_TAG#v}")"
           expected_build="$(semantic_version_code "${RELEASE_TAG#v}")"
@@ -208,14 +213,16 @@ jobs:
             exit 1
           fi
 
+          ipa_sha256="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$ipa_path")"
+          manifest_sha256="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$manifest_path")"
           {
             echo "path=$ipa_path"
             echo "name=$ipa_name"
             echo "bundle_id=$bundle_id"
             echo "version=$version"
             echo "build=$build"
-            echo "sha256=$(shasum -a 256 "$ipa_path" | awk '{print $1}')"
-            echo "manifest_sha256=$(shasum -a 256 "$manifest_path" | awk '{print $1}')"
+            echo "sha256=$ipa_sha256"
+            echo "manifest_sha256=$manifest_sha256"
             echo "source_commit=$(git -C source rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
 
@@ -423,7 +430,9 @@ jobs:
                 platform: Spaceship::ConnectAPI::Platform::IOS
               ).first
 
-              target = ENV.fetch("DISTRIBUTION_TARGET")
+              requested_target = ENV.fetch("DISTRIBUTION_TARGET")
+              targets = requested_target == "public-release" ? ["testflight-public", "app-store"] : [requested_target]
+              targets.each do |target|
               public_testflight = target == "testflight-public"
               if target == "testflight" || public_testflight
                 group_setting = public_testflight ? "IRIS_TESTFLIGHT_PUBLIC_GROUPS" : "IRIS_TESTFLIGHT_GROUPS"
@@ -465,6 +474,9 @@ jobs:
                 if existing_build
                   testflight_options[:distribute_only] = true
                 else
+                  if ENV["RUNNER_OS"] == "Linux"
+                    UI.user_error!("Build #{app_version} (#{build_number}) is not uploaded yet; run target=testflight first")
+                  end
                   testflight_options[:ipa] = ENV.fetch("IPA_PATH")
                 end
                 upload_to_testflight(**testflight_options)
@@ -636,9 +648,13 @@ jobs:
                 release_options[:skip_binary_upload] = true
                 release_options[:build_number] = build_number
               else
+                if ENV["RUNNER_OS"] == "Linux"
+                  UI.user_error!("Build #{app_version} (#{build_number}) is not uploaded yet; run target=testflight first")
+                end
                 release_options[:ipa] = ENV.fetch("IPA_PATH")
               end
               upload_to_app_store(**release_options)
+              end
             end
           end
           RUBY

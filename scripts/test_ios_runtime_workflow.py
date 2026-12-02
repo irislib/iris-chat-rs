@@ -57,9 +57,11 @@ class RuntimeWorkflowTests(unittest.TestCase):
             for target, run, ref, code in (
                 ("testflight", "", "refs/tags/" + CANDIDATE["tag"], 0), ("testflight", "", "refs/heads/main", 2),
                 ("testflight-public", "", "refs/heads/main", 2), ("app-store", "", "refs/heads/main", 2),
+                ("public-release", "", "refs/heads/main", 2), ("public-release", "123", "refs/tags/" + CANDIDATE["tag"], 2),
                 ("app-store", "true", "refs/heads/main", 2), ("app-store", "123", "refs/heads/topic", 2),
                 ("app-store", "123", "refs/tags/" + CANDIDATE["tag"], 2),
                 ("testflight-public", "123", "refs/heads/main", 0), ("app-store", "123", "refs/heads/main", 0),
+                ("public-release", "123", "refs/heads/main", 0),
             ):
                 with self.subTest(target=target, run=run, ref=ref):
                     calls = root / "calls"
@@ -202,14 +204,14 @@ class RuntimeWorkflowTests(unittest.TestCase):
                            APPLE_BUILD=candidate["apple_build"])
                 valid = case in ("valid", "valid-adhoc", "valid-v4", "valid-v4-adhoc", "historic-tag", "valid-cpu-only",
                                  "documented-exception", "canonical-name-with-title")
-                for target in (("app-store", "testflight-public") if valid else ("app-store",)):
+                for target in (("app-store", "testflight-public", "public-release") if valid else ("app-store",)):
                     with self.subTest(target=target):
                         # Each invocation gets a fresh hosted runner.
                         shutil.rmtree(root / "ios-runtime-acceptance", ignore_errors=True)
                         result = subprocess.run(["bash", "-c", script], cwd=root,
                                                 env={**env, "DISTRIBUTION_TARGET": target},
                                                 capture_output=True, text=True, timeout=10)
-                        if case == "documented-exception" and target == "testflight-public":
+                        if case == "documented-exception" and target != "app-store":
                             self.assertNotEqual(result.returncode, 0, result.stdout)
                             self.assertIn("exception is authorized only for App Store submission", result.stdout)
                         elif valid:

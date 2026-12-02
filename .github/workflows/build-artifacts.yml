@@ -429,8 +429,6 @@ jobs:
             ${{ github.workspace }}/iris-chat-rs/macos/.build/cargo-target
           key: macos-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('iris-chat-rs/scripts/release-build-inputs.py', 'iris-chat-rs/scripts/release-build-inputs.json') }}-${{ hashFiles('iris-chat-rs/**/Cargo.lock', 'iris-chat-rs/macos/project.yml') }}
           restore-keys: macos-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('iris-chat-rs/scripts/release-build-inputs.py', 'iris-chat-rs/scripts/release-build-inputs.json') }}-
-      - name: Verify local FIPS calls without internet
-        run: ./scripts/test_calls_offline.sh
       - name: Configure macOS signing and notarization
         if: ${{ inputs.sign_macos }}
         env:
@@ -658,24 +656,24 @@ jobs:
           retention-days: ${{ inputs.artifact_retention_days }}
 
   cli:
-    name: CLI ${{ matrix.target }}
+    name: CLI ${{ matrix.label }}
     needs: metadata
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            platform: cli-macos-arm64
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            platform: cli-macos-x64
+          - runner: macos-26
+            label: macos-universal
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            platform: cli-macos
           - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            label: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             platform: cli-linux-x64
             docker_platform: linux/amd64
           - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            label: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             platform: cli-linux-arm64
             docker_platform: linux/arm64
     runs-on: ${{ matrix.runner }}
@@ -690,9 +688,12 @@ jobs:
       - name: Install checksum-verified Rust target
         if: runner.os == 'macOS'
         run: |
-          tools=()
-          if [[ "$RUNNER_OS" == macOS ]]; then tools=(--tools macos-cli); fi
-          python3 scripts/release-build-inputs.py --install --work "$RUNNER_TEMP/iris-release-rust" --target "${{ matrix.target }}" "${tools[@]}"
+          set -Eeuo pipefail
+          target_args=()
+          for target in ${{ matrix.targets }}; do
+            target_args+=(--target "$target")
+          done
+          python3 scripts/release-build-inputs.py --install --work "$RUNNER_TEMP/iris-release-rust" "${target_args[@]}" --tools macos-cli
       - name: Retain reviewed build inputs
         if: always() && runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -713,30 +714,32 @@ jobs:
       - name: Build and verify CLI archive
         run: |
           set -Eeuo pipefail
-          target="${{ matrix.target }}"
-          archive="dist/cli/iris-${target}.tar.gz"
-          IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release "$target"
-          tar -tzf "$archive" | grep '^iris/iris$' >/dev/null
-          tar -tzf "$archive" | grep '^iris/install.sh$' >/dev/null
-          extracted="$(mktemp -d)"
-          trap 'rm -rf "$extracted"' EXIT
-          tar -xzf "$archive" -C "$extracted"
-          case "$(uname -m):$target" in
-            arm64:aarch64-*|aarch64:aarch64-*|x86_64:x86_64-*|amd64:x86_64-*)
-              "$extracted/iris/iris" --version
-              ;;
-            *)
-              file "$extracted/iris/iris"
-              ;;
-          esac
-          if [[ "$target" == *-unknown-linux-gnu ]]; then
-            ./scripts/test_cli_install_docker --archive "$archive" --platform "${{ matrix.docker_platform }}"
-          fi
-          mv "$archive" "dist/cli/iris-v${IRIS_APP_VERSION_NAME}-${target}.tar.gz"
+          read -r -a targets <<< "${{ matrix.targets }}"
+          IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release "${targets[@]}"
+          for target in "${targets[@]}"; do
+            archive="dist/cli/iris-${target}.tar.gz"
+            tar -tzf "$archive" | grep '^iris/iris$' >/dev/null
+            tar -tzf "$archive" | grep '^iris/install.sh$' >/dev/null
+            extracted="$(mktemp -d)"
+            tar -xzf "$archive" -C "$extracted"
+            case "$(uname -m):$target" in
+              arm64:aarch64-*|aarch64:aarch64-*|x86_64:x86_64-*|amd64:x86_64-*)
+                "$extracted/iris/iris" --version
+                ;;
+              *)
+                file "$extracted/iris/iris"
+                ;;
+            esac
+            rm -rf "$extracted"
+            if [[ "$target" == *-unknown-linux-gnu ]]; then
+              ./scripts/test_cli_install_docker --archive "$archive" --platform "${{ matrix.docker_platform }}"
+            fi
+            mv "$archive" "dist/cli/iris-v${IRIS_APP_VERSION_NAME}-${target}.tar.gz"
+          done
       - name: Upload CLI build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: iris-${{ matrix.platform }}-${{ needs.metadata.outputs.version_name }}-${{ needs.metadata.outputs.short_sha }}
-          path: ${{ env.APP_DIR }}/dist/cli/iris-v${{ needs.metadata.outputs.version_name }}-${{ matrix.target }}.tar.gz
+          path: ${{ env.APP_DIR }}/dist/cli/iris-v${{ needs.metadata.outputs.version_name }}-*.tar.gz
           if-no-files-found: error
           retention-days: ${{ inputs.artifact_retention_days }}

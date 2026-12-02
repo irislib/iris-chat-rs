@@ -747,6 +747,11 @@ In GitHub, open **Actions → iOS Distribution → Run workflow**.
   availability. Confirm it is offered through the group's public TestFlight link.
 - Choose `app-store` to upload or reuse that build, apply the Apple notes, and
   submit it for review.
+- Choose `public-release` to promote the already uploaded build to both
+  `testflight-public` and `app-store` in one Ubuntu workflow run.
+- For streamlined physical iPhone `ios-release-upgrade-v4` verification,
+  acceptance recording, and `public-release` dispatch in one command, run
+  `python3 scripts/ios_release_verify.py --tag <tag> --device <id> --work <private-dir> [--record --submit]`.
 - For App Store, choose automatic, manual, or phased release after approval.
   Automatic is the default.
 - Every iOS App Store release must advance the Apple-visible

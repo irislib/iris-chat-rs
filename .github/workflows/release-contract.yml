@@ -3,43 +3,32 @@ name: Release contract
 on:
   pull_request:
     paths:
+      - ".github/workflows/ci.yml"
       - "RELEASE_NOTES.md"
       - "RELEASE.md"
+      - "haps.toml"
+      - "haps-release.json"
       - "release-platforms.json"
       - "zapstore.yaml"
       - "packaging/homebrew/**"
+      - "scripts/validate-haps-manifest.py"
+      - "scripts/test_haps_manifest.py"
+      - "scripts/build_common.sh"
+      - "scripts/test_build_common.py"
+      - "scripts/apple_connect_api.py"
+      - "scripts/test_apple_connect_api.py"
+      - "scripts/run_public_link_phone.py"
+      - "scripts/test_ios_harness_retry_contract.py"
       - "scripts/distribute"
       - "scripts/distribution_common.sh"
       - "scripts/release-manifest.py"
       - "scripts/ios_adhoc_prepare.py"
       - "scripts/test_ios_adhoc_prepare.py"
-      - "scripts/ios_ordinary_relaunch.py"
-      - "scripts/qualify_ios_ordinary_relaunch.py"
-      - "scripts/test_ios_ordinary_relaunch.py"
-      - "scripts/ios_relaunch_adapters.py"
-      - "scripts/ios_capture_capacity.py"
-      - "scripts/test_ios_capture_capacity.py"
-      - "scripts/test_ios_relaunch_adapters.py"
-      - "scripts/ios_relaunch_lifecycle.py"
-      - "scripts/test_ios_relaunch_lifecycle.py"
-      - "scripts/ios_quality_observer.py"
-      - "scripts/ios_quality_trace.py"
-      - "scripts/qualify_ios_quality_observer.py"
-      - "scripts/test_ios_quality_observer.py"
+      - "scripts/ios_release_verify.py"
+      - "scripts/test_ios_release_verify.py"
       - "scripts/ios_runtime_acceptance.py"
       - "scripts/test_ios_runtime_acceptance.py"
       - "scripts/test_ios_runtime_workflow.py"
-      - "scripts/ios_early_background_observer.py"
-      - "scripts/test_ios_early_background_observer.py"
-      - "scripts/ios_notification_subscription_reader.py"
-      - "scripts/test_ios_notification_subscription_reader.py"
-      - "scripts/ios_ostrace_capture.py"
-      - "scripts/ios_ostrace_logger.py"
-      - "scripts/test_ios_ostrace_capture.py"
-      - "scripts/ios_voip_background_wake.py"
-      - "scripts/test_ios_voip_background_wake.py"
-      - "scripts/ios_warm_lifecycle.py"
-      - "scripts/test_ios_warm_lifecycle.py"
       - "scripts/check-release-updater.py"
       - "scripts/render-release-notes.py"
       - "scripts/test_release_*.py"
@@ -79,44 +68,34 @@ on:
   push:
     branches:
       - main
+      - dev
     paths:
+      - ".github/workflows/ci.yml"
       - "RELEASE_NOTES.md"
       - "RELEASE.md"
+      - "haps.toml"
+      - "haps-release.json"
       - "release-platforms.json"
       - "zapstore.yaml"
       - "packaging/homebrew/**"
+      - "scripts/validate-haps-manifest.py"
+      - "scripts/test_haps_manifest.py"
+      - "scripts/build_common.sh"
+      - "scripts/test_build_common.py"
+      - "scripts/apple_connect_api.py"
+      - "scripts/test_apple_connect_api.py"
+      - "scripts/run_public_link_phone.py"
+      - "scripts/test_ios_harness_retry_contract.py"
       - "scripts/distribute"
       - "scripts/distribution_common.sh"
       - "scripts/release-manifest.py"
       - "scripts/ios_adhoc_prepare.py"
       - "scripts/test_ios_adhoc_prepare.py"
-      - "scripts/ios_ordinary_relaunch.py"
-      - "scripts/qualify_ios_ordinary_relaunch.py"
-      - "scripts/test_ios_ordinary_relaunch.py"
-      - "scripts/ios_relaunch_adapters.py"
-      - "scripts/ios_capture_capacity.py"
-      - "scripts/test_ios_capture_capacity.py"
-      - "scripts/test_ios_relaunch_adapters.py"
-      - "scripts/ios_relaunch_lifecycle.py"
-      - "scripts/test_ios_relaunch_lifecycle.py"
-      - "scripts/ios_quality_observer.py"
-      - "scripts/ios_quality_trace.py"
-      - "scripts/qualify_ios_quality_observer.py"
-      - "scripts/test_ios_quality_observer.py"
+      - "scripts/ios_release_verify.py"
+      - "scripts/test_ios_release_verify.py"
       - "scripts/ios_runtime_acceptance.py"
       - "scripts/test_ios_runtime_acceptance.py"
       - "scripts/test_ios_runtime_workflow.py"
-      - "scripts/ios_early_background_observer.py"
-      - "scripts/test_ios_early_background_observer.py"
-      - "scripts/ios_notification_subscription_reader.py"
-      - "scripts/test_ios_notification_subscription_reader.py"
-      - "scripts/ios_ostrace_capture.py"
-      - "scripts/ios_ostrace_logger.py"
-      - "scripts/test_ios_ostrace_capture.py"
-      - "scripts/ios_voip_background_wake.py"
-      - "scripts/test_ios_voip_background_wake.py"
-      - "scripts/ios_warm_lifecycle.py"
-      - "scripts/test_ios_warm_lifecycle.py"
       - "scripts/check-release-updater.py"
       - "scripts/render-release-notes.py"
       - "scripts/test_release_*.py"
@@ -158,6 +137,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-contract-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate:
     name: Validate release system
@@ -167,8 +150,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Validate notes, manifests, workflows, and packaging
         run: |
+          set -Eeuo pipefail
+          ruby --version
           scripts/render-release-notes.py \
             --channel validate \
             --notes RELEASE_NOTES.md
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          tag = re.search(r"^## (.+)$", Path("RELEASE_NOTES.md").read_text(), re.MULTILINE).group(1)
+          subprocess.run([sys.executable, "scripts/render-release-notes.py",
+                          "--channel", "validate", "--tag", tag], check=True)
+          subprocess.run([sys.executable, "scripts/validate-haps-manifest.py",
+                          "--tag", tag], check=True)
+          PY
           scripts/test_release_publish_guard
           scripts/test_homebrew_tap

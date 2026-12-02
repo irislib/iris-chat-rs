@@ -102,14 +102,13 @@ and `resignedCode`. The owner must review that actual delta before accepting
 provenance. The policy does not allow normalization of arbitrary differences,
 changes to instruction data, or changes to non-signature command content.
 
-## Handoff to ordinary-launch verification
+## Handoff to physical release verification
 
 `preparation.json` binds the original signing capture, profiles, exact candidate,
 target, tool invocations, code comparisons and prepared app path. Its
-`code_bindings` already has the original/re-signed triples expected by
-`ios_ordinary_relaunch.validate_distribution`: `uuid`, `loadCommandsSHA256` and
-`unsignedContentSHA256` for all three roles. Their digest encoding is the
-unchanged v3 sorted, compact JSON encoding.
+`code_bindings` already has the original/re-signed triples (`uuid`,
+`loadCommandsSHA256` and `unsignedContentSHA256` for all three roles) consumed by
+`scripts/ios_release_verify.py` when building an `ios-release-upgrade-v4` receipt.
 
 The record deliberately says `physicalAcceptance: false`,
 `installationPerformed: false`, and `ownerProvenanceReviewRequired: true`.

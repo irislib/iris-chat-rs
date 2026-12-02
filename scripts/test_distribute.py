@@ -88,6 +88,9 @@ class DistributeTests(unittest.TestCase):
             if [[ "${FAKE_ATTESTATION_FAIL:-0}" == "1" && "$1 $2" == "attestation verify" ]]; then
               exit 1
             fi
+            if [[ -n "${FAKE_ATTESTATION_FAIL_ASSET:-}" && "$1 $2" == "attestation verify" && "$3" == *"/$FAKE_ATTESTATION_FAIL_ASSET" ]]; then
+              exit 1
+            fi
             if [[ "$1 $2" == "release view" ]]; then
               if [[ " $* " == *" --json body "* ]]; then
                 printf '%s\n' '{"body":"# Release notes"}'
@@ -939,6 +942,16 @@ class DistributeTests(unittest.TestCase):
         log = self.log.read_text()
         self.assertEqual(log.count("htree add"), 2)
         self.assertNotIn("latest", log)
+
+    def test_parallel_asset_verification_fails_when_single_asset_fails(self) -> None:
+        env = self.environment()
+        failing = next(name for name in names(TAG) if name.endswith(".dmg"))
+        env["FAKE_ATTESTATION_FAIL_ASSET"] = failing
+        env["IRIS_DISTRIBUTE_VERIFY_JOBS"] = "4"
+        result = self.run_distribution("hashtree", "--check", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(failing, result.stderr)
+        self.assertNotIn("htree add", self.log.read_text())
 
 
 if __name__ == "__main__":

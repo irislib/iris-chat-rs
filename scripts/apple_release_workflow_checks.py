@@ -22,6 +22,8 @@ class AppleReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("- testflight", workflow)
         self.assertIn("- testflight-public", workflow)
         self.assertIn("- app-store", workflow)
+        self.assertIn("- public-release", workflow)
+        self.assertIn("inputs.target == 'testflight' && 'macos-26' || 'ubuntu-24.04'", workflow)
         self.assertIn("group: ios-distribution-${{ inputs.tag }}", workflow)
         self.assertIn('ipa_name="iris-chat-${RELEASE_TAG}-ios.ipa"', workflow)
         self.assertIn("gh attestation verify", workflow)
@@ -445,3 +447,111 @@ class AppleReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("app_review_information", fastfile)
         self.assertIn("release_notes:", fastfile)
         self.assertNotIn("skip_metadata", fastfile)
+
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby is needed to exercise the Fastfile")
+    def test_public_release_promotes_both_channels_and_guards_linux_uploads(self) -> None:
+        workflow = (ROOT / ".github/workflows/ios-distribution.yml").read_text()
+        fastfile = textwrap.dedent(
+            workflow.split("<<'RUBY'\n", 1)[1].split("\n          RUBY", 1)[0]
+        )
+        stub = r'''
+          require "tempfile"
+          module Deliver
+            class UploadMetadata
+            end
+          end
+          $LOADED_FEATURES << "deliver/upload_metadata.rb"
+          class UserError < StandardError
+          end
+          module UI
+            def self.user_error!(message)
+              raise UserError, message
+            end
+            def self.success(message)
+              $messages << message
+            end
+            def self.important(message)
+              $messages << message
+            end
+          end
+          Group = Struct.new(:name, :is_internal_group, :public_link_enabled)
+          BetaDetail = Struct.new(:auto_notify_enabled, :external_build_state)
+          FakeBuild = Struct.new(:id, :build_beta_detail)
+          class FakeApp
+            def id; "test-app"; end
+            def get_beta_groups(client:); [Group.new("Public", false, true)]; end
+            def get_app_store_versions(**); []; end
+            def get_edit_app_store_version(**); nil; end
+          end
+          module Spaceship
+            module ConnectAPI
+              module Token
+                def self.create(**); :tok; end
+              end
+              class Client
+                def initialize(token:); end
+              end
+              module App
+                def self.find(*, **); FakeApp.new; end
+              end
+              module Build
+                def self.all(**)
+                  $existing_build ? [FakeBuild.new("b1", BetaDetail.new(true, "WAITING_FOR_BETA_REVIEW"))] : []
+                end
+              end
+              module Platform
+                IOS = "IOS"
+              end
+              module AppStoreVersion
+                module AppVersionState
+                  READY_FOR_REVIEW = "READY_FOR_REVIEW"
+                  IN_REVIEW = "IN_REVIEW"
+                  WAITING_FOR_REVIEW = "WAITING_FOR_REVIEW"
+                  PENDING_APPLE_RELEASE = "PENDING_APPLE_RELEASE"
+                  PENDING_DEVELOPER_RELEASE = "PENDING_DEVELOPER_RELEASE"
+                  PROCESSING_FOR_DISTRIBUTION = "PROCESSING_FOR_DISTRIBUTION"
+                  READY_FOR_DISTRIBUTION = "READY_FOR_DISTRIBUTION"
+                end
+              end
+            end
+          end
+          def default_platform(*); end
+          def platform(*); yield; end
+          def lane(*, &block); $distribution_lane = block; end
+          def app_store_connect_api_key(**); :key; end
+          def upload_to_testflight(**options); $events << [:testflight, options[:distribute_only]]; end
+          def upload_to_app_store(**options); $events << [:app_store, options[:skip_binary_upload]]; end
+          eval(STDIN.read, TOPLEVEL_BINDING, "Fastfile")
+          Tempfile.create("notes") do |notes|
+            notes.write("Notes\n"); notes.flush
+            ENV.update(
+              "IRIS_ASC_AUTH_KEY_ID" => "k", "IRIS_ASC_AUTH_KEY_ISSUER_ID" => "i",
+              "IRIS_ASC_AUTH_KEY_PATH" => "p", "IRIS_IOS_BUNDLE_ID" => "test.iris",
+              "APP_VERSION" => "2026.12.200", "BUILD_NUMBER" => "2026120200",
+              "DISTRIBUTION_TARGET" => "public-release", "RELEASE_MODE" => "automatic",
+              "IRIS_TESTFLIGHT_PUBLIC_GROUPS" => "Public", "RELEASE_NOTES_PATH" => notes.path,
+              "APP_REVIEW_NOTES_PATH" => "/nonexistent", "IPA_PATH" => "attested.ipa",
+              "RUNNER_OS" => "Linux"
+            )
+            $existing_build = true; $events = []; $messages = []
+            $distribution_lane.call
+            raise "Expected both public channels: #{$events}" unless $events == [[:testflight, true], [:app_store, true]]
+
+            $existing_build = false; $events = []; $messages = []
+            begin
+              $distribution_lane.call
+              raise "Linux must reject missing uploaded build"
+            rescue UserError => err
+              raise err unless err.message.include?("run target=testflight first")
+              raise "Must fail before upload" unless $events.empty?
+            end
+          end
+        '''
+        result = subprocess.run(
+            [shutil.which("ruby"), "-e", textwrap.dedent(stub)],
+            input=fastfile,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
