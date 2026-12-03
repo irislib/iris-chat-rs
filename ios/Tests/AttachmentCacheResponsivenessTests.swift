@@ -109,6 +109,7 @@ final class AttachmentCacheResponsivenessTests: XCTestCase {
     func testKeysRetainExistingCacheLayoutAndSanitizePathSeparators() {
         XCTAssertEqual(IrisAttachmentCache.pictureKey(nhash: "hash"), "picture-hash")
         XCTAssertEqual(IrisAttachmentCache.attachmentKey(nhash: "hash", filename: "photo.png"), "hash-photo.png")
-        XCTAssertEqual(IrisAttachmentCache.attachmentKey(nhash: "hash", filename: "../path\\file:name"), "hash-..-path-file-name")
+        XCTAssertEqual(IrisAttachmentCache.attachmentKey(nhash: "hash", filename: "../path\\file:name"), "hash--path-file-name")
+        XCTAssertEqual(IrisAttachmentCache.attachmentKey(nhash: "hash", filename: ".."), "hash-attachment")
     }
 }

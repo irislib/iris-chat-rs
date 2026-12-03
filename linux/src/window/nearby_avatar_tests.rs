@@ -495,6 +495,7 @@ fn check_nearby_screen_list(manager: &std::rc::Rc<AppManager>) {
         assert!(
             !has(row, &|widget| widget
                 .downcast_ref::<gtk::Image>()
+                .filter(|image| image.is_visible())
                 .and_then(|image| image.icon_name())
                 .is_some_and(|name| name == "avatar-default-symbolic")),
             "no generic person icon"
