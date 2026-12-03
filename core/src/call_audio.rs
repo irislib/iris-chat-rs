@@ -6,6 +6,11 @@ use std::{
 };
 const SAMPLES: usize = 960;
 const MAX_PACKET: usize = 1275;
+/// RFC 6716 / libopus DTX emits a 1-byte TOC (or <=2B comfort-noise stub) on suppressed silence frames.
+#[inline]
+pub fn is_dtx_packet(data: &[u8]) -> bool {
+    data.len() <= 2
+}
 #[derive(Debug, uniffi::Error)]
 pub enum CallAudioError {
     CodecUnavailable,
@@ -207,6 +212,40 @@ mod tests {
             codec.queue(i, data.clone());
         }
         assert!(codec.playout.lock().unwrap().packets.len() <= 12);
+    }
+
+    #[test]
+    fn dtx_suppresses_silence_stubs_and_resumes_speech_cleanly() {
+        let codec = CallAudioCodec::new().unwrap();
+        let speech: Vec<i16> = (0..960)
+            .map(|i| ((i as f32 * 0.05).sin() * 10000.0) as i16)
+            .collect();
+        let silence = vec![0i16; 960];
+        for _ in 0..10 {
+            assert!(!is_dtx_packet(&codec.encode(speech.clone()).unwrap()));
+        }
+        let mut suppressed = 0usize;
+        for _ in 0..150 {
+            if is_dtx_packet(&codec.encode(silence.clone()).unwrap()) {
+                suppressed += 1;
+            }
+        }
+        assert!(
+            suppressed > 100,
+            "expected >100 DTX-suppressed silence frames, got {suppressed}"
+        );
+        let resumed = codec.encode(speech).unwrap();
+        assert!(!is_dtx_packet(&resumed));
+        // Old/new receiver playout rebases smoothly across a 150-frame DTX sequence gap.
+        codec.queue(0, resumed.clone());
+        for _ in 0..15 {
+            codec.playout();
+        }
+        codec.queue(151, resumed);
+        for _ in 0..3 {
+            codec.playout();
+        }
+        assert!(codec.playout().iter().any(|v| v.abs() > 20));
     }
 }
 

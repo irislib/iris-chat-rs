@@ -497,4 +497,35 @@ fn group_picture_url_attachments_direct_files_image_proxy_push_url_and_v4_harden
     assert!(mobile_push::subscriptions::is_allowed_mobile_push_base_url(
         "http://127.0.0.1:8080"
     ));
+
+    // 6. calls/v4 hardening: non-ASCII 64/66-byte peer string must not panic,
+    // and OriginCommitVerifier rejects malformed delimiter-injected hash_hex.
+    let non_ascii_64 = "é".repeat(32); // 64 UTF-8 bytes
+    assert_eq!(non_ascii_64.len(), 64);
+    assert_eq!(
+        crate::call_v4::wire::sender_tag_from_peer(&non_ascii_64),
+        None
+    );
+    let non_ascii_66 = "é".repeat(33); // 66 UTF-8 bytes
+    assert_eq!(non_ascii_66.len(), 66);
+    assert_eq!(
+        crate::call_v4::wire::sender_tag_from_peer(&non_ascii_66),
+        None
+    );
+
+    let mut verifier = crate::call_v4::crypto::OriginCommitVerifier::new([7u8; 8]);
+    let sender = Keys::generate();
+    verifier.register_sender(1, &sender.public_key().to_bytes());
+    let bad_commit = crate::call_v4::crypto::OriginCommitMessage {
+        sender_tag: 1,
+        entries: vec![crate::call_v4::crypto::OriginCommitEntry {
+            track_id: 1,
+            key_epoch: 1,
+            seq: 1,
+            hash_hex: "00:11;22".to_string(),
+        }],
+        sig_hex: "00".repeat(64),
+    };
+    let result = verifier.verify_commit(&bad_commit);
+    assert!(!result.ok && result.invalid_signature);
 }

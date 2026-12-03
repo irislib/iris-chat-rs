@@ -140,6 +140,12 @@ impl AppCore {
         } else {
             &mut a.video_seq
         };
+        if kind == 1 && crate::call_audio::is_dtx_packet(&data) {
+            // Suppress RFC 6716 / libopus DTX silence stubs on the wire while keeping
+            // sequence numbers monotonic so existing 1:1 receivers rebase cleanly.
+            *seq = seq.wrapping_add(1);
+            return;
+        }
         let packets = wire::encode(id, kind, *seq, timestamp_us, key, &data);
         *seq = seq.wrapping_add(1);
         if kind == 2 {
