@@ -36,6 +36,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -745,6 +746,35 @@ fun MyProfileSheet(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = IrisTheme.palette.muted,
                                             modifier = Modifier.testTag("myProfileSelfUpdateStatus"),
+                                        )
+                                    }
+                                    if (selfUpdateState.busy) {
+                                        val progress = selfUpdateState.downloadProgress
+                                        if (progress != null) {
+                                            LinearProgressIndicator(
+                                                progress = { progress.coerceIn(0f, 1f) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("myProfileSelfUpdateProgress"),
+                                                color = IrisTheme.palette.accent,
+                                                trackColor = IrisTheme.palette.muted.copy(alpha = 0.18f),
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("myProfileSelfUpdateProgress"),
+                                                color = IrisTheme.palette.accent,
+                                                trackColor = IrisTheme.palette.muted.copy(alpha = 0.18f),
+                                            )
+                                        }
+                                    }
+                                    if (selfUpdateState.detail.isNotBlank()) {
+                                        Text(
+                                            text = selfUpdateState.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = IrisTheme.palette.muted,
+                                            modifier = Modifier.testTag("myProfileSelfUpdateDetail"),
                                         )
                                     }
                                     IrisSecondaryButton(

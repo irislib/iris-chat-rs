@@ -1,5 +1,6 @@
 mod media;
 mod messaging;
+mod updates;
 mod view;
 use media::{media_group, MediaGroup};
 use messaging::{blocked_people_group, messaging_group};
@@ -124,7 +125,7 @@ fn page_widget(page: SettingsPage, state: &AppState, manager: &Rc<AppManager>) -
         SettingsPage::Media => media_group(&state.preferences, manager).group,
         SettingsPage::Nearby => nearby_group(&state.preferences, manager),
         SettingsPage::MessageServers => relays_group(&state.preferences, manager),
-        SettingsPage::Updates => updates_group(),
+        SettingsPage::Updates => updates::updates_group(manager),
         SettingsPage::Support => support_group(manager),
         SettingsPage::AccountData => account_data_group(manager),
         SettingsPage::About => {
@@ -300,93 +301,6 @@ fn trusted_build_group() -> adw::PreferencesGroup {
         .title("Test build")
         .description("For trusted testing only.")
         .build()
-}
-
-fn updates_group() -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::builder().title("Updates").build();
-
-    let version = adw::ActionRow::builder()
-        .title("Current version")
-        .subtitle(iris_chat_core::app_version())
-        .subtitle_selectable(true)
-        .build();
-    group.add(&version);
-
-    let check = adw::ActionRow::builder()
-        .title("Check for updates")
-        .subtitle("Compares the running version with the latest published release")
-        .activatable(true)
-        .build();
-    let icon = gtk::Image::from_icon_name("software-update-available-symbolic");
-    check.add_prefix(&icon);
-    let status = gtk::Label::builder()
-        .css_classes(["dim-label"])
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .build();
-    check.add_suffix(&status);
-    let busy = Rc::new(Cell::new(false));
-    {
-        let busy = busy.clone();
-        let status = status.clone();
-        check.connect_activated(move |_| {
-            if busy.get() {
-                return;
-            }
-            busy.set(true);
-            status.set_text("Checking…");
-            let busy = busy.clone();
-            let status = status.clone();
-            glib::MainContext::default().spawn_local(async move {
-                let summary = run_update_check().await;
-                status.set_text(&summary);
-                busy.set(false);
-            });
-        });
-    }
-    group.add(&check);
-
-    group
-}
-
-async fn run_update_check() -> String {
-    let current = iris_chat_core::app_version();
-    if is_dev_placeholder_version(&current) {
-        return "Up to date".to_string();
-    }
-    let result = gtk::gio::spawn_blocking(iris_chat_core::iris_desktop_update_check).await;
-    match result {
-        Ok(update) => {
-            if !update.ok {
-                return update
-                    .error
-                    .unwrap_or_else(|| "Update check failed".to_string());
-            }
-            if update.available {
-                if update.asset.is_empty() {
-                    format!("Update {} found without a Linux app", update.tag)
-                } else {
-                    format!("Update {} available", update.tag)
-                }
-            } else {
-                "Up to date".to_string()
-            }
-        }
-        Err(_) => "Update check cancelled".to_string(),
-    }
-}
-
-/// Releases are tagged "YYYY.M.D[.N]". Dev builds fall back to the crate's
-/// own semver (currently 0.1.x), which would otherwise look "older" than
-/// every release and surface a misleading update prompt.
-fn is_dev_placeholder_version(value: &str) -> bool {
-    let major = value
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    major < 2000
 }
 
 fn support_group(manager: &Rc<AppManager>) -> adw::PreferencesGroup {

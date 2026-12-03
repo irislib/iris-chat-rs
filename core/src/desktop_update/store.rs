@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const STATUS_FILE: &str = "update-status.json";
 const PENDING_FILE: &str = "update-pending.json";
+const DOWNLOADED_FILE: &str = "update-downloaded.json";
 /// A restart that has not happened after this long no longer explains anything.
 const PENDING_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
@@ -32,6 +33,14 @@ pub(super) struct PendingUpdate {
     pub(super) version: String,
     pub(super) from_version: String,
     pub(super) started_at: u64,
+    #[serde(default)]
+    pub(super) download_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SavedDownload {
+    pub(super) version: String,
+    pub(super) path: String,
 }
 
 pub(super) struct UpdateStore {
@@ -65,6 +74,18 @@ impl UpdateStore {
         let pending: Option<PendingUpdate> = read_json(&path);
         let _ = fs::remove_file(&path);
         pending.filter(|pending| now.saturating_sub(pending.started_at) <= PENDING_MAX_AGE_SECS)
+    }
+
+    pub(super) fn load_download(&self) -> Option<SavedDownload> {
+        read_json(&self.dir.join(DOWNLOADED_FILE))
+    }
+
+    pub(super) fn save_download(&self, download: &SavedDownload) {
+        write_json(&self.dir, DOWNLOADED_FILE, download);
+    }
+
+    pub(super) fn clear_download(&self) {
+        let _ = fs::remove_file(self.dir.join(DOWNLOADED_FILE));
     }
 }
 

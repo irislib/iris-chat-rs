@@ -98,3 +98,9 @@ name = "layout"
 path = "tests/layout.rs"
 harness = false
 required-features = ["ui-tests"]
+
+[[test]]
+name = "update_banner"
+path = "tests/update_banner.rs"
+harness = false
+required-features = ["ui-tests"]

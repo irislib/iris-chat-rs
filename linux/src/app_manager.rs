@@ -84,6 +84,7 @@ pub struct AppManager {
     update_tx_ui: async_channel::Sender<AppUpdate>,
     secret_store: Arc<dyn SecretStore>,
     data_dir: PathBuf,
+    updates: std::rc::Rc<crate::updater::DesktopUpdates>,
     nearby: Arc<FfiDesktopNearby>,
     nearby_update_rx: async_channel::Receiver<DesktopNearbySnapshot>,
     nearby_snapshot: RefCell<DesktopNearbySnapshot>,
@@ -234,6 +235,7 @@ impl AppManager {
             });
         }
 
+        let updates = crate::updater::DesktopUpdates::new(&data_dir);
         let manager = Self {
             ffi,
             #[cfg(feature = "ui-tests")]
@@ -243,6 +245,7 @@ impl AppManager {
             update_tx_ui,
             secret_store,
             data_dir: data_dir.clone(),
+            updates,
             nearby,
             nearby_update_rx: nearby_rx,
             nearby_snapshot: RefCell::new(nearby_snapshot),
@@ -270,6 +273,10 @@ impl AppManager {
             manager.sync_current_device_labels_if_needed(&manager.current_state());
         }
         manager
+    }
+
+    pub fn updates(&self) -> std::rc::Rc<crate::updater::DesktopUpdates> {
+        std::rc::Rc::clone(&self.updates)
     }
 
     pub fn search_ui(&self) -> SearchUiState {

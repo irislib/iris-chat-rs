@@ -104,6 +104,11 @@ impl Content {
         }
     }
 
+    pub fn attach_updates(&self, updates: &Rc<crate::updater::DesktopUpdates>) {
+        let banner = crate::widgets::update_banner::UpdateBanner::new(updates);
+        self.root.prepend(&banner.root);
+    }
+
     pub fn install_toolbar(
         &self,
         toolbar: &adw::ToolbarView,

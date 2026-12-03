@@ -770,6 +770,7 @@ struct DesktopUpdateStripe: View {
                     .font(.system(.subheadline, design: .rounded, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
+                    .help(view.detail ?? view.diagnostic ?? "")
                     .accessibilityIdentifier("desktopUpdateStripeStatus")
                 if let detail = view.detail {
                     Text(detail)
@@ -794,6 +795,13 @@ struct DesktopUpdateStripe: View {
                         .font(.system(.caption, design: .rounded, weight: .medium))
                         .foregroundStyle(palette.muted)
                         .accessibilityIdentifier("desktopUpdateAutoInstallToggle")
+                }
+                if let secondary = view.secondaryActionLabel {
+                    Button(secondary) {
+                        updates.performSecondaryAction()
+                    }
+                    .buttonStyle(IrisSecondaryButtonStyle(compact: true))
+                    .accessibilityIdentifier("desktopUpdateSecondaryButton")
                 }
                 if let action = view.actionLabel {
                     Button(action) {
@@ -825,11 +833,20 @@ struct DesktopUpdateStepIcon: View {
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(view.step == .failed ? Color.orange : palette.muted)
+            .foregroundStyle(color)
+    }
+
+    private var color: Color {
+        switch view.step {
+        case .failed: return Color.orange
+        case .updated, .downloaded: return Color.green
+        default: return palette.muted
+        }
     }
 
     private var symbol: String {
         switch view.step {
+        case .updated, .downloaded: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.triangle.fill"
         case .verifying: return "checkmark.shield.fill"
         case .installing, .restarting: return "arrow.triangle.2.circlepath.circle.fill"

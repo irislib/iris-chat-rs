@@ -147,6 +147,15 @@ const CUSTOM_CSS: &str = r#"
     opacity: 0.65;
     margin-left: 12px;
 }
+.iris-update-stripe {
+    background-color: @iris_panel_alt;
+    color: @iris_text_primary;
+    border-bottom: 1px solid @iris_border;
+    padding: 6px 14px;
+}
+.iris-update-status {
+    font-weight: 600;
+}
 "#;
 
 pub(crate) fn install_css() {

@@ -156,6 +156,10 @@ public partial class SettingsView : UserControl
         InstallUpdateButton.Visibility = action is null ? Visibility.Collapsed : Visibility.Visible;
         InstallUpdateButtonText.Text = action ?? string.Empty;
         AutomationProperties.SetName(InstallUpdateButton, action ?? string.Empty);
+        var secondary = view.busy ? null : view.secondaryActionLabel;
+        SecondaryUpdateButton.Visibility = secondary is null ? Visibility.Collapsed : Visibility.Visible;
+        SecondaryUpdateButtonText.Text = secondary ?? string.Empty;
+        AutomationProperties.SetName(SecondaryUpdateButton, secondary ?? string.Empty);
         var checkedAt = view.lastCheckedSecs is { } secs && !view.busy
             ? DateTimeOffset.FromUnixTimeSeconds((long)secs).ToLocalTime()
             : (DateTimeOffset?)null;
@@ -423,6 +427,9 @@ public partial class SettingsView : UserControl
 
     private void OnInstallUpdate(object sender, RoutedEventArgs e) =>
         App.CurrentManager.PerformUpdateAction();
+
+    private void OnSecondaryUpdateAction(object sender, RoutedEventArgs e) =>
+        App.CurrentManager.PerformSecondaryUpdateAction();
 
     private void OnNoteToSelf(object sender, RoutedEventArgs e)
     {

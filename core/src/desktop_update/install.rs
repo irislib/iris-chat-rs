@@ -16,14 +16,22 @@ pub(super) enum Prepared {
     /// Windows: the setup program the shell starts before quitting.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Installer(PathBuf),
+    /// Linux: a verified package the user installs themselves.
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    Package(PathBuf),
 }
 
 #[derive(Debug)]
 pub(super) enum Applied {
     /// The new app is in place; a helper reopens it once this process exits.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Relaunch,
     /// The shell starts this installer and quits.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Installer(PathBuf),
+    /// Linux: the verified package is ready for the user to install.
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+    Downloaded(PathBuf),
 }
 
 #[derive(Debug)]
@@ -43,8 +51,10 @@ impl From<anyhow::Error> for InstallError {
 #[derive(Clone, Debug)]
 pub(crate) struct Relaunch {
     /// Process the helper waits for before reopening the app.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) wait_pid: u32,
     /// Program run with the app path once the process is gone.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) program: PathBuf,
 }
 
@@ -107,22 +117,72 @@ fn prepare_platform(download: &Path) -> Result<Prepared> {
 
 #[cfg(target_os = "windows")]
 fn prepare_platform(download: &Path) -> Result<Prepared> {
-    let is_installer = download
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
-    if !is_installer {
-        return Err(anyhow!("{} is not a Windows installer", download.display()));
-    }
+    verify_windows_installer(download)?;
     Ok(Prepared::Installer(download.to_path_buf()))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn prepare_platform(download: &Path) -> Result<Prepared> {
-    Err(anyhow!(
-        "{} cannot be installed from inside the app here",
-        download.display()
-    ))
+    verify_linux_package(download)?;
+    Ok(Prepared::Package(download.to_path_buf()))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn verify_windows_installer(download: &Path) -> Result<()> {
+    if file_extension_lower(download) != "exe" {
+        return Err(anyhow!("{} is not a Windows installer", download.display()));
+    }
+    if read_magic(download, 2)? != b"MZ" {
+        return Err(anyhow!(
+            "{} is not a valid Windows installer",
+            download.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+pub(super) fn verify_linux_package(download: &Path) -> Result<()> {
+    let ext = file_extension_lower(download);
+    let expected: &[u8] = match ext.as_str() {
+        "deb" => b"!<arch>\n",
+        "gz" | "tgz" => &[0x1f, 0x8b],
+        "rpm" => &[0xed, 0xab, 0xee, 0xdb],
+        "zst" => &[0x28, 0xb5, 0x2f, 0xfd],
+        "appimage" => b"\x7fELF",
+        _ => {
+            return Err(anyhow!(
+                "{} is not a supported Linux package",
+                download.display()
+            ));
+        }
+    };
+    if read_magic(download, expected.len())?.as_slice() == expected {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "{} is not a valid Linux package",
+            download.display()
+        ))
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn read_magic(path: &Path, len: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut magic = vec![0u8; len];
+    file.read_exact(&mut magic)
+        .with_context(|| format!("downloaded update at {} is truncated", path.display()))?;
+    Ok(magic)
+}
+
+fn file_extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 /// macOS: the running app's Apple-anchored signer and bundle ID must match the update.
@@ -195,7 +255,8 @@ fn signing_identity(bundle: &Path) -> Option<(String, String)> {
 }
 
 /// Install the prepared update. On macOS the new bundle replaces the old one
-/// now, so a failure is reported while the app is still open.
+/// now, so a failure is reported while the app is still open. On Linux, never
+/// execute or auto-open the package: stop at a verified download.
 pub(super) fn apply(
     prepared: Prepared,
     app_path: Option<&Path>,
@@ -203,6 +264,10 @@ pub(super) fn apply(
 ) -> Result<Applied, InstallError> {
     match prepared {
         Prepared::Installer(path) => Ok(Applied::Installer(path)),
+        Prepared::Package(path) => {
+            prepare_linux_package_for_user(&path)?;
+            Ok(Applied::Downloaded(path))
+        }
         Prepared::AppBundle { bundle, unpacked } => {
             let result = app_path
                 .ok_or_else(|| InstallError::Failed(anyhow!("the app's location is unknown")))
@@ -211,6 +276,28 @@ pub(super) fn apply(
             result.map(|()| Applied::Relaunch)
         }
     }
+}
+
+#[cfg(unix)]
+fn prepare_linux_package_for_user(path: &Path) -> Result<(), InstallError> {
+    if file_extension_lower(path) == "appimage" {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("failed to inspect {}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(anyhow!("{} is not a regular file", path.display()).into());
+        }
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .with_context(|| format!("failed to make {} executable", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_linux_package_for_user(_path: &Path) -> Result<(), InstallError> {
+    Ok(())
 }
 
 fn replace_bundle(bundle: &Path, app: &Path, relaunch: &Relaunch) -> Result<(), InstallError> {
@@ -315,6 +402,7 @@ fn spawn_relaunch(_relaunch: &Relaunch, _app: &Path, _previous: &Path) -> Result
 #[cfg(unix)]
 fn run_tool(command: &mut std::process::Command, what: &str) -> Result<()> {
     let output = command
+        .stdin(std::process::Stdio::null())
         .output()
         .with_context(|| format!("couldn't {what}"))?;
     if output.status.success() {
@@ -324,6 +412,101 @@ fn run_tool(command: &mut std::process::Command, what: &str) -> Result<()> {
         "{}",
         super::command_error(&format!("couldn't {what}"), &output)
     ))
+}
+
+fn skip_open() -> bool {
+    std::env::var("IRIS_UPDATE_SKIP_OPEN")
+        .ok()
+        .is_some_and(|value| {
+            let trimmed = value.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
+pub(super) fn open_url(url: &str) -> Result<()> {
+    if skip_open() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_tool(
+            std::process::Command::new("/usr/bin/open").arg(url),
+            "open the download page",
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(url)
+            .spawn()
+            .map(drop)
+            .context("couldn't open the download page")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        run_tool(
+            std::process::Command::new("xdg-open").arg(url),
+            "open the download page",
+        )
+    }
+}
+
+pub(super) fn reveal(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(anyhow!("downloaded update missing at {}", path.display()));
+    }
+    if skip_open() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_tool(
+            std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(path),
+            "show the download in Finder",
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut select = std::ffi::OsString::from("/select,");
+        select.push(path.as_os_str());
+        std::process::Command::new("explorer.exe")
+            .arg(select)
+            .spawn()
+            .map(drop)
+            .context("couldn't show the download")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let folder = path.parent().unwrap_or(path);
+        run_tool(
+            std::process::Command::new("xdg-open").arg(folder),
+            "open the download folder",
+        )
+    }
+}
+
+pub(super) fn open_installer(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(anyhow!("installer missing at {}", path.display()));
+    }
+    if skip_open() {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(drop)
+            .context("couldn't open the installer")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // macOS and Linux never auto-execute a downloaded file via fallback.
+        reveal(path)
+    }
 }
 
 #[cfg(target_os = "macos")]

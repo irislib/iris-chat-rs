@@ -132,10 +132,20 @@ struct DesktopUpdateSettingsSection: View {
                     Button {
                         updates.performAction()
                     } label: {
-                        Label(action, systemImage: action == "Install" ? "square.and.arrow.down.fill" : "arrow.clockwise")
+                        Label(action, systemImage: primaryActionSymbol(for: action))
                     }
                     .buttonStyle(IrisPrimaryButtonStyle())
                     .accessibilityIdentifier("desktopInstallUpdateSettingsButton")
+                }
+
+                if let secondary = updates.view.secondaryActionLabel, !updates.view.busy {
+                    Button {
+                        updates.performSecondaryAction()
+                    } label: {
+                        Label(secondary, systemImage: secondaryActionSymbol(for: secondary))
+                    }
+                    .buttonStyle(IrisSecondaryButtonStyle())
+                    .accessibilityIdentifier("desktopUpdateSecondarySettingsButton")
                 }
             }
 
@@ -166,6 +176,21 @@ struct DesktopUpdateSettingsSection: View {
                     .foregroundStyle(palette.muted)
                     .accessibilityIdentifier("desktopUpdateLastCheckedText")
             }
+        }
+    }
+
+    private func primaryActionSymbol(for action: String) -> String {
+        switch action {
+        case "Install", "Download update": return "square.and.arrow.down.fill"
+        case "Show download": return "folder.fill"
+        default: return "arrow.clockwise"
+        }
+    }
+
+    private func secondaryActionSymbol(for action: String) -> String {
+        switch action {
+        case "Show in Finder", "Show download": return "folder.fill"
+        default: return "square.and.arrow.down.fill"
         }
     }
 }

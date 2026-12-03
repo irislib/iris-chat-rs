@@ -34,6 +34,7 @@ final class DesktopUpdateTests: XCTestCase {
         XCTAssertEqual(updates.view.status, "Couldn’t check for updates")
         XCTAssertEqual(updates.view.detail, "Check your connection and try again.")
         XCTAssertEqual(updates.view.actionLabel, "Retry")
+        XCTAssertEqual(updates.view.secondaryActionLabel, "Download page")
         XCTAssertNotNil(updates.view.lastChecked)
         XCTAssertEqual(updates.diagnostics.last?.category, "updates.failed")
         try captureSettings(updates, name: "desktop-update-check-failed")
@@ -53,14 +54,20 @@ final class DesktopUpdateTests: XCTestCase {
             ("verifying", .verifying(version: tag)),
             ("installing", .installing(version: tag)),
             ("restarting", .restarting(version: tag, installerPath: nil)),
+            ("updated", .updated(version: tag)),
         ]
         for (name, stage) in steps {
             let updates = preview(stage)
             XCTAssertTrue(updates.view.showBanner, name)
-            if name == "available" {
+            switch name {
+            case "available":
                 XCTAssertEqual(updates.view.actionLabel, "Install")
                 XCTAssertFalse(updates.view.busy)
-            } else {
+            case "updated":
+                XCTAssertEqual(updates.view.status, "Updated to \(tag)")
+                XCTAssertNil(updates.view.actionLabel)
+                XCTAssertFalse(updates.view.busy)
+            default:
                 XCTAssertTrue(updates.view.busy, name)
                 XCTAssertNil(updates.view.actionLabel, name)
             }
@@ -68,25 +75,32 @@ final class DesktopUpdateTests: XCTestCase {
             try captureSettings(updates, name: "desktop-update-settings-\(name)")
         }
         let downloading = preview(steps[2].1).view
-        XCTAssertEqual(downloading.status, "Downloading update v2026.11.17…")
-        XCTAssertEqual(downloading.detail, "12.4 MB of 36.2 MB")
+        XCTAssertEqual(downloading.status, "Downloading v2026.11.17… 34%")
+        XCTAssertEqual(downloading.detail, "12 MB of 36 MB")
         XCTAssertEqual(downloading.progress ?? 0, 0.3425, accuracy: 0.001)
     }
 
     func testEveryFailureSaysWhatWentWrongAndOffersRetry() throws {
         let tag = "v2026.11.17"
-        let failures: [(String, DesktopUpdateFailure, String?, String)] = [
-            ("fetch-timed-out", .fetchTimedOut, nil, "Couldn’t get the update"),
-            ("download-stalled", .downloadStalled, nil, "The download stopped"),
-            ("damaged", .verifyFailed, nil, "The download was damaged"),
-            ("no-permission", .noPermission, "Applications", "Couldn’t replace Iris Chat"),
-            ("did-not-finish", .didNotFinish, "v2026.11.13.6", "The update didn’t finish"),
+        let downloadedArchive = "/tmp/iris-chat-\(tag)-macos-arm64.app.tar.gz"
+        let failures: [(String, DesktopUpdateFailure, String?, String, String?, String)] = [
+            ("fetch-timed-out", .fetchTimedOut, nil, "Couldn’t get the update", nil, "Download page"),
+            ("download-stalled", .downloadStalled, nil, "The download stopped", nil, "Download page"),
+            ("damaged", .verifyFailed, nil, "The download was damaged", downloadedArchive, "Download page"),
+            ("no-permission", .noPermission, "Applications", "Couldn’t replace Iris Chat", downloadedArchive, "Show in Finder"),
+            ("did-not-close", .didNotClose, nil, "Iris Chat didn’t close", downloadedArchive, "Show in Finder"),
+            ("did-not-finish", .didNotFinish, "v2026.11.13.6", "The update didn’t finish", downloadedArchive, "Show in Finder"),
+            ("did-not-finish-no-file", .didNotFinish, "v2026.11.13.6", "The update didn’t finish", nil, "Download page"),
         ]
-        for (name, failure, context, status) in failures {
-            let updates = preview(.failed(version: tag, failure: failure, context: context))
+        for (name, failure, context, status, downloadPath, expectedSecondary) in failures {
+            let updates = preview(
+                .failed(version: tag, failure: failure, context: context),
+                downloadPath: downloadPath
+            )
             XCTAssertEqual(updates.view.status, status, name)
             XCTAssertNotNil(updates.view.detail, name)
             XCTAssertEqual(updates.view.actionLabel, "Retry", name)
+            XCTAssertEqual(updates.view.secondaryActionLabel, expectedSecondary, name)
             XCTAssertTrue(updates.view.showBanner, name)
             XCTAssertFalse(updates.view.busy, name)
             try captureStrip(updates, name: "desktop-update-strip-failed-\(name)")
@@ -100,12 +114,24 @@ final class DesktopUpdateTests: XCTestCase {
         let restarting = desktopUpdateView(snapshot: DesktopUpdateSnapshot(
             stage: .restarting(version: "v2026.11.17", installerPath: nil),
             lastCheckedSecs: nil,
-            diagnostic: nil
+            diagnostic: nil,
+            downloadPath: nil
         ))
         updates.apply(restarting)
         updates.apply(restarting)
         XCTAssertEqual(quits, 1)
         XCTAssertEqual(updates.view.status, "Restarting Iris Chat…")
+
+        // After DidNotClose resets quitToFinish, a subsequent retry can quit again.
+        let didNotClose = desktopUpdateView(snapshot: DesktopUpdateSnapshot(
+            stage: .failed(version: "v2026.11.17", failure: .didNotClose, context: nil),
+            lastCheckedSecs: nil,
+            diagnostic: nil,
+            downloadPath: nil
+        ))
+        updates.apply(didNotClose)
+        updates.apply(restarting)
+        XCTAssertEqual(quits, 2)
     }
 
     func testStripStaysHiddenWithoutAnUpdate() throws {
@@ -126,12 +152,13 @@ final class DesktopUpdateTests: XCTestCase {
         )
     }
 
-    private func preview(_ stage: DesktopUpdateStage) -> DesktopUpdateController {
+    private func preview(_ stage: DesktopUpdateStage, downloadPath: String? = nil) -> DesktopUpdateController {
         let updates = controller()
         updates.apply(desktopUpdateView(snapshot: DesktopUpdateSnapshot(
             stage: stage,
             lastCheckedSecs: 1_794_900_000,
-            diagnostic: nil
+            diagnostic: nil,
+            downloadPath: downloadPath
         )))
         return updates
     }

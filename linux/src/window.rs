@@ -44,7 +44,9 @@ pub fn build_ui(app: &adw::Application, present_on_create: bool) -> Option<Rc<Ap
     toolbar.add_top_bar(&header);
 
     let content_slot = Content::new();
+    content_slot.attach_updates(&manager.updates());
     content_slot.install_section_shortcuts(&window, &manager);
+    manager.updates().start_automatic_checks();
 
     let toast_overlay = adw::ToastOverlay::new();
     content_slot.install_toolbar(&toolbar, &header, &header_widgets.back);

@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use super::super::view::DesktopUpdateStep;
+use super::super::view::{desktop_update_view, DesktopUpdateStep};
 use super::*;
 
 const TAG: &str = "v2099.1.1";
@@ -129,17 +129,22 @@ impl Fixture {
             state_dir: self.root.join("state"),
             app_path: Some(self.app()),
             download_dir: self.root.join("downloads"),
-            manifest_url: Some(format!(
-                "file://{}",
-                self.release.join("release.json").display()
-            )),
+            manifest_url: Some(
+                url::Url::from_file_path(self.release.join("release.json"))
+                    .unwrap()
+                    .to_string(),
+            ),
             check_timeout: Duration::from_secs(10),
             fetch_timeout: Duration::from_millis(1500),
             stall_timeout: Duration::from_millis(1000),
+            close_timeout: Duration::from_secs(10),
+            notice_duration: Duration::from_secs(20),
             relaunch: Relaunch {
                 wait_pid,
                 program: self.relauncher(),
             },
+            open_handler: None,
+            platform: DesktopPlatform::current(),
         }
     }
 
@@ -225,6 +230,7 @@ fn each_step_has_plain_words() {
             stage,
             last_checked_secs: None,
             diagnostic: None,
+            download_path: None,
         })
     };
     let downloading = view(DesktopUpdateStage::Downloading {
@@ -232,10 +238,26 @@ fn each_step_has_plain_words() {
         downloaded_bytes: 12_400_000,
         total_bytes: Some(36_200_000),
     });
-    assert_eq!(downloading.status, "Downloading update v2099.1.1…");
-    assert_eq!(downloading.detail.as_deref(), Some("12.4 MB of 36.2 MB"));
+    assert_eq!(downloading.status, "Downloading v2099.1.1… 34%");
+    assert_eq!(downloading.detail.as_deref(), Some("12 MB of 36 MB"));
     assert!((downloading.progress.unwrap() - 0.3425).abs() < 0.001);
     assert!(downloading.busy && downloading.show_banner && downloading.action_label.is_none());
+
+    let small_download = view(DesktopUpdateStage::Downloading {
+        version: TAG.into(),
+        downloaded_bytes: 3_400_000,
+        total_bytes: Some(8_500_000),
+    });
+    assert_eq!(small_download.status, "Downloading v2099.1.1… 40%");
+    assert_eq!(small_download.detail.as_deref(), Some("3.4 MB of 8.5 MB"));
+
+    let unknown_total = view(DesktopUpdateStage::Downloading {
+        version: TAG.into(),
+        downloaded_bytes: 5_200_000,
+        total_bytes: None,
+    });
+    assert_eq!(unknown_total.status, "Downloading v2099.1.1… 5.2 MB");
+    assert!(unknown_total.detail.is_none() && unknown_total.progress.is_none());
 
     let stalled = view(DesktopUpdateStage::Failed {
         version: Some(TAG.into()),
@@ -243,6 +265,10 @@ fn each_step_has_plain_words() {
         context: None,
     });
     assert_eq!(stalled.status, "The download stopped");
+    assert_eq!(
+        stalled.secondary_action_label.as_deref(),
+        Some("Download page")
+    );
     assert!(stalled.show_banner && !stalled.busy);
 
     let check_failed = view(DesktopUpdateStage::Failed {
@@ -252,7 +278,16 @@ fn each_step_has_plain_words() {
     });
     assert_eq!(check_failed.status, "Couldn’t check for updates");
     assert_eq!(check_failed.action_label.as_deref(), Some("Retry"));
+    assert_eq!(
+        check_failed.secondary_action_label.as_deref(),
+        Some("Download page")
+    );
     assert!(!check_failed.show_banner);
+
+    let installing = view(DesktopUpdateStage::Installing {
+        version: TAG.into(),
+    });
+    assert_eq!(installing.status, "Installing v2099.1.1…");
 
     for stage in [
         DesktopUpdateStage::Fetching {
@@ -272,6 +307,259 @@ fn each_step_has_plain_words() {
         let view = view(stage);
         assert!(view.busy && !view.status.is_empty(), "{view:?}");
     }
+}
+
+#[test]
+fn updated_notice_clears_automatically_after_notice_duration() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let store = UpdateStore::new(fixture.root.join("state"));
+    store.mark_pending(&PendingUpdate {
+        version: TAG.into(),
+        from_version: "2026.11.1".into(),
+        started_at: unix_timestamp(),
+        download_path: None,
+    });
+    let mut config = fixture.config("2099.1.1", 0);
+    config.notice_duration = Duration::from_millis(250);
+    let (updater, views) = new_updater(config);
+
+    let initial = updater.view();
+    assert_eq!(initial.step, DesktopUpdateStep::Updated);
+    assert_eq!(initial.status, "Updated to v2099.1.1");
+    assert!(initial.show_banner);
+
+    // An automatic startup check finding UpToDate must not prematurely clear the banner.
+    updater.check(false, false);
+    let after_auto_check = views.wait_after(0, |view| view.last_checked_secs.is_some());
+    assert_eq!(after_auto_check.step, DesktopUpdateStep::Updated);
+    assert!(after_auto_check.show_banner);
+
+    let cleared = views.wait_for_step(0, DesktopUpdateStep::UpToDate);
+    assert_eq!(cleared.status, "Up to date");
+    assert!(!cleared.show_banner);
+}
+
+#[test]
+fn default_download_dir_uses_state_dir_with_private_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let expected = state_dir.join("downloads");
+    if std::env::var_os("IRIS_UPDATE_DOWNLOAD_DIR").is_none() {
+        let config = UpdaterConfig::production(state_dir.clone(), None);
+        assert_eq!(config.download_dir, expected);
+    }
+    ensure_download_dir(&expected, true);
+    assert!(expected.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn did_not_finish_fallback_depends_on_existing_download_file() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let existing = fixture.root.join("downloads/iris-update.pkg");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"verified-bytes").unwrap();
+
+    for (platform, expected_fallback) in [
+        (DesktopPlatform::Macos, "Show in Finder"),
+        (DesktopPlatform::Windows, "Open installer"),
+    ] {
+        let store = UpdateStore::new(fixture.root.join("state"));
+        store.mark_pending(&PendingUpdate {
+            version: TAG.into(),
+            from_version: "2026.11.1".into(),
+            started_at: unix_timestamp(),
+            download_path: Some(existing.display().to_string()),
+        });
+        let mut config = fixture.config("2026.11.1", 0);
+        config.platform = platform;
+        let (_, view) = updater_with_views(config);
+        assert_eq!(view.step, DesktopUpdateStep::Failed);
+        assert_eq!(
+            view.secondary_action_label.as_deref(),
+            Some(expected_fallback)
+        );
+        assert_eq!(
+            view.download_path.as_deref(),
+            Some(existing.to_str().unwrap())
+        );
+    }
+
+    fs::remove_file(&existing).unwrap();
+    let store = UpdateStore::new(fixture.root.join("state"));
+    store.mark_pending(&PendingUpdate {
+        version: TAG.into(),
+        from_version: "2026.11.1".into(),
+        started_at: unix_timestamp(),
+        download_path: Some(existing.display().to_string()),
+    });
+    let mut config = fixture.config("2026.11.1", 0);
+    config.platform = DesktopPlatform::Macos;
+    let (_, missing_view) = updater_with_views(config);
+    assert!(missing_view.download_path.is_none());
+    assert_eq!(
+        missing_view.secondary_action_label.as_deref(),
+        Some("Download page")
+    );
+}
+
+#[test]
+fn perform_secondary_action_dispatches_fallbacks_and_reports_show_failed() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let existing = fixture.root.join("downloads/iris-setup.exe");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"MZ").unwrap();
+
+    let (tx, rx) = mpsc::channel::<OpenRequest>();
+    let fail_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_open);
+    let handler: OpenHandler = Arc::new(move |req| {
+        let _ = tx.send(req);
+        if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(anyhow::anyhow!("no file manager"))
+        } else {
+            Ok(())
+        }
+    });
+
+    // Missing download -> opens Download page.
+    let store = UpdateStore::new(fixture.root.join("state"));
+    store.mark_pending(&PendingUpdate {
+        version: TAG.into(),
+        from_version: "2026.11.1".into(),
+        started_at: unix_timestamp(),
+        download_path: None,
+    });
+    let mut config = fixture.config("2026.11.1", 0);
+    config.platform = DesktopPlatform::Macos;
+    config.open_handler = Some(Arc::clone(&handler));
+    let (updater, _) = new_updater(config);
+    updater.perform_secondary_action();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        OpenRequest::Url(RELEASES_URL.to_string())
+    );
+
+    // Existing download on macOS -> Reveal; on Windows -> Installer.
+    for (platform, expected) in [
+        (
+            DesktopPlatform::Macos,
+            OpenRequest::Reveal(existing.clone()),
+        ),
+        (
+            DesktopPlatform::Windows,
+            OpenRequest::Installer(existing.clone()),
+        ),
+    ] {
+        store.mark_pending(&PendingUpdate {
+            version: TAG.into(),
+            from_version: "2026.11.1".into(),
+            started_at: unix_timestamp(),
+            download_path: Some(existing.display().to_string()),
+        });
+        let mut config = fixture.config("2026.11.1", 0);
+        config.platform = platform;
+        config.open_handler = Some(Arc::clone(&handler));
+        let (updater, _) = new_updater(config);
+        updater.perform_secondary_action();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
+    }
+
+    // Open error surfaces ShowFailed with Download page fallback.
+    fail_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    store.mark_pending(&PendingUpdate {
+        version: TAG.into(),
+        from_version: "2026.11.1".into(),
+        started_at: unix_timestamp(),
+        download_path: Some(existing.display().to_string()),
+    });
+    let mut config = fixture.config("2026.11.1", 0);
+    config.platform = DesktopPlatform::Macos;
+    config.open_handler = Some(handler);
+    let (updater, views) = new_updater(config);
+    updater.perform_secondary_action();
+    let failed = views.wait_for_step(0, DesktopUpdateStep::Failed);
+    assert_eq!(failed.status, "Couldn’t open the download folder");
+    assert_eq!(
+        failed.detail.as_deref(),
+        Some("Open it manually or try again.")
+    );
+    assert_eq!(
+        failed.secondary_action_label.as_deref(),
+        Some("Download page")
+    );
+    assert!(failed
+        .diagnostic
+        .as_deref()
+        .is_some_and(|d| d.contains("no file manager")));
+}
+
+#[test]
+fn remembered_linux_download_survives_restart_and_check_and_reveals_on_action() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let deb = fixture.root.join("downloads/iris-chat-linux.deb");
+    fs::create_dir_all(deb.parent().unwrap()).unwrap();
+    fs::write(&deb, b"!<arch>\npackage").unwrap();
+    let store = UpdateStore::new(fixture.root.join("state"));
+    store.save_download(&SavedDownload {
+        version: TAG.into(),
+        path: deb.display().to_string(),
+    });
+
+    let (tx, rx) = mpsc::channel::<OpenRequest>();
+    let fail_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_open);
+    let mut config = fixture.config("2026.11.1", 0);
+    config.platform = DesktopPlatform::Linux;
+    config.open_handler = Some(Arc::new(move |req| {
+        let _ = tx.send(req);
+        if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(anyhow::anyhow!("xdg-open missing"))
+        } else {
+            Ok(())
+        }
+    }));
+    let (updater, views) = new_updater(config);
+
+    let restored = updater.view();
+    assert_eq!(restored.step, DesktopUpdateStep::Downloaded);
+    assert_eq!(restored.action_label.as_deref(), Some("Show download"));
+    assert_eq!(
+        restored.download_path.as_deref(),
+        Some(deb.to_str().unwrap())
+    );
+
+    // Checking the same version keeps Downloaded instead of reverting to Available.
+    updater.check(true, false);
+    let after_check = views.wait_for_step(0, DesktopUpdateStep::Downloaded);
+    assert_eq!(after_check.action_label.as_deref(), Some("Show download"));
+
+    updater.perform_action();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        OpenRequest::Reveal(deb)
+    );
+
+    fail_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = views.count();
+    updater.perform_action();
+    let failed = views.wait_for_step(seen, DesktopUpdateStep::Failed);
+    assert_eq!(failed.status, "Couldn’t open the download folder");
 }
 
 #[test]
@@ -412,11 +700,45 @@ mod mac_install {
                 == 1
         });
 
-        // After the restart the new version says it was updated.
+        // After the restart the new version shows the brief Updated banner.
         let (_, after) = updater_with_views(fixture.config("2099.1.1", 0));
-        assert_eq!(after.step, DesktopUpdateStep::UpToDate);
+        assert_eq!(after.step, DesktopUpdateStep::Updated);
         assert_eq!(after.status, "Updated to v2099.1.1");
-        assert!(!after.show_banner);
+        assert!(after.show_banner);
+    }
+
+    #[test]
+    fn restarting_times_out_to_did_not_close_and_clears_pending_marker() {
+        let fixture = Fixture::new().unwrap();
+        fixture.install_running_app("old");
+        fixture.publish_update();
+        let app = RunningApp::start();
+        let mut config = fixture.config("2026.11.1", app.0.id());
+        config.close_timeout = Duration::from_millis(200);
+        let (updater, views) = new_updater(config);
+        updater.check(true, false);
+        views.wait_for_step(0, DesktopUpdateStep::Available);
+
+        let seen = views.count();
+        updater.perform_action();
+        let restarting = views.wait_for_step(seen, DesktopUpdateStep::Restarting);
+        assert!(restarting.quit_to_finish);
+        assert!(fixture.root.join("state/update-pending.json").exists());
+
+        let failed = views.wait_for_step(seen, DesktopUpdateStep::Failed);
+        assert_eq!(failed.status, "Iris Chat didn’t close");
+        assert_eq!(
+            failed.detail.as_deref(),
+            Some("The update couldn’t finish. Try again.")
+        );
+        assert_eq!(failed.action_label.as_deref(), Some("Retry"));
+        assert_eq!(
+            failed.secondary_action_label.as_deref(),
+            Some("Show in Finder")
+        );
+        assert!(failed.download_path.is_some());
+        assert!(!failed.busy);
+        assert!(!fixture.root.join("state/update-pending.json").exists());
     }
 
     #[test]
@@ -442,6 +764,11 @@ mod mac_install {
             Some("Iris Chat is still on v2026.11.1. Try again.")
         );
         assert_eq!(view.action_label.as_deref(), Some("Retry"));
+        assert_eq!(
+            view.secondary_action_label.as_deref(),
+            Some("Show in Finder")
+        );
+        assert!(view.download_path.is_some());
         assert!(view.show_banner);
         updater.perform_action();
         views.wait_for_step(0, DesktopUpdateStep::Restarting);
@@ -460,6 +787,11 @@ mod mac_install {
         let failed = views.wait_for_step(0, DesktopUpdateStep::Failed);
         assert_eq!(failed.status, "The download was damaged");
         assert_eq!(failed.action_label.as_deref(), Some("Retry"));
+        assert_eq!(
+            failed.secondary_action_label.as_deref(),
+            Some("Download page")
+        );
+        assert!(failed.download_path.is_none());
         assert!(failed.show_banner && !failed.busy);
         assert_eq!(fixture.app_version(), "old");
 
@@ -490,6 +822,11 @@ mod mac_install {
             Some("No permission to change apps in Applications.")
         );
         assert_eq!(failed.action_label.as_deref(), Some("Retry"));
+        assert_eq!(
+            failed.secondary_action_label.as_deref(),
+            Some("Show in Finder")
+        );
+        assert!(failed.download_path.is_some());
         assert_eq!(fixture.app_version(), "old");
         assert!(!fixture.relaunched().exists());
     }

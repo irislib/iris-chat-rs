@@ -14,8 +14,12 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URI
 import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -44,6 +48,8 @@ data class AndroidSelfUpdateState(
     val available: Boolean = false,
     val version: String = "",
     val status: String = "",
+    val detail: String = "",
+    val downloadProgress: Float? = null,
     val downloaded: Boolean = false,
 ) {
     val busy: Boolean get() = checking || downloading
@@ -205,7 +211,14 @@ class AndroidSelfUpdateManager(
             if (stateFlow.value.busy) return
             lastCheckStartedAtMs = System.currentTimeMillis()
             if (manual) {
-                stateFlow.update { it.copy(checking = true, status = "Checking for updates") }
+                stateFlow.update {
+                    it.copy(
+                        checking = true,
+                        status = "Checking for updates",
+                        detail = "",
+                        downloadProgress = null,
+                    )
+                }
             } else {
                 stateFlow.update { it.copy(checking = true) }
             }
@@ -224,6 +237,8 @@ class AndroidSelfUpdateManager(
                         available = available,
                         version = manifest.tag,
                         downloaded = false,
+                        detail = "",
+                        downloadProgress = null,
                         status =
                             when {
                                 available -> "Update ${manifest.tag} available"
@@ -237,6 +252,8 @@ class AndroidSelfUpdateManager(
                 stateFlow.update {
                     it.copy(
                         checking = false,
+                        detail = "",
+                        downloadProgress = null,
                         status = if (manual) error.message ?: "Update check failed" else it.status,
                     )
                 }
@@ -248,31 +265,13 @@ class AndroidSelfUpdateManager(
         val assetUrl = availableAssetUrl
         if (assetUrl.isNullOrBlank() || stateFlow.value.downloading) return
         checkMutex.withLock {
-            stateFlow.update { it.copy(downloading = true, status = "Downloading ${it.version}") }
-            var downloadedFile: File? = null
-            try {
-                val file = downloadApk(assetUrl)
-                downloadedFile = file
-                verifyDownloadedApk(file)
-                downloadedApk = file
-                stateFlow.update {
-                    it.copy(
-                        downloading = false,
-                        downloaded = true,
-                        status = "Ready to install",
-                    )
-                }
-            } catch (error: Exception) {
-                downloadedFile?.delete()
-                downloadedApk = null
-                stateFlow.update {
-                    it.copy(
-                        downloading = false,
-                        downloaded = false,
-                        status = error.message ?: "Download failed",
-                    )
-                }
-            }
+            val file =
+                runSelfUpdateDownload(
+                    stateFlow = stateFlow,
+                    download = { onProgress -> downloadApk(assetUrl, onProgress) },
+                    verify = { candidate -> verifyDownloadedApk(candidate) },
+                )
+            downloadedApk = file
         }
     }
 
@@ -298,7 +297,10 @@ class AndroidSelfUpdateManager(
             ReleaseManifest(tag = json.optString("tag"), assets = assets)
         }
 
-    private suspend fun downloadApk(assetUrl: String): File =
+    private suspend fun downloadApk(
+        assetUrl: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+    ): File =
         withContext(ioDispatcher) {
             val downloadDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
             downloadDir.listFiles()?.forEach { file ->
@@ -310,7 +312,7 @@ class AndroidSelfUpdateManager(
             // can never traverse outside cacheDir/updates/.
             val destination = File(downloadDir, PENDING_UPDATE_FILENAME)
             if (destination.exists()) destination.delete()
-            copyUrlToFile(assetUrl, destination)
+            copyUrlToFile(assetUrl, destination, onProgress)
             destination
         }
 
@@ -389,14 +391,29 @@ class AndroidSelfUpdateManager(
         }
     }
 
-    private fun copyUrlToFile(url: String, destination: File) {
+    private fun copyUrlToFile(
+        url: String,
+        destination: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+    ) {
         val uri = validateUpdateUri(url)
         if (uri.scheme.equals("file", ignoreCase = true)) {
             val file = File(uri)
-            if (file.length() > MAX_APK_BYTES) {
+            val length = file.length()
+            if (length > MAX_APK_BYTES) {
                 throw IllegalStateException("Downloaded update is too large")
             }
-            file.copyTo(destination, overwrite = true)
+            file.inputStream().use { input ->
+                destination.outputStream().use { output ->
+                    copyStreamWithProgress(
+                        input = input,
+                        output = output,
+                        contentLength = length,
+                        maxBytes = MAX_APK_BYTES,
+                        onProgress = onProgress,
+                    )
+                }
+            }
             return
         }
         val request = Request.Builder().url(url).build()
@@ -405,22 +422,19 @@ class AndroidSelfUpdateManager(
                 throw IllegalStateException("Update server returned ${response.code}")
             }
             val body = response.body
-            if (body.contentLength() > MAX_APK_BYTES) {
+            val contentLength = body.contentLength()
+            if (contentLength > MAX_APK_BYTES) {
                 throw IllegalStateException("Downloaded update is too large")
             }
             body.byteStream().use { input ->
                 destination.outputStream().use { output ->
-                    val buffer = ByteArray(32 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        total += read
-                        if (total > MAX_APK_BYTES) {
-                            throw IllegalStateException("Downloaded update is too large")
-                        }
-                        output.write(buffer, 0, read)
-                    }
+                    copyStreamWithProgress(
+                        input = input,
+                        output = output,
+                        contentLength = contentLength,
+                        maxBytes = MAX_APK_BYTES,
+                        onProgress = onProgress,
+                    )
                 }
             }
         }
@@ -576,4 +590,143 @@ private fun versionParts(value: String): List<Int> =
 private object AndroidSelfUpdateDefaults {
     const val manifestUrl: String =
         "https://upload.iris.to/npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap/releases%2Firis-chat-rs/latest/release.json"
+}
+
+private const val PROGRESS_INTERVAL_MS = 150L
+
+internal data class AndroidDownloadProgressUpdate(
+    val status: String,
+    val detail: String,
+    val progress: Float?,
+)
+
+internal fun formatDownloadMegabytes(bytes: Long): String {
+    val mb = bytes.coerceAtLeast(0L).toDouble() / 1_000_000.0
+    return if (mb < 10.0) {
+        String.format(Locale.US, "%.1f MB", mb)
+    } else {
+        String.format(Locale.US, "%.0f MB", mb)
+    }
+}
+
+internal fun formatDownloadProgress(
+    version: String,
+    downloadedBytes: Long,
+    totalBytes: Long?,
+): AndroidDownloadProgressUpdate {
+    val label = version.ifBlank { "update" }
+    val total = totalBytes?.takeIf { it > 0L }
+    return if (total != null) {
+        val done = downloadedBytes.coerceIn(0L, total)
+        val fraction = (done.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+        val pct = (fraction * 100f).roundToInt()
+        AndroidDownloadProgressUpdate(
+            status = "Downloading $label… $pct%",
+            detail = "${formatDownloadMegabytes(done)} of ${formatDownloadMegabytes(total)}",
+            progress = fraction,
+        )
+    } else {
+        val done = downloadedBytes.coerceAtLeast(0L)
+        AndroidDownloadProgressUpdate(
+            status = "Downloading $label… ${formatDownloadMegabytes(done)}",
+            detail = "",
+            progress = null,
+        )
+    }
+}
+
+internal fun copyStreamWithProgress(
+    input: InputStream,
+    output: OutputStream,
+    contentLength: Long,
+    maxBytes: Long,
+    throttleMs: Long = PROGRESS_INTERVAL_MS,
+    clockMs: () -> Long = System::currentTimeMillis,
+    onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+) {
+    val total = contentLength.takeIf { it > 0L }
+    var copied = 0L
+    var lastEmittedAt = clockMs()
+    var lastReportedBytes = 0L
+    onProgress(0L, total)
+    val buffer = ByteArray(32 * 1024)
+    while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        copied += read
+        if (copied > maxBytes) {
+            throw IllegalStateException("Downloaded update is too large")
+        }
+        output.write(buffer, 0, read)
+        val now = clockMs()
+        if (now - lastEmittedAt >= throttleMs) {
+            lastEmittedAt = now
+            lastReportedBytes = copied
+            onProgress(copied, total)
+        }
+    }
+    if (copied != lastReportedBytes) {
+        onProgress(copied, total)
+    }
+}
+
+internal suspend fun runSelfUpdateDownload(
+    stateFlow: MutableStateFlow<AndroidSelfUpdateState>,
+    download: suspend (onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit) -> File,
+    verify: (File) -> Unit,
+): File? {
+    val version = stateFlow.value.version
+    stateFlow.update {
+        it.copy(
+            downloading = true,
+            status = "Downloading ${version.ifBlank { "update" }}…",
+            detail = "",
+            downloadProgress = null,
+        )
+    }
+    var downloadedFile: File? = null
+    return try {
+        val file =
+            download { downloadedBytes, totalBytes ->
+                val update = formatDownloadProgress(version, downloadedBytes, totalBytes)
+                stateFlow.update {
+                    it.copy(
+                        status = update.status,
+                        detail = update.detail,
+                        downloadProgress = update.progress,
+                    )
+                }
+            }
+        downloadedFile = file
+        stateFlow.update {
+            it.copy(
+                status = "Checking the download…",
+                detail = "",
+                downloadProgress = 1f,
+            )
+        }
+        verify(file)
+        stateFlow.update {
+            it.copy(
+                downloading = false,
+                downloaded = true,
+                status = "Ready to install",
+                detail = "",
+                downloadProgress = null,
+            )
+        }
+        file
+    } catch (error: Exception) {
+        downloadedFile?.delete()
+        stateFlow.update {
+            it.copy(
+                downloading = false,
+                downloaded = false,
+                status = error.message ?: "Download failed",
+                detail = "",
+                downloadProgress = null,
+            )
+        }
+        null
+    }
 }

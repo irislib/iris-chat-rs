@@ -4,6 +4,7 @@ mod platform;
 mod screens;
 mod secure_storage;
 mod style;
+mod updater;
 mod widgets;
 mod window;
 

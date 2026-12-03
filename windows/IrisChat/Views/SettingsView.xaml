@@ -367,9 +367,16 @@
                             </Button>
                             <Button x:Name="InstallUpdateButton"
                                     Style="{StaticResource SettingsPrimaryButton}"
-                                    Click="OnInstallUpdate" Margin="0,0,0,8"
+                                    Click="OnInstallUpdate" Margin="0,0,8,8"
                                     AutomationProperties.AutomationId="InstallUpdateButton">
                                 <TextBlock x:Name="InstallUpdateButtonText" Text="Install" />
+                            </Button>
+                            <Button x:Name="SecondaryUpdateButton"
+                                    Style="{StaticResource SettingsButton}"
+                                    Click="OnSecondaryUpdateAction" Margin="0,0,0,8"
+                                    Visibility="Collapsed"
+                                    AutomationProperties.AutomationId="SecondaryUpdateButton">
+                                <TextBlock x:Name="SecondaryUpdateButtonText" Text="Download page" />
                             </Button>
                         </WrapPanel>
                         <TextBlock x:Name="UpdateStatusText" TextWrapping="Wrap"

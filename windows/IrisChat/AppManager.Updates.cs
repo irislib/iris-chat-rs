@@ -110,7 +110,7 @@ public sealed partial class AppManager
         }
     }
 
-    /// The Updates page button: Install, or Retry the step that failed.
+    /// The Updates page / banner primary button: Install, or Retry the step that failed.
     public void PerformUpdateAction()
     {
         try
@@ -120,6 +120,19 @@ public sealed partial class AppManager
         catch (Exception error)
         {
             LogFfiFailure("desktop_update.action", error);
+        }
+    }
+
+    /// Fallback button on failure: Download page, or Open installer.
+    public void PerformSecondaryUpdateAction()
+    {
+        try
+        {
+            _updater?.PerformSecondaryAction();
+        }
+        catch (Exception error)
+        {
+            LogFfiFailure("desktop_update.secondary_action", error);
         }
     }
 
@@ -134,10 +147,17 @@ public sealed partial class AppManager
             _lastUpdateDiagnostic = view.diagnostic;
             AppendClientDebugLog("updates.failed", view.diagnostic);
         }
-        if (view.quitToFinish && !_updateHandoffStarted)
+        if (view.quitToFinish)
         {
-            _updateHandoffStarted = true;
-            StartInstallerAndQuit(view.installerPath);
+            if (!_updateHandoffStarted)
+            {
+                _updateHandoffStarted = true;
+                StartInstallerAndQuit(view.installerPath);
+            }
+        }
+        else
+        {
+            _updateHandoffStarted = false;
         }
     }
 
@@ -182,13 +202,13 @@ public sealed partial class AppManager
         try
         {
             return _updater?.View() ?? Native.DesktopUpdateView(
-                new DesktopUpdateSnapshot(new DesktopUpdateStage.Idle(), null, null));
+                new DesktopUpdateSnapshot(new DesktopUpdateStage.Idle(), null, null, null));
         }
         catch (Exception error)
         {
             LogFfiFailure("desktop_update.view", error);
             return new DesktopUpdateView(DesktopUpdateStep.Idle, "", "", null, null, false, null,
-                false, false, false, null, null, null);
+                false, false, false, null, null, null, null, null);
         }
     }
 

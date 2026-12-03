@@ -31,6 +31,9 @@ const HTREE_MANIFEST_URL: &str = "https://upload.iris.to/npub1399g0q2gtwjcglyjcg
 const UPDATE_CONNECT_TIMEOUT_SECS: &str = "4";
 const UPDATE_MANIFEST_TIMEOUT_SECS: &str = "8";
 const UPDATE_DOWNLOAD_TIMEOUT_SECS: &str = "180";
+/// Hashtree stores files in 2 MiB chunks. Smaller progress reads would fetch
+/// each chunk several times.
+const UPDATE_PROGRESS_CHUNK: u64 = 2 * 1024 * 1024;
 const UPDATE_USER_AGENT: &str = "iris-chat-updater";
 const SECURE_SOURCE_NAME: &str = "hashtree-nostr-blossom";
 const MANIFEST_URL_ENV: &str = "IRIS_UPDATE_MANIFEST_URL";
@@ -266,7 +269,14 @@ async fn run_secure_update_async(
             let destination =
                 selected_download_path(download_dir.as_deref(), &asset.name, &temp_dir)?;
             let downloaded = updater
-                .download(&check, DownloadOptions::default(), on_event)
+                .download(
+                    &check,
+                    DownloadOptions {
+                        progress_chunk: Some(UPDATE_PROGRESS_CHUNK),
+                        ..DownloadOptions::default()
+                    },
+                    on_event,
+                )
                 .await
                 .with_context(|| format!("failed to download verified update {}", asset.name))?;
             write_downloaded_asset(&destination, &downloaded.bytes)?;
@@ -459,7 +469,9 @@ fn manifest_asset_url(manifest_url: &str, path: &str) -> String {
         return path.to_string();
     }
     if Path::new(path).is_absolute() {
-        return format!("file://{path}");
+        return url::Url::from_file_path(path)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|()| format!("file://{path}"));
     }
     let base = manifest_url
         .rsplit_once('/')
@@ -795,6 +807,10 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "desktop_update/view_tests.rs"]
+mod view_tests;
 
 #[cfg(test)]
 #[path = "desktop_update_startup_tests.rs"]

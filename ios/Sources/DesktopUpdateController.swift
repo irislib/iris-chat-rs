@@ -93,18 +93,27 @@ final class DesktopUpdateController: ObservableObject {
         updater.check(manual: manual, installWhenFound: autoInstall)
     }
 
-    /// The button on the strip and in Settings: Install, or Retry.
+    /// The primary button on the strip and in Settings: Install, or Retry.
     func performAction() {
         updater.performAction()
+    }
+
+    /// Fallback button on failure: Download page, or Show in Finder.
+    func performSecondaryAction() {
+        updater.performSecondaryAction()
     }
 
     /// Show a view from the core. Tests also call this to preview steps.
     func apply(_ next: DesktopUpdateView) {
         view = next
         record(next)
-        if next.quitToFinish, !quitRequested {
-            quitRequested = true
-            quit()
+        if next.quitToFinish {
+            if !quitRequested {
+                quitRequested = true
+                quit()
+            }
+        } else {
+            quitRequested = false
         }
     }
 

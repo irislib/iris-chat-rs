@@ -8,6 +8,8 @@ mod platform;
 mod screens;
 #[path = "../src/secure_storage.rs"]
 mod secure_storage;
+#[path = "../src/updater.rs"]
+mod updater;
 #[path = "../src/widgets/mod.rs"]
 mod widgets;
 #[path = "../src/window.rs"]
