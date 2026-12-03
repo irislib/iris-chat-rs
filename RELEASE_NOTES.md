@@ -8,17 +8,20 @@ Each release has channel-specific notes. The release tag must match the `##` hea
 
 - Significantly reduce release binary, installer, and package sizes across Android, iOS, macOS, Windows, Linux, and CLI with size-optimized fat LTO Rust builds, symbol stripping, Android R8 shrinking, a lean C-ABI bridge for the iOS notification service extension, LZMA macOS DMG compression, pruned unused Windows desktop runtime assemblies, and stronger archive compression.
 - Improve in-app update progress, banners, and fallback recovery across platforms: faster 2 MiB chunked downloads with percentage and MB progress, top update banners and fallback actions on macOS, Windows, and Linux, verified Linux package downloads, post-restart Updated notices, a close watchdog, and streaming Android APK download progress.
+- Add IC04 Call Protocol v4 core with directional key-wrap hardening and Opus DTX silence suppression for lower call bandwidth.
 - Streamline iOS physical runtime acceptance (`v4`), speed up release and CI workflows, and update the pinned `iris-stack` product-lab gate.
 
 ### Apple
 
 - Much smaller app downloads on iPhone and Mac.
 - Clearer Mac update progress with download percentages, quick fallback actions, and a confirmation notice after updating.
+- Lower data use during quiet moments on calls.
 
 ### Zapstore
 
 - Much smaller app download size.
 - Clearer in-app update progress with download percentage, progress bar, and verification status.
+- Lower data use during quiet moments on calls.
 
 ## v2026.12.1.3
 
