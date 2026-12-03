@@ -1,8 +1,8 @@
 use super::*;
 
 pub(crate) fn resolve_mobile_push_server_url(
-    platform_key: String,
-    is_release: bool,
+    _platform_key: String,
+    _is_release: bool,
     override_url: Option<String>,
 ) -> String {
     let trimmed_override = override_url
@@ -11,10 +11,6 @@ pub(crate) fn resolve_mobile_push_server_url(
         .filter(|value| !value.is_empty());
     if let Some(value) = trimmed_override {
         return value.to_string();
-    }
-    let platform = platform_key.trim().to_ascii_lowercase();
-    if !is_release && matches!(platform.as_str(), "ios" | "android") {
-        return MOBILE_PUSH_SANDBOX_SERVER_URL.to_string();
     }
     MOBILE_PUSH_PRODUCTION_SERVER_URL.to_string()
 }

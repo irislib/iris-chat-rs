@@ -2410,6 +2410,23 @@ fn mobile_push_subscription_body_includes_invite_response_filter() {
     assert_eq!(body["apns_topic"].as_str(), Some("to.iris.chat"));
     assert_eq!(body["apns_environment"].as_str(), Some("production"));
 
+    assert_eq!(
+        resolve_mobile_push_server_url("ios".to_string(), false, None),
+        "https://notifications.iris.to"
+    );
+    assert_eq!(
+        resolve_mobile_push_server_url("android".to_string(), false, None),
+        "https://notifications.iris.to"
+    );
+    assert_eq!(
+        resolve_mobile_push_server_url(
+            "ios".to_string(),
+            false,
+            Some("https://push.example.com".to_string()),
+        ),
+        "https://push.example.com"
+    );
+
     let development_request = build_mobile_push_create_subscription_request(
         owner
             .secret_key()
@@ -2422,10 +2439,14 @@ fn mobile_push_subscription_body_includes_invite_response_filter() {
         Vec::new(),
         Vec::new(),
         false,
-        Some("https://notifications.iris.to".to_string()),
+        None,
         Vec::new(),
     )
     .expect("development subscription request");
+    assert_eq!(
+        development_request.url,
+        "https://notifications.iris.to/subscriptions"
+    );
     let development_body: serde_json::Value = serde_json::from_str(
         development_request
             .body_json

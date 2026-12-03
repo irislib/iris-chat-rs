@@ -113,8 +113,7 @@ pub struct PreferencesSnapshot {
     #[uniffi(default = false)]
     pub accept_overmuted_direct_messages: bool,
     /// User-configurable notification server URL. Empty string means
-    /// "use the platform default" (notifications.iris.to in release,
-    /// notifications-sandbox.iris.to in debug). When non-empty, the
+    /// "use the default" (notifications.iris.to). When non-empty, the
     /// shells should pass this as the override to
     /// `build_mobile_push_*_subscription_request`.
     pub mobile_push_server_url: String,

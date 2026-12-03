@@ -170,6 +170,7 @@ fn call_push_subscription_uses_dedicated_device_filter_and_voip_topic() {
         None,
     )
     .unwrap();
+    assert_eq!(request.url, "https://notifications.iris.to/subscriptions");
     let body: serde_json::Value = serde_json::from_str(&request.body_json.unwrap()).unwrap();
     assert_eq!(body["apns_topic"], "to.iris.chat.voip");
     assert_eq!(body["apns_environment"], "development");
