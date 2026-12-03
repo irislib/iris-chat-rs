@@ -146,7 +146,7 @@ package_target() {
       file "$package/iris"
       ;;
   esac
-  tar -czf "$archive" -C "$stage" iris
+  tar -cf - -C "$stage" iris | gzip -9 > "$archive"
   rm -rf "$stage"
   trap - RETURN
   printf '%s\n' "$archive"

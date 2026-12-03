@@ -189,25 +189,49 @@ run_macos_rust() {
       fi
       target_rustflags="-C linker=$cc_bin -C link-arg=-target -C link-arg=$arch_target -C link-arg=-mmacosx-version-min=${min_version}"
       if [[ "$PROFILE" == "release" ]]; then
-        env \
-          SDKROOT="$sdkroot" \
-          MACOSX_DEPLOYMENT_TARGET="$min_version" \
-          CC="$cc_bin" \
-          CXX="$cxx_bin" \
-          AR="$ar_bin" \
-          RANLIB="$ranlib_bin" \
-          CARGO_TARGET_DIR="$(macos_rust_target_root)" \
-          CFLAGS_aarch64_apple_darwin="-target arm64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
-          CFLAGS_x86_64_apple_darwin="-target x86_64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
-          CXXFLAGS_aarch64_apple_darwin="-target arm64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
-          CXXFLAGS_x86_64_apple_darwin="-target x86_64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
-          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$cc_bin" \
-          CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$cc_bin" \
-          "$rustflags_env_var=$target_rustflags" \
-          IRIS_APP_VERSION="${IRIS_APP_VERSION_NAME:-}" \
-          IRIS_BUILD_GIT_SHA="${IRIS_BUILD_GIT_SHA:-}" \
-          IRIS_BUILD_TIMESTAMP_UTC="${IRIS_BUILD_TIMESTAMP_UTC:-}" \
-          cargo build --release --locked --target "$target" ${cargo_target_args[@]+"${cargo_target_args[@]}"}
+        if [[ "${IRIS_MACOS_BUILD_CLI:-0}" != "1" ]]; then
+          # Build staticlib alone so rustc applies full LTO instead of skipping
+          # LTO because core/Cargo.toml also lists rlib in crate-type.
+          env \
+            SDKROOT="$sdkroot" \
+            MACOSX_DEPLOYMENT_TARGET="$min_version" \
+            CC="$cc_bin" \
+            CXX="$cxx_bin" \
+            AR="$ar_bin" \
+            RANLIB="$ranlib_bin" \
+            CARGO_TARGET_DIR="$(macos_rust_target_root)" \
+            CFLAGS_aarch64_apple_darwin="-target arm64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CFLAGS_x86_64_apple_darwin="-target x86_64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CXXFLAGS_aarch64_apple_darwin="-target arm64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CXXFLAGS_x86_64_apple_darwin="-target x86_64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$cc_bin" \
+            CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$cc_bin" \
+            "$rustflags_env_var=$target_rustflags" \
+            IRIS_APP_VERSION="${IRIS_APP_VERSION_NAME:-}" \
+            IRIS_BUILD_GIT_SHA="${IRIS_BUILD_GIT_SHA:-}" \
+            IRIS_BUILD_TIMESTAMP_UTC="${IRIS_BUILD_TIMESTAMP_UTC:-}" \
+            cargo rustc --release --locked --target "$target" --lib --crate-type staticlib
+        else
+          env \
+            SDKROOT="$sdkroot" \
+            MACOSX_DEPLOYMENT_TARGET="$min_version" \
+            CC="$cc_bin" \
+            CXX="$cxx_bin" \
+            AR="$ar_bin" \
+            RANLIB="$ranlib_bin" \
+            CARGO_TARGET_DIR="$(macos_rust_target_root)" \
+            CFLAGS_aarch64_apple_darwin="-target arm64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CFLAGS_x86_64_apple_darwin="-target x86_64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CXXFLAGS_aarch64_apple_darwin="-target arm64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CXXFLAGS_x86_64_apple_darwin="-target x86_64-apple-macos${min_version} -mmacosx-version-min=${min_version}" \
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$cc_bin" \
+            CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$cc_bin" \
+            "$rustflags_env_var=$target_rustflags" \
+            IRIS_APP_VERSION="${IRIS_APP_VERSION_NAME:-}" \
+            IRIS_BUILD_GIT_SHA="${IRIS_BUILD_GIT_SHA:-}" \
+            IRIS_BUILD_TIMESTAMP_UTC="${IRIS_BUILD_TIMESTAMP_UTC:-}" \
+            cargo build --release --locked --target "$target"
+        fi
       else
         env \
           SDKROOT="$sdkroot" \
@@ -241,14 +265,20 @@ run_macos_xcframework() {
   local modulemap_path
   local first_target
   local built_dylib
+  local built_static
 
   run_macos_rust
-  # Reuse the already-compiled macOS cdylib for UniFFI metadata instead of
+  # Reuse the already-compiled macOS library for UniFFI metadata instead of
   # compiling the Rust core a second time in build_host.
   first_target="$(printf '%s\n' $TARGETS | head -n 1)"
   built_dylib="$(target_dynamic_lib "$first_target")"
-  if [[ -f "$built_dylib" ]]; then
+  built_static="$(target_static_lib "$first_target")"
+  if [[ "$PROFILE" == "release" && -f "$built_static" ]]; then
+    generate_swift_bindings_from_lib "$built_static"
+  elif [[ -f "$built_dylib" ]]; then
     generate_swift_bindings_from_lib "$built_dylib"
+  elif [[ -f "$built_static" ]]; then
+    generate_swift_bindings_from_lib "$built_static"
   else
     run_macos_gen_swift
   fi
@@ -799,7 +829,7 @@ run_macos_dmg() {
     -volname "Iris Chat" \
     -srcfolder "$stage" \
     -fs HFS+ \
-    -format UDZO \
+    -format ULMO \
     -ov \
     "$dmg"
 
@@ -830,7 +860,7 @@ run_macos_updater_archive() {
   tag="$(macos_release_tag)"
   archive="$MACOS_DIST_DIR/iris-chat-${tag}-macos-arm64.app.tar.gz"
   rm -f "$archive"
-  tar -czf "$archive" -C "$MACOS_DIST_DIR" "$MACOS_APP_NAME"
+  tar -cf - -C "$MACOS_DIST_DIR" "$MACOS_APP_NAME" | gzip -9 > "$archive"
   printf '%s\n' "$archive"
 }
 

@@ -163,7 +163,7 @@ run_ios_rust() {
           IRIS_APP_VERSION="${IRIS_APP_VERSION_NAME:-}" \
           IRIS_BUILD_GIT_SHA="${IRIS_BUILD_GIT_SHA:-}" \
           IRIS_BUILD_TIMESTAMP_UTC="${IRIS_BUILD_TIMESTAMP_UTC:-}" \
-          cargo build --release --lib --locked --target "$target"
+          cargo rustc --release --lib --crate-type staticlib --locked --target "$target"
       else
         env \
           SDKROOT="$sdkroot" \

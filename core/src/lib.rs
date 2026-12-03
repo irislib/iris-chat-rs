@@ -19,6 +19,8 @@ mod desktop_update;
 mod emoji;
 mod mentions;
 pub use mentions::*;
+pub mod mobile_push_c_ffi;
+use mobile_push_c_ffi::suppressed_mobile_push_resolution;
 mod payments;
 pub use payments::*;
 mod fips_ble_ffi;
@@ -1374,15 +1376,6 @@ fn ffi_failure_state() -> AppState {
     let mut state = AppState::empty();
     state.toast = Some("Iris needs restart. Copy support bundle in Settings.".to_string());
     state
-}
-
-fn suppressed_mobile_push_resolution() -> MobilePushNotificationResolution {
-    MobilePushNotificationResolution {
-        should_show: false,
-        title: String::new(),
-        body: String::new(),
-        payload_json: "{}".to_string(),
-    }
 }
 
 fn panic_payload_to_string(payload: Box<dyn Any + Send>) -> String {

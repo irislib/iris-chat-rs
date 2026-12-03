@@ -193,7 +193,7 @@ libgstreamer1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good,
 gstreamer1.0-libav, gstreamer1.0-pipewire.
 README
 
-    tar -czf "$OUT/${ARTIFACT_BASENAME}.tar.gz" -C "$STAGE" iris-chat
+    tar -cf - -C "$STAGE" iris-chat | gzip -9 > "$OUT/${ARTIFACT_BASENAME}.tar.gz"
 
     SMOKE_STAGE=$(mktemp -d)
     # GNU tar extraction returns ENOSYS in Docker Desktop amd64 emulation.

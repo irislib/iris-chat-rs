@@ -124,7 +124,9 @@ function Build-Rust {
     Push-Location $Core
     try {
         if ($RustProfile -eq 'release') {
-            Invoke-Checked { cargo build --lib --locked --features desktop-media --target $Target --release } 'cargo build'
+            # Build cdylib alone so rustc applies full LTO instead of skipping
+            # LTO because core/Cargo.toml also lists rlib in crate-type.
+            Invoke-Checked { cargo rustc --lib --crate-type cdylib --locked --features desktop-media --target $Target --release } 'cargo rustc'
         } else {
             Invoke-Checked { cargo build --lib --locked --features desktop-media --target $Target } 'cargo build'
         }
@@ -218,7 +220,13 @@ function Build-Zip {
     New-Item -ItemType Directory -Force -Path $Dist | Out-Null
     $output = Join-Path $Dist "iris-chat-v$VersionName-windows-x64.zip"
     Remove-Item $output -Force -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $publish '*') -DestinationPath $output -CompressionLevel Optimal
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $compressionLevel = if ([Enum]::GetNames([IO.Compression.CompressionLevel]) -contains 'SmallestSize') {
+        [IO.Compression.CompressionLevel]::SmallestSize
+    } else {
+        [IO.Compression.CompressionLevel]::Optimal
+    }
+    [IO.Compression.ZipFile]::CreateFromDirectory($publish, $output, $compressionLevel, $false)
     if (-not (Test-Path $output)) { throw "ZIP was not produced: $output" }
     Write-Output $output
 }

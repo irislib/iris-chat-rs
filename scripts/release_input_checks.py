@@ -95,11 +95,11 @@ class ReleaseInputPinTests(unittest.TestCase):
             for command in host_commands:
                 self.assertIn("--locked", command.split())
                 self.assertNotIn("--release", command.split())
-            target_commands = re.findall(r"^\s*cargo build([^\n]*)$", targets, re.MULTILINE)
-            self.assertEqual(len(target_commands), 2)
+            target_commands = re.findall(r"^\s*cargo (?:build|rustc)([^\n]*)$", targets, re.MULTILINE)
+            self.assertGreaterEqual(len(target_commands), 2)
             for command in target_commands:
                 self.assertIn("--locked", command.split())
-            self.assertNotIn("--release", target_commands[1].split())
+            self.assertNotIn("--release", target_commands[-1].split())
 
 
     def test_release_contract_runs_when_reviewed_build_inputs_change(self) -> None:
@@ -301,7 +301,7 @@ class ReleaseInputPinTests(unittest.TestCase):
     def test_release_rust_and_binding_steps_enforce_committed_locks(self) -> None:
         for filename in ("scripts/ios-build", "scripts/macos-build", "scripts/linux-release"):
             script = (ROOT / filename).read_text()
-            commands = re.findall(r"^\s*cargo (?:build|run)[^\n]+", script, re.MULTILINE)
+            commands = re.findall(r"^\s*cargo (?:build|rustc|run)[^\n]+", script, re.MULTILINE)
             release = [command for command in commands if "--release" in command]
             self.assertTrue(release)
             for command in release:
@@ -315,9 +315,10 @@ class ReleaseInputPinTests(unittest.TestCase):
                            ("val generateRustBindings", "fun registerRustAndroidTask"),
                            ("fun registerRustAndroidTask", "val buildRustAndroidDebug")):
             task = android.split(start, 1)[1].split(end, 1)[0]
-            argv = re.search(r"(?:commandLine|mutableListOf)\(\s*cargoBinary.absolutePath,(.*?)\n\s*\)", task, re.DOTALL)
-            self.assertIsNotNone(argv, start)
-            self.assertIn('"--locked"', argv.group(1), start)
+            argvs = re.findall(r"(?:commandLine|mutableListOf)\(\s*cargoBinary.absolutePath,(.*?)\n\s*\)", task, re.DOTALL)
+            self.assertTrue(argvs, start)
+            for argv in argvs:
+                self.assertIn('"--locked"', argv, start)
         # Release uses debug host bindings too: locking only --release is insufficient.
         self.assertIn("dependsOn(buildRustHostDebug)", android)
         self.assertIn("dependsOn(generateRustBindings)", android)

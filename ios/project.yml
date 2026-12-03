@@ -75,6 +75,8 @@ targets:
         Release:
           APS_ENVIRONMENT: production
           PROVISIONING_PROFILE_SPECIFIER: ${IRIS_IOS_PROVISIONING_PROFILE_UUID}
+          DEAD_CODE_STRIPPING: YES
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
     dependencies:
       - framework: Frameworks/IrisChatCore.xcframework
         embed: false
@@ -87,12 +89,9 @@ targets:
     platform: iOS
     sources:
       - path: NotificationService/NotificationService.swift
+      - path: NotificationService/NotificationServiceCoreBridge.swift
       - path: Sources/MobilePushDeliveryProbe.swift
       - path: Sources/MobilePushNotificationPresentation.swift
-      - path: Bindings
-        excludes:
-          - "*.h"
-          - "*.modulemap"
     settings:
       base:
         PRODUCT_NAME: NotificationService
@@ -107,6 +106,12 @@ targets:
           PROVISIONING_PROFILE_SPECIFIER: ${IRIS_IOS_NOTIFICATION_DEBUG_PROFILE_SPECIFIER}
         Release:
           PROVISIONING_PROFILE_SPECIFIER: ${IRIS_IOS_NOTIFICATION_PROVISIONING_PROFILE_UUID}
+          DEAD_CODE_STRIPPING: YES
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          SEPARATE_STRIP: YES
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
     dependencies:
       - framework: Frameworks/IrisChatCore.xcframework
         embed: false
@@ -130,6 +135,12 @@ targets:
       configs:
         Release:
           PROVISIONING_PROFILE_SPECIFIER: ${IRIS_IOS_SHARE_PROVISIONING_PROFILE_UUID}
+          DEAD_CODE_STRIPPING: YES
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          SEPARATE_STRIP: YES
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
 
   IrisChatTests:
     type: bundle.unit-test
@@ -160,12 +171,9 @@ targets:
     sources:
       - path: NotificationServiceTests
       - path: NotificationService/NotificationService.swift
+      - path: NotificationService/NotificationServiceCoreBridge.swift
       - path: Sources/MobilePushDeliveryProbe.swift
       - path: Sources/MobilePushNotificationPresentation.swift
-      - path: Bindings
-        excludes:
-          - "*.h"
-          - "*.modulemap"
     dependencies:
       - framework: Frameworks/IrisChatCore.xcframework
         embed: false

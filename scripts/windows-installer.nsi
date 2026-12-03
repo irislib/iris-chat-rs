@@ -32,6 +32,7 @@ Name "${APP_NAME} ${IRIS_VERSION}"
 OutFile "${IRIS_OUTPUT}"
 Unicode true
 SetCompressor /SOLID lzma
+SetCompressorDictSize 32
 RequestExecutionLevel admin
 ShowInstDetails show
 ShowUninstDetails show

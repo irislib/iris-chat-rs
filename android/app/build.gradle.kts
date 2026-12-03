@@ -258,7 +258,13 @@ android {
         }
 
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            ndk {
+                // Native libraries are already stripped by Cargo/NDK; omit the
+                // duplicate stripped copy AGP otherwise packs into the AAB.
+                debugSymbolLevel = "NONE"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -302,6 +308,7 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "DebugProbesKt.bin"
         }
     }
 
@@ -311,6 +318,14 @@ android {
 
     sourceSets["main"].assets.srcDir("../../core/assets/call-audio")
     sourceSets["main"].jniLibs.directories.add(generatedJniDir.get().asFile.absolutePath)
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("selfHosted")) { variant ->
+        // Compress native libraries in the direct-download / Zapstore APK
+        // while keeping Play Store AAB packaging on the modern default.
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
+    }
 }
 
 val buildRustHostDebug by tasks.registering(Exec::class) {
@@ -413,24 +428,44 @@ fun registerRustAndroidTask(
         environment("IRIS_RELAY_SET_ID", relayConfig.relaySetId)
         environment("IRIS_TRUSTED_TEST_BUILD", relayConfig.trustedTestBuild.toString())
         val command =
-            mutableListOf(
-                cargoBinary.absolutePath,
-                "ndk",
-                "-t",
-                "arm64-v8a",
-                "-P",
-                "26",
-                "-o",
-                generatedJniDir.get().asFile.absolutePath,
-                "--manifest-path",
-                rustManifestPath.absolutePath,
-                "build",
-                "--lib",
-                "--locked",
-            )
-        if (releaseMode) {
-            command += "--release"
-        }
+            if (releaseMode) {
+                // Build cdylib alone so rustc applies full LTO instead of skipping
+                // LTO because core/Cargo.toml also lists rlib in crate-type.
+                mutableListOf(
+                    cargoBinary.absolutePath,
+                    "ndk",
+                    "-t",
+                    "arm64-v8a",
+                    "-P",
+                    "26",
+                    "-o",
+                    generatedJniDir.get().asFile.absolutePath,
+                    "--manifest-path",
+                    rustManifestPath.absolutePath,
+                    "rustc",
+                    "--lib",
+                    "--crate-type",
+                    "cdylib",
+                    "--locked",
+                    "--release",
+                )
+            } else {
+                mutableListOf(
+                    cargoBinary.absolutePath,
+                    "ndk",
+                    "-t",
+                    "arm64-v8a",
+                    "-P",
+                    "26",
+                    "-o",
+                    generatedJniDir.get().asFile.absolutePath,
+                    "--manifest-path",
+                    rustManifestPath.absolutePath,
+                    "build",
+                    "--lib",
+                    "--locked",
+                )
+            }
         commandLine(command)
         inputs.file(rustManifestPath)
         inputs.file(rustAppDir.resolve("uniffi.toml"))

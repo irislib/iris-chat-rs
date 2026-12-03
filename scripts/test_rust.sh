@@ -110,6 +110,8 @@ for crate in "${crates[@]}"; do
             IRIS_PRIVATE_CONTROL_FIXTURE_OUTPUT="$fanout_output" \
             CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_DEBUG=1 \
             CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
+            CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            CARGO_PROFILE_RELEASE_STRIP=none \
                 cargo test "${args[@]}" --release ${release_job_args[@]+"${release_job_args[@]}"} --lib \
                 core::tests::populated_discovery_idle::populated_account_five_relay_discovery_stays_quiet_and_targeted_demand_progresses \
                 -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$fanout_tmp/run.log"
@@ -149,6 +151,8 @@ for crate in "${crates[@]}"; do
                 fi
                 CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_DEBUG=1 \
                 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
+                CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+                CARGO_PROFILE_RELEASE_STRIP=none \
                     cargo test "${args[@]}" --release ${release_job_args[@]+"${release_job_args[@]}"} --lib \
                     protocol_engine::tests::batched_retry_cpu_tests::restored_backlog_batched_retry_stays_within_cpu_budget \
                     -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$batched_log"

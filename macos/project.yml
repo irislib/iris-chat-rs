@@ -79,6 +79,13 @@ targets:
       configs:
         Release:
           CODE_SIGN_ENTITLEMENTS: Release.entitlements
+          DEAD_CODE_STRIPPING: YES
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          SEPARATE_STRIP: YES
+          COPY_PHASE_STRIP: YES
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
     dependencies:
       - framework: Frameworks/IrisChatCore.xcframework
         embed: false
@@ -99,6 +106,15 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: $(IRIS_MACOS_SHARE_PROVISIONING_PROFILE_SPECIFIER)
         INFOPLIST_FILE: ShareExtension/Info.plist
         SKIP_INSTALL: YES
+      configs:
+        Release:
+          DEAD_CODE_STRIPPING: YES
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          SEPARATE_STRIP: YES
+          COPY_PHASE_STRIP: YES
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
 
   IrisChatMacUITests:
     type: bundle.ui-testing

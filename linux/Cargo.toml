@@ -104,3 +104,9 @@ name = "update_banner"
 path = "tests/update_banner.rs"
 harness = false
 required-features = ["ui-tests"]
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
