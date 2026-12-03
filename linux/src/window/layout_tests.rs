@@ -440,6 +440,7 @@ fn check_chrome_buttons(window: &adw::Window, slot: &Content, manager: &Rc<AppMa
         dialog.has_css_class("dismiss-on-backdrop"),
         "confirmation closes on an outside click"
     );
+    pump_until(|| dialog.child().is_some_and(|child| child.is_mapped()));
     dialog.force_close();
     pump_until(|| window.visible_dialog().is_none());
 }

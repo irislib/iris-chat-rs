@@ -21,10 +21,16 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertNotIn('"$BUNDLE/iris"', script)
 
     def test_linux_update_check_uses_embedded_core(self) -> None:
+        updater = (ROOT_DIR / "linux" / "src" / "updater.rs").read_text()
         settings = (ROOT_DIR / "linux" / "src" / "screens" / "settings.rs").read_text()
+        settings_updates = (
+            ROOT_DIR / "linux" / "src" / "screens" / "settings" / "updates.rs"
+        ).read_text()
 
-        self.assertIn("iris_chat_core::iris_desktop_update_check", settings)
-        self.assertNotIn("iris_update_helper_path", settings)
+        self.assertIn("FfiDesktopUpdater", updater)
+        self.assertIn("iris_chat_core", updater)
+        for source in (updater, settings, settings_updates):
+            self.assertNotIn("iris_update_helper_path", source)
 
 
 if __name__ == "__main__":
