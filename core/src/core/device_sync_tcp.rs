@@ -217,10 +217,7 @@ async fn run_device_sync_tcp(
     #[cfg(test)] iterations: Arc<AtomicUsize>,
 ) {
     let started = StdInstant::now();
-    let local = match PeerIdentity::from_npub(endpoint.npub()) {
-        Ok(identity) => identity,
-        Err(_) => return,
-    };
+    let local = endpoint.identity();
     let mut allowed_peers = HashSet::new();
     let mut connections = HashMap::<String, ConnectionId>::new();
     let mut readers = HashMap::<ConnectionId, RecordReader>::new();

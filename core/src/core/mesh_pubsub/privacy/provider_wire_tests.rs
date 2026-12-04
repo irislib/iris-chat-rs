@@ -23,7 +23,7 @@ fn private_provider_exclusions_preserve_public_url_seeds_and_replace_worker_poli
             seed_urls: vec!["wss://provider.invalid/fips".into()],
             ..Default::default()
         }),
-        vec![own.npub(), sibling.npub(), public.npub()],
+        vec![own, sibling, public],
         vec![],
     );
     let own_only = original.clone().with_excluded_peers(&own.npub(), &[]);
@@ -31,7 +31,7 @@ fn private_provider_exclusions_preserve_public_url_seeds_and_replace_worker_poli
     assert_ne!(own_only.key, provider.key);
     assert_eq!(provider.config.peers.len(), 1);
     assert_eq!(provider.config.peers[0].npub, public.npub());
-    assert_eq!(provider.options.routed_peers, vec![public.npub()]);
+    assert_eq!(provider.options.routed_peers, vec![public]);
     assert!(provider.available());
     assert!(!provider.config.node.peer_admission.configured_only);
     assert_eq!(
@@ -128,11 +128,7 @@ async fn private_provider_discovery_wire_is_single_author_anonymous_and_fresh_on
     let mut adapter = PrivateMeshProviders::new(
         hints,
         None,
-        vec![
-            own.npub().into(),
-            sibling.npub().into(),
-            provider.npub().into(),
-        ],
+        vec![own.identity(), sibling.identity(), provider.identity()],
         vec![],
     )
     .with_excluded_peers(own.npub(), &[identity(&sibling_keys)]);

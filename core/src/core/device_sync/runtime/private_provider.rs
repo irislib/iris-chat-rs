@@ -57,26 +57,27 @@ impl OwnAdvertPublication {
 pub(super) fn approved_providers(
     direct: &[PeerConfig],
     routed: &[FipsPeerIdentity],
-    update: Option<&str>,
+    update: Option<FipsPeerIdentity>,
     limit: usize,
-) -> Vec<String> {
+) -> Vec<FipsPeerIdentity> {
     let mut providers = routed
         .iter()
-        .map(FipsPeerIdentity::npub)
-        .chain(direct.iter().map(|peer| peer.npub.clone()))
-        .collect::<std::collections::BTreeSet<_>>();
+        .copied()
+        .chain(direct.iter().filter_map(|peer| peer.peer_identity().ok()))
+        .map(|peer| (peer.pubkey_bytes(), peer))
+        .collect::<std::collections::BTreeMap<_, _>>();
     if let Some(update) = update {
-        providers.remove(update);
+        providers.remove(&update.pubkey_bytes());
         let mut selected = providers
-            .into_iter()
+            .into_values()
             .take(limit.saturating_sub(1))
             .collect::<Vec<_>>();
         if limit != 0 {
-            selected.push(update.to_string());
+            selected.push(update);
         }
         selected
     } else {
-        providers.into_iter().take(limit).collect()
+        providers.into_values().take(limit).collect()
     }
 }
 
@@ -88,7 +89,7 @@ impl AppCore {
         }
         if let Ok(reference) = secure_update_ref() {
             if let Ok(publisher) = trusted_update_publisher(&reference) {
-                if let Ok(key) = PublicKey::parse(&publisher) {
+                if let Ok(key) = PublicKey::from_slice(&publisher.pubkey_bytes()) {
                     authors.push(key);
                 }
             }
@@ -155,7 +156,7 @@ mod tests {
 
     #[test]
     fn private_provider_pool_requires_explicit_hints_and_public_updates_keep_their_route() {
-        let update = Keys::generate().public_key().to_bech32().unwrap();
+        let update = FipsPeerIdentity::from_bytes(&Keys::generate().public_key().to_bytes()).unwrap();
         assert!(
             approved_providers(&[], &[], None, 64).is_empty(),
             "contacts, siblings and release services must not become implicit message providers"
@@ -169,12 +170,12 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let routed = FipsPeerIdentity::from_npub(&direct[0].npub).unwrap();
+        let routed = direct[0].peer_identity().unwrap();
         let private = approved_providers(&direct, &[routed], None, 64);
         assert_eq!(private.len(), direct.len());
         assert!(!private.contains(&update));
         for limit in 0..5 {
-            let public = approved_providers(&direct, &[routed], Some(&update), limit);
+            let public = approved_providers(&direct, &[routed], Some(update), limit);
             assert!(public.len() <= limit);
             assert_eq!(public.contains(&update), limit != 0);
         }

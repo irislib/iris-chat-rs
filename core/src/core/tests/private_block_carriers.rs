@@ -121,7 +121,7 @@ fn private_block_cancels_unpolled_mesh_publication_and_preserves_other_chats() {
                 provider_address.to_string(),
             )],
             None,
-            vec![provider_endpoint.npub().to_string()],
+            vec![provider_endpoint.identity()],
             Vec::new(),
         )));
     let events = queue_block_carrier_events(&mut core, &Keys::generate(), &target);
@@ -139,6 +139,11 @@ fn private_block_cancels_unpolled_mesh_publication_and_preserves_other_chats() {
                     .events
                     .into_iter()
                     .map(|event| {
+                        assert_ne!(
+                            event.source.id.as_str(),
+                            endpoint.pubkey_hex(),
+                            "private publication must not use the identified live endpoint"
+                        );
                         assert_ne!(
                             event.source.id.as_str(),
                             endpoint.npub(),

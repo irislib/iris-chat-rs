@@ -104,7 +104,9 @@ mod tests {
     use fips_core::{FipsEndpointPeer, Identity, NodeAddr};
 
     fn endpoint_peer(npub: String, transport: &str, addr: &str) -> FipsEndpointPeer {
+        let identity = fips_core::PeerIdentity::from_npub(&npub).unwrap();
         FipsEndpointPeer {
+            identity,
             npub,
             node_addr: NodeAddr::from_bytes([7; 16]),
             connected: true,

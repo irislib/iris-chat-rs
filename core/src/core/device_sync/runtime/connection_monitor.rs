@@ -313,7 +313,10 @@ mod tests {
     }
 
     fn snapshot_peer(npub: String, link_id: u64) -> FipsEndpointPeer {
+        let identity = FipsPeerIdentity::from_npub(&npub)
+            .unwrap_or_else(|_| fips_core::Identity::generate().peer_identity());
         FipsEndpointPeer {
+            identity,
             npub,
             node_addr: fips_core::NodeAddr::from_bytes([7; 16]),
             connected: true,

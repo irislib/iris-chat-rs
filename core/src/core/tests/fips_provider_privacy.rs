@@ -59,7 +59,7 @@ fn private_provider_adapter_uses_unrelated_sources_for_copies_and_retry() {
                 address.to_string(),
             )],
             None,
-            vec![provider_endpoint.npub().to_string()],
+            vec![provider_endpoint.identity()],
             Vec::new(),
         );
         let own_device = Keys::generate();
@@ -642,7 +642,7 @@ fn native_identified_receiver_does_not_export_peer_public_cache_or_restart_repla
                 .block_on(FipsPubsubClient::start_receive_only_with_public_authors(
                     endpoint.clone(),
                     FipsPubsubClientOptions {
-                        routed_peers: vec![upstream.npub().into(), stranger.npub().into()],
+                        routed_peers: vec![upstream.identity(), stranger.identity()],
                         ..Default::default()
                     },
                     core.mesh_public_service_authors(),
@@ -657,7 +657,7 @@ fn native_identified_receiver_does_not_export_peer_public_cache_or_restart_repla
             let upstream_client = FipsPubsubClient::start(
                 upstream.clone(),
                 FipsPubsubClientOptions {
-                    routed_peers: vec![endpoint.npub().into()],
+                    routed_peers: vec![endpoint.identity()],
                     ..Default::default()
                 },
             )
@@ -666,7 +666,7 @@ fn native_identified_receiver_does_not_export_peer_public_cache_or_restart_repla
             let stranger_client = FipsPubsubClient::start(
                 stranger.clone(),
                 FipsPubsubClientOptions {
-                    routed_peers: vec![endpoint.npub().into()],
+                    routed_peers: vec![endpoint.identity()],
                     ..Default::default()
                 },
             )

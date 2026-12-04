@@ -234,12 +234,12 @@ fn remember_update_event(
     Ok(())
 }
 
-pub(crate) fn trusted_update_publisher(reference: &UpdateRef) -> Result<String, UpdateError> {
-    fips_core::PeerIdentity::from_npub(&reference.npub)
-        .map(|peer| peer.npub())
-        .map_err(|error| {
-            UpdateError::InvalidReference(format!("invalid update publisher: {error}"))
-        })
+pub(crate) fn trusted_update_publisher(
+    reference: &UpdateRef,
+) -> Result<fips_core::PeerIdentity, UpdateError> {
+    fips_core::PeerIdentity::from_npub(&reference.npub).map_err(|error| {
+        UpdateError::InvalidReference(format!("invalid update publisher: {error}"))
+    })
 }
 
 fn update_pubsub_options(reference: &UpdateRef) -> Result<FipsPubsubClientOptions, UpdateError> {
@@ -391,7 +391,7 @@ mod tests {
         let default = UpdateRef::parse(HTREE_UPDATE_REF).unwrap();
         assert_eq!(
             update_pubsub_options(&default).unwrap().routed_peers,
-            [default.npub]
+            [fips_core::PeerIdentity::from_npub(&default.npub).unwrap()]
         );
 
         let reference = UpdateRef {
@@ -401,7 +401,7 @@ mod tests {
         };
         assert_eq!(
             update_pubsub_options(&reference).unwrap().routed_peers,
-            [reference.npub]
+            [fips_core::PeerIdentity::from_npub(&reference.npub).unwrap()]
         );
         let malformed = UpdateRef::parse("htree://npub1invalid/releases/test").unwrap();
         assert!(update_pubsub_options(&malformed).is_err());
@@ -490,7 +490,7 @@ mod tests {
 
         assert_eq!(
             update_pubsub_options(&reference).unwrap().routed_peers,
-            std::slice::from_ref(&reference.npub),
+            [fips_core::PeerIdentity::from_npub(&reference.npub).unwrap()],
             "same-machine discovery must retain the trusted publisher route"
         );
         let provider = standalone_fips_update_provider(&reference, config)

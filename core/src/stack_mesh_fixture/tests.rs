@@ -29,7 +29,11 @@ async fn endpoint(keys: &Keys, peers: Vec<PeerConfig>) -> Arc<FipsEndpoint> {
     )
 }
 
-async fn fixture(keys: Keys, endpoint: Arc<FipsEndpoint>, peers: Vec<String>) -> StackMeshFixture {
+async fn fixture(
+    keys: Keys,
+    endpoint: Arc<FipsEndpoint>,
+    peers: Vec<fips_core::PeerIdentity>,
+) -> StackMeshFixture {
     // Match AppCore's production receiver role and own public-author permission.
     let client = FipsPubsubClient::start_receive_only_with_public_authors(
         endpoint.clone(),
@@ -69,7 +73,7 @@ async fn public_stack_fixture_keeps_scoped_subscription_and_publication_on_actua
         vec![PeerConfig::new(peer.npub(), "udp", address.to_string())],
     )
     .await;
-    let fixture = fixture(keys, own.clone(), vec![peer.npub().into()]).await;
+    let fixture = fixture(keys, own.clone(), vec![peer.identity()]).await;
     let public_file = VerifiedEvent::try_from(
         EventBuilder::new(Kind::FileMetadata, "synthetic public Drive probe")
             .sign_with_keys(&peer_keys)
@@ -88,7 +92,7 @@ async fn public_stack_fixture_keeps_scoped_subscription_and_publication_on_actua
         .unwrap()
         .unwrap();
     assert_eq!(delivered.event, public_file);
-    assert_eq!(delivered.source.id.as_str(), peer.npub());
+    assert_eq!(delivered.source.id.as_str(), peer.pubkey_hex());
     let (request, event) = wire.await.unwrap();
     assert_eq!(request, json!({"kinds": [1063], "limit": 8}));
     assert_eq!(event["id"], published["id"]);

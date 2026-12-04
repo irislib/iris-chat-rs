@@ -197,7 +197,7 @@ pub(crate) async fn start_direct_file_tcp(
     .map_err(|error| error.to_string())?;
     let (tx, rx) = flume::bounded(32);
     let restrictions = Arc::new(RwLock::new(HashMap::new()));
-    let local = PeerIdentity::from_npub(endpoint.npub()).map_err(|error| error.to_string())?;
+    let local = endpoint.identity();
     Ok((
         DirectFileSender(tx, restrictions.clone()),
         tokio::spawn(run(tcp, local, rx, event_tx, restrictions)),

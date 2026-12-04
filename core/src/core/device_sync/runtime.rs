@@ -265,7 +265,7 @@ impl AppCore {
         pubsub_options.routed_peers = private_provider::approved_providers(
             &options.additional_peers,
             &options.routed_peers,
-            update_publisher.as_deref(),
+            update_publisher,
             pubsub_options.max_connected_peers,
         );
         let private_providers = Arc::new(
@@ -290,13 +290,13 @@ impl AppCore {
                 config
                     .siblings
                     .iter()
-                    .filter_map(|peer| PublicKey::from_hex(&peer.pubkey().to_string()).ok()),
+                    .filter_map(|peer| PublicKey::from_slice(&peer.pubkey_bytes()).ok()),
             ),
         );
         let peer_advert_authors = config
             .peers
             .iter()
-            .filter_map(|peer| PublicKey::from_hex(&peer.pubkey().to_string()).ok())
+            .filter_map(|peer| PublicKey::from_slice(&peer.pubkey_bytes()).ok())
             .collect::<Vec<_>>();
         let nearby_enabled = host_ble_requested || config.nearby_ip_enabled;
         let discovery_scope = if nearby_enabled || !config.peers.is_empty() {

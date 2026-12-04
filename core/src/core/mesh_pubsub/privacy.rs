@@ -161,7 +161,7 @@ impl PrivateMeshProviders {
     pub(in crate::core) fn new(
         peers: Vec<PeerConfig>,
         websocket: Option<WebSocketConfig>,
-        providers: Vec<String>,
+        providers: Vec<fips_core::PeerIdentity>,
         relays: Vec<RelayUrl>,
     ) -> Self {
         let key = format!("{peers:?}:{websocket:?}:{providers:?}:{relays:?}");
@@ -223,31 +223,35 @@ impl PrivateMeshProviders {
         local_npub: &str,
         siblings: &[fips_core::PeerIdentity],
     ) -> Self {
-        let mut denied_npubs = vec![local_npub.to_owned()];
-        denied_npubs.extend(siblings.iter().map(|peer| peer.npub()));
+        let mut denied_keys = HashSet::new();
+        let mut denied_npubs = Vec::new();
+        if let Ok(local) = fips_core::PeerIdentity::from_pubkey_str(local_npub) {
+            denied_keys.insert(local.pubkey_bytes());
+            denied_npubs.push(local.npub());
+        } else {
+            denied_npubs.push(local_npub.to_owned());
+        }
+        for peer in siblings {
+            denied_keys.insert(peer.pubkey_bytes());
+            denied_npubs.push(peer.npub());
+        }
         denied_npubs.sort();
         denied_npubs.dedup();
-        let allowed = |npub: &str| {
-            PublicKey::parse(npub)
-                .ok()
-                .and_then(|key| key.to_bech32().ok())
-                .filter(|npub| !denied_npubs.contains(npub))
-        };
         self.config.peers = self
             .config
             .peers
             .into_iter()
             .filter_map(|mut peer| {
-                peer.npub = allowed(&peer.npub)?;
-                Some(peer)
+                let identity = peer.peer_identity().ok()?;
+                (!denied_keys.contains(&identity.pubkey_bytes())).then(|| {
+                    peer.npub = identity.npub();
+                    peer
+                })
             })
             .collect();
-        self.options.routed_peers = self
-            .options
+        self.options
             .routed_peers
-            .iter()
-            .filter_map(|npub| allowed(npub))
-            .collect();
+            .retain(|peer| !denied_keys.contains(&peer.pubkey_bytes()));
         self.key.push_str(&format!(":excluded={denied_npubs:?}"));
         self.config.node.peer_admission = PeerAdmissionConfig {
             // URL-only public WSS seeds have no identity until authenticated.

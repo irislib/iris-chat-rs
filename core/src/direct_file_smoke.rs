@@ -82,8 +82,7 @@ impl Peer {
                 .await
                 .map_err(|error| error.to_string())?,
         );
-        let identity =
-            PeerIdentity::from_npub(endpoint.npub()).map_err(|error| error.to_string())?;
+        let identity = endpoint.identity();
         let (tx, events) = flume::unbounded();
         let (sender, task) = start_direct_file_tcp(endpoint.clone(), tx).await?;
         Ok(Self {
@@ -103,7 +102,7 @@ impl Peer {
                     .await
                     .map_err(|error| error.to_string())?
                     .iter()
-                    .any(|peer| peer.connected && peer.npub == other.endpoint.npub())
+                    .any(|peer| peer.connected && peer.identity == other.endpoint.identity())
                 {
                     return Ok(());
                 }

@@ -837,8 +837,7 @@ fn encode_device_sync_chunks(snapshot: DeviceSyncSnapshot) -> Vec<Vec<u8>> {
 }
 
 pub(super) fn fips_peer_from_hex(pubkey_hex: &str) -> Option<FipsPeerIdentity> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).ok()?;
-    FipsPeerIdentity::from_npub(&pubkey.to_bech32().ok()?).ok()
+    FipsPeerIdentity::from_hex(pubkey_hex).ok()
 }
 
 fn send_device_sync_packets(

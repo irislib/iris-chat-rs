@@ -468,9 +468,7 @@ impl AppCore {
                 }
             } else if let Ok(peers) = endpoint.peers().await {
                 for peer in peers.into_iter().filter(|peer| peer.connected) {
-                    if let Ok(identity) = FipsPeerIdentity::from_npub(&peer.npub) {
-                        targets.insert(peer.npub, identity);
-                    }
+                    targets.insert(peer.npub, peer.identity);
                 }
             }
             for (npub, target) in targets {
