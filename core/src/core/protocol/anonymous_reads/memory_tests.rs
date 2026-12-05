@@ -175,11 +175,27 @@ fn baseline() {
     );
 }
 
+#[cfg(target_os = "linux")]
+extern "C" fn exit_on_expected_oom_abort(_signal: libc::c_int) {
+    // Exit non-zero before default SIGABRT handling invokes systemd-coredump
+    // and desktop crash notifiers on this intentional OOM calibration child.
+    unsafe {
+        libc::_exit(128 + libc::SIGABRT);
+    }
+}
+
 fn legacy_sdk_allocation() {
     let (_temp, core, _incoming) = fixture();
     let _entered = core.runtime.enter();
     println!("LEGACY_SDK_BEGIN clients={PEERS}");
     std::io::stdout().flush().expect("flush calibration marker");
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::signal(
+            libc::SIGABRT,
+            exit_on_expected_oom_abort as *const () as libc::sighandler_t,
+        );
+    }
     let mut clients = Vec::with_capacity(PEERS);
     for _ in 0..PEERS {
         clients.push(Client::new(Keys::generate()));
