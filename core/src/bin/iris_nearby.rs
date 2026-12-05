@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
-use iris_chat_core::{
-    AppAction, AppState, DesktopNearbySnapshot, FfiApp, NearbyLanAdvertisement,
-};
+use iris_chat_core::{AppAction, AppState, DesktopNearbySnapshot, FfiApp, NearbyLanAdvertisement};
 use serde_json::{json, Value};
 
 use super::{fail_on_toast, print_stream_envelope, CliApp};

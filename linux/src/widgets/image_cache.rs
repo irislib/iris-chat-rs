@@ -263,11 +263,7 @@ fn load_image_bytes(
     }
 
     let response = if allow_cross_origin_redirects {
-        HTTP_CLIENT_FOLLOW
-            .as_ref()?
-            .get(url)
-            .send()
-            .ok()?
+        HTTP_CLIENT_FOLLOW.as_ref()?.get(url).send().ok()?
     } else {
         let client = HTTP_CLIENT_NO_REDIRECT.as_ref()?;
         let mut current_url = reqwest::Url::parse(url).ok()?;

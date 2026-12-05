@@ -61,24 +61,24 @@ nvpn-fips-core = { version = "=0.4.132", features = ["webrtc-transport", "host-b
 nvpn-fips-endpoint = { version = "=0.4.132" }
 nvpn-fips-tcp = { version = "=0.2.7" }
 nvpn-fips-tcp-endpoint = { version = "=0.2.66" }
-hashtree-blossom = { version = "=0.3.1", default-features = false, features = ["store"] }
-hashtree-config = "=0.2.84"
-hashtree-core = "=0.3.3"
-hashtree-fips-transport = "=0.5.4"
-hashtree-index = "=0.3.1"
-hashtree-lmdb = "=0.3.1"
-hashtree-network = "=0.4.1"
-hashtree-resolver = { version = "=0.3.2", features = ["nostr"] }
-hashtree-updater = { version = "=0.3.1", features = ["peer-storage"] }
+hashtree-blossom = { version = "=0.3.5", default-features = false, features = ["store"] }
+hashtree-config = "=0.2.86"
+hashtree-core = "=0.3.5"
+hashtree-fips-transport = "=0.5.6"
+hashtree-index = "=0.3.7"
+hashtree-lmdb = "=0.3.8"
+hashtree-network = "=0.4.3"
+hashtree-resolver = { version = "=0.3.4", features = ["nostr"] }
+hashtree-updater = { version = "=0.3.6", features = ["peer-storage"] }
 hmac = "0.12"
 iris-chat-protocol = { version = "=0.3.22", path = "../chat-protocol" }
 nostr = { version = "0.44.7", default-features = false, features = ["std", "nip44"] }
 nostr-sdk = { version = "0.44.1", default-features = false, features = ["nip44"] }
-nostr-pubsub = "=0.1.24"
-nostr-pubsub-reconcile = "=0.1.4"
+nostr-pubsub = "=0.1.26"
+nostr-pubsub-reconcile = "=0.1.5"
 nostr-pubsub-fips = "=0.7.3"
-nostr-pubsub-relay = "=0.1.16"
-nostr-social-graph = "=0.2.4"
+nostr-pubsub-relay = "=0.1.17"
+nostr-social-graph = "=0.2.5"
 negentropy = "=0.5.2"
 nostr-identity = "=0.6.0"
 nostr-double-ratchet = "0.0.181"

@@ -62,7 +62,8 @@ pub(crate) fn is_statically_local_ip(ip: IpAddr) -> bool {
 }
 
 fn cached_local_subnets() -> Vec<LocalSubnet> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<LocalSubnet>)>>> = OnceLock::new();
+    type SubnetCache = Mutex<Option<(Instant, Vec<LocalSubnet>)>>;
+    static CACHE: OnceLock<SubnetCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let now = Instant::now();
     if let Ok(guard) = cache.lock() {

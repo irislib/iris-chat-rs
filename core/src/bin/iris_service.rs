@@ -111,7 +111,7 @@ pub(super) fn route(cli: &Cli) -> Result<bool> {
 
 enum SubscriptionKind {
     Messages {
-        watcher: MessageRowWatcher,
+        watcher: Box<MessageRowWatcher>,
         stream_nearby: bool,
         last_nearby_rev: u64,
     },
@@ -248,9 +248,9 @@ fn poll_client(
                 } => {
                     let current_rev = cli.app.state().rev;
                     for message in watcher.poll(data_dir, current_rev)? {
-                        client.connection.queue(
-                            &json!({"type":"stream","command":"message","data":message}),
-                        )?;
+                        client
+                            .connection
+                            .queue(&json!({"type":"stream","command":"message","data":message}))?;
                     }
                     if *stream_nearby {
                         let cached = cli.reconciler.nearby_snapshot(&cli.app);
@@ -429,7 +429,7 @@ fn subscribe(
     let now = Instant::now();
     client.subscription = Some(Subscription {
         kind: SubscriptionKind::Messages {
-            watcher,
+            watcher: Box::new(watcher),
             stream_nearby,
             last_nearby_rev,
         },

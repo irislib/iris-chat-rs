@@ -21,7 +21,9 @@ use bluer::gatt::local::{
     Application, ApplicationHandle, Characteristic, CharacteristicRead, Service,
 };
 use bluer::l2cap::{Security, SecurityLevel, SeqPacket, SeqPacketListener, Socket, SocketAddr};
-use bluer::{Adapter, AdapterEvent, Address, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid};
+use bluer::{
+    Adapter, AdapterEvent, Address, AddressType, DiscoveryFilter, DiscoveryTransport, Uuid,
+};
 use fips_core::transport::ble::bootstrap::{
     FIPS_BLE_V2_BOOTSTRAP_CHARACTERISTIC_UUID, FIPS_BLE_V2_SERVICE_UUID,
 };
@@ -238,13 +240,8 @@ async fn cleanup_state(state: &Arc<SharedState>) {
     }
     let _ = state.adv_handle.lock().await.take();
     let _ = state.gatt_handle.lock().await.take();
-    let conns: Vec<Arc<ActiveConnection>> = state
-        .connections
-        .lock()
-        .await
-        .values()
-        .cloned()
-        .collect();
+    let conns: Vec<Arc<ActiveConnection>> =
+        state.connections.lock().await.values().cloned().collect();
     state.connections.lock().await.clear();
     for conn in conns {
         conn.closed_by_host.store(true, Ordering::Release);
@@ -582,7 +579,9 @@ async fn start_advertising(
     let adv_handle = match adapter.advertise(adv).await {
         Ok(handle) => handle,
         Err(first_err) => {
-            ble_dbg!("advertise (discoverable+fast) failed ({first_err}); retrying basic peripheral adv");
+            ble_dbg!(
+                "advertise (discoverable+fast) failed ({first_err}); retrying basic peripheral adv"
+            );
             let fallback = Advertisement {
                 advertisement_type: AdvType::Peripheral,
                 service_uuids: BTreeSet::from([FIPS_SERVICE_UUID]),
@@ -794,7 +793,8 @@ async fn read_gatt_bootstraps(device: &bluer::Device) -> Result<Vec<(u16, Vec<u8
     if !found.is_empty() {
         Ok(found)
     } else {
-        Err(last_read_err.unwrap_or_else(|| "FIPS BLE bootstrap characteristic not found".to_string()))
+        Err(last_read_err
+            .unwrap_or_else(|| "FIPS BLE bootstrap characteristic not found".to_string()))
     }
 }
 
@@ -963,7 +963,10 @@ async fn close_connection(
         }
     }
     if !host_initiated {
-        ble_dbg!("connection_closed unexpected id={connection_id} addr={} reason={reason:?}", conn.peer_addr);
+        ble_dbg!(
+            "connection_closed unexpected id={connection_id} addr={} reason={reason:?}",
+            conn.peer_addr
+        );
         // Unexpected link drop or peer restart: invalidate discovery cache so
         // BlueZ re-reads the peer's bootstrap/PSM and reconnects cleanly.
         if let Ok(mut book) = state.discovery.lock() {

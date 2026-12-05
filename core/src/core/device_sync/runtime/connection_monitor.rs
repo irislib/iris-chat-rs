@@ -1,5 +1,7 @@
 use super::*;
-use crate::core::fips_nearby::{is_local_udp_address, FipsNearbyOutbox, NativeLanPeer, FIPS_NEARBY_PORT};
+use crate::core::fips_nearby::{
+    is_local_udp_address, FipsNearbyOutbox, NativeLanPeer, FIPS_NEARBY_PORT,
+};
 use crate::updates::FipsNearbyLinkSnapshot;
 use fips_core::{FipsEndpointOutboundDatagram, FipsEndpointPeer};
 
@@ -159,10 +161,11 @@ pub(super) async fn run_with_nearby_wake(
                         snapshot.discarded_outputs
                     );
                     crate::perflog!("fips_nearby.tx.carrier {detail}");
-                    let _ = core_sender.send(CoreMsg::Internal(Box::new(InternalEvent::DebugLog {
-                        category: "fips_nearby.tx.carrier".to_string(),
-                        detail,
-                    })));
+                    let _ =
+                        core_sender.send(CoreMsg::Internal(Box::new(InternalEvent::DebugLog {
+                            category: "fips_nearby.tx.carrier".to_string(),
+                            detail,
+                        })));
                     previous_carrier = Some(snapshot);
                 }
             }

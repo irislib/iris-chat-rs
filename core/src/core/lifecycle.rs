@@ -49,8 +49,8 @@ impl AppCore {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let worker_threads = 2;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let worker_threads = std::thread::available_parallelism()
-            .map_or(2, |cores| cores.get().clamp(2, 4));
+        let worker_threads =
+            std::thread::available_parallelism().map_or(2, |cores| cores.get().clamp(2, 4));
         runtime_builder.worker_threads(worker_threads);
         let runtime = runtime_builder
             .enable_all()

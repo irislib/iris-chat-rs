@@ -156,7 +156,8 @@ mod tests {
 
     #[test]
     fn private_provider_pool_requires_explicit_hints_and_public_updates_keep_their_route() {
-        let update = FipsPeerIdentity::from_bytes(&Keys::generate().public_key().to_bytes()).unwrap();
+        let update =
+            FipsPeerIdentity::from_bytes(&Keys::generate().public_key().to_bytes()).unwrap();
         assert!(
             approved_providers(&[], &[], None, 64).is_empty(),
             "contacts, siblings and release services must not become implicit message providers"

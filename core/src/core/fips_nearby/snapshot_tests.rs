@@ -434,7 +434,8 @@ fn bluetooth_and_lan_holds_stay_independent_for_the_same_device() {
 }
 
 #[test]
-fn native_lan_sighting_keeps_repathed_authenticated_peer_nearby_without_showing_unauthenticated_adverts() {
+fn native_lan_sighting_keeps_repathed_authenticated_peer_nearby_without_showing_unauthenticated_adverts(
+) {
     let directory = tempfile::TempDir::new().unwrap();
     let (tx, rx) = flume::unbounded();
     let mut core = AppCore::new(
@@ -464,7 +465,9 @@ fn native_lan_sighting_keeps_repathed_authenticated_peer_nearby_without_showing_
         let entry = peers.get(&peer_hex).expect("valid local LAN hint stored");
         assert_eq!(
             entry.addresses,
-            vec!["192.168.1.88:54321".parse::<std::net::SocketAddr>().unwrap()],
+            vec!["192.168.1.88:54321"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()],
             "loopback and public internet addresses must be stripped"
         );
     }
@@ -533,7 +536,10 @@ fn native_lan_advertisement_exposes_only_device_npub_and_clears_when_disabled() 
         let parsed = crate::macos_lan::parse_txt_record(&txt);
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed.get("npub"), Some(&device_npub));
-        assert_eq!(parsed.get("scope").map(String::as_str), Some(super::FIPS_NEARBY_SCOPE));
+        assert_eq!(
+            parsed.get("scope").map(String::as_str),
+            Some(super::FIPS_NEARBY_SCOPE)
+        );
         assert_eq!(parsed.get("v").map(String::as_str), Some("1"));
         let txt_str = String::from_utf8_lossy(&txt);
         assert!(!txt_str.contains(&owner_hex));
@@ -552,5 +558,8 @@ fn native_lan_advertisement_exposes_only_device_npub_and_clears_when_disabled() 
             }
         )
     });
-    assert!(cleared, "turning LAN off must notify native DNS-SD to stop advertising");
+    assert!(
+        cleared,
+        "turning LAN off must notify native DNS-SD to stop advertising"
+    );
 }

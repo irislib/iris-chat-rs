@@ -1181,7 +1181,10 @@ fn handle_maintenance_command(cli: &CliApp, command: MaintenanceTopCommands) -> 
             let timeout = Duration::from_millis(wait_ms.max(100));
             let _ = cli.dispatch_and_wait_network(AppAction::AppForegrounded, timeout)?;
             let state = cli.wait_for_network_runtime_ready(timeout, true)?;
-            Ok(state_json(&state, &cli.reconciler.nearby_snapshot(&cli.app)))
+            Ok(state_json(
+                &state,
+                &cli.reconciler.nearby_snapshot(&cli.app),
+            ))
         }
         MaintenanceTopCommands::Update(cmd) => {
             run_iris_update(cmd, false)?;
@@ -1520,8 +1523,12 @@ fn listen(
     fail_on_toast(&state)?;
     let owner = require_account(&state)?.public_key_hex;
     let chat_filter = normalize_chat_filter(&state, chat);
-    let mut watcher =
-        iris_message_rows::MessageRowWatcher::open(data_dir, chat_filter.clone(), owner, state.rev)?;
+    let mut watcher = iris_message_rows::MessageRowWatcher::open(
+        data_dir,
+        chat_filter.clone(),
+        owner,
+        state.rev,
+    )?;
     let native_nearby = Arc::new(iris_nearby::CliNativeNearby::start(cli.app.clone()));
     cli.reconciler.attach_native_nearby(native_nearby.clone());
     iris_nearby::enable_requested_nearby_transports(&cli, nearby_lan, nearby_bluetooth)?;

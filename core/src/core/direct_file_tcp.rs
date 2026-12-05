@@ -337,10 +337,13 @@ async fn run(
                 if matches!(ready, Err(fips_tcp_endpoint::AdapterError::Closed)) {
                     break;
                 }
-                if ready.is_ok() {
-                    if matches!(tcp.receive(now(started)).await, Err(fips_tcp_endpoint::AdapterError::Closed)) {
-                        break;
-                    }
+                if ready.is_ok()
+                    && matches!(
+                        tcp.receive(now(started)).await,
+                        Err(fips_tcp_endpoint::AdapterError::Closed)
+                    )
+                {
+                    break;
                 }
             },
             _ = async {

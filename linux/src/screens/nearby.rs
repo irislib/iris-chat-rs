@@ -152,7 +152,12 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
         lan.set_sensitive(prefs.nearby_enabled);
         bluetooth.set_sensitive(prefs.nearby_enabled);
         mailbag.set_sensitive(prefs.nearby_enabled);
-        update_list(&list, &status, &manager_for_updates, &mut rendered.borrow_mut());
+        update_list(
+            &list,
+            &status,
+            &manager_for_updates,
+            &mut rendered.borrow_mut(),
+        );
         true
     });
 

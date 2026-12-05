@@ -579,9 +579,10 @@ impl Calls {
     fn needs_polling(&self) -> bool {
         self.media.is_some()
             || self.screen.is_some()
-            || self.call.as_ref().is_some_and(|c| {
-                c.phase != "ended" && self.ending.as_deref() != Some(&c.call_id)
-            })
+            || self
+                .call
+                .as_ref()
+                .is_some_and(|c| c.phase != "ended" && self.ending.as_deref() != Some(&c.call_id))
     }
     fn update_polling(&mut self) {
         if self.needs_polling() {

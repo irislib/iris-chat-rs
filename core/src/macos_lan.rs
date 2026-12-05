@@ -505,7 +505,12 @@ unsafe extern "C" fn on_browse(
     reply_domain: *const c_char,
     context: *mut c_void,
 ) {
-    if error_code != 0 || service_name.is_null() || regtype.is_null() || reply_domain.is_null() || context.is_null() {
+    if error_code != 0
+        || service_name.is_null()
+        || regtype.is_null()
+        || reply_domain.is_null()
+        || context.is_null()
+    {
         return;
     }
     let state = &mut *context.cast::<WorkerState>();

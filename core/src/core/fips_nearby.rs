@@ -679,11 +679,13 @@ impl AppCore {
         };
         let pubkey_hex = identity.pubkey_hex().to_ascii_lowercase();
         let canonical_npub = identity.npub();
-        if self
-            .logged_in
-            .as_ref()
-            .is_some_and(|login| login.device_keys.public_key().to_hex().eq_ignore_ascii_case(&pubkey_hex))
-        {
+        if self.logged_in.as_ref().is_some_and(|login| {
+            login
+                .device_keys
+                .public_key()
+                .to_hex()
+                .eq_ignore_ascii_case(&pubkey_hex)
+        }) {
             return;
         }
         let mut parsed: Vec<std::net::SocketAddr> = raw_addresses
@@ -771,7 +773,11 @@ impl AppCore {
         let mut peer_config = runtime.base_peer_config.clone();
         runtime.merge_recent_peers_into(&mut peer_config);
         if let Ok(native_peers) = self.native_lan_peers.read() {
-            merge_native_lan_peers(&mut peer_config, &native_peers, &runtime.bound_udp_listen_addrs);
+            merge_native_lan_peers(
+                &mut peer_config,
+                &native_peers,
+                &runtime.bound_udp_listen_addrs,
+            );
         }
         let endpoint = runtime.endpoint.clone();
         let wake = runtime.nearby_wake.clone();
@@ -796,7 +802,12 @@ impl AppCore {
             .bound_udp_listen_addrs
             .iter()
             .find(|addr| addr.is_ipv4() && addr.port() != 0)
-            .or_else(|| runtime.bound_udp_listen_addrs.iter().find(|addr| addr.port() != 0))
+            .or_else(|| {
+                runtime
+                    .bound_udp_listen_addrs
+                    .iter()
+                    .find(|addr| addr.port() != 0)
+            })
             .map(|addr| addr.port())?;
         Some(crate::NearbyLanAdvertisement {
             npub: runtime.local_npub.clone(),
@@ -1035,7 +1046,10 @@ impl AppCore {
         }
     }
 
-    pub(super) fn is_local_nearby_link(&self, link: &crate::updates::FipsNearbyLinkSnapshot) -> bool {
+    pub(super) fn is_local_nearby_link(
+        &self,
+        link: &crate::updates::FipsNearbyLinkSnapshot,
+    ) -> bool {
         if link.is_local_nearby() {
             return true;
         }
@@ -1050,7 +1064,9 @@ impl AppCore {
                 .unwrap_or(false)
     }
 
-    pub(super) fn build_nearby_snapshot(&self) -> (DesktopNearbySnapshot, Vec<String>, Vec<String>) {
+    pub(super) fn build_nearby_snapshot(
+        &self,
+    ) -> (DesktopNearbySnapshot, Vec<String>, Vec<String>) {
         let now = unix_now().get();
         let local_device = self
             .logged_in
