@@ -12,6 +12,7 @@ const RELAY_PUBLISH_TIMEOUT: Duration = Duration::from_secs(RELAY_PUBLISH_TIMEOU
 pub(super) const RELAY_PUBLISH_ATTEMPT_TIMEOUT: Duration =
     Duration::from_secs(RELAY_CONNECT_TIMEOUT_SECS + (RELAY_PUBLISH_TIMEOUT_SECS * 2) + 5);
 
+#[cfg(test)]
 pub(super) fn send_nearby_published_event(update_tx: &Sender<AppUpdate>, event: &Event) {
     let Ok(event_json) = serde_json::to_string(event) else {
         return;

@@ -154,7 +154,7 @@ pub(in crate::core) struct PrivateMeshProviders {
     device_sync_authors: BTreeSet<PublicKey>,
     relays: Vec<RelayUrl>,
     key: String,
-    relay_pool: Arc<DiscoveryRelays>,
+    relay_pool: Option<Arc<DiscoveryRelays>>,
 }
 
 impl PrivateMeshProviders {
@@ -202,7 +202,7 @@ impl PrivateMeshProviders {
             device_sync_authors: BTreeSet::new(),
             relays,
             key,
-            relay_pool: Arc::default(),
+            relay_pool: None,
         }
     }
 
@@ -263,7 +263,7 @@ impl PrivateMeshProviders {
     }
 
     pub(in crate::core) fn with_relay_pool(mut self, pool: Arc<DiscoveryRelays>) -> Self {
-        self.relay_pool = pool;
+        self.relay_pool = Some(pool);
         self
     }
 
@@ -500,7 +500,9 @@ impl PrivateMeshDiscovery {
             self.relay_discovery = None;
         } else {
             let relay = self.relay_discovery.get_or_insert_with(|| {
-                PublicDiscovery::mesh(runtime.handle(), providers.relay_pool.clone(), live.clone())
+                let _guard = runtime.enter();
+                let pool = providers.relay_pool.clone().unwrap_or_default();
+                PublicDiscovery::mesh(runtime.handle(), pool, live.clone())
             });
             let _ = relay.configure(&providers.relays, adverts);
         }

@@ -199,6 +199,7 @@ fn run_secure_update(
     on_event: Option<DownloadCallback>,
 ) -> Result<IrisDesktopUpdateResult> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .context("failed to start update runtime")?;

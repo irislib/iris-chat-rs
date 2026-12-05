@@ -738,7 +738,10 @@ pub struct AppCore {
     // (group data event, member) pairs already sealed for a nearby member.
     nearby_group_wakes_sent: std::collections::BTreeSet<(String, String)>,
     // Presentation only. Live transport and roster decisions use fips_nearby_links.
-    recent_nearby_peers: BTreeMap<String, fips_nearby::RecentNearbyPeer>,
+    recent_nearby_peers: BTreeMap<(String, bool), fips_nearby::RecentNearbyPeer>,
+    native_lan_discovery_active: bool,
+    native_lan_peers: Arc<RwLock<BTreeMap<String, fips_nearby::NativeLanPeer>>>,
+    last_emitted_lan_advert: Option<crate::NearbyLanAdvertisement>,
     fips_nearby_bootstrap: std::cell::RefCell<Option<fips_nearby::FipsNearbyBootstrapCache>>,
     fips_connection_generation: u64,
     #[cfg(test)]
@@ -802,6 +805,7 @@ pub struct AppCore {
     suspended: bool,
     ble_background: ble_background::BleBackground,
     app_in_foreground: bool,
+    app_in_foreground_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppCore {

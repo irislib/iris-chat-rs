@@ -336,6 +336,9 @@ protocol RustAppClient: AnyObject {
     func startupRestoreEpoch() -> UInt64?
     func cancelStartupRestore(epoch: UInt64)
     func setFipsBleEnabled(_ enabled: Bool, nearbyLanEnabled: Bool)
+    func updateNearbyLanAdvertisement(_ advertisement: NearbyLanAdvertisement?)
+    func pauseNearbyLanDiscovery()
+    func resumeNearbyLanDiscovery()
     func shutdown() async
     func listenForUpdates(reconciler: AppReconciler)
 }
@@ -347,6 +350,9 @@ extension RustAppClient {
             pictureUrl: nil, socialConnection: nil)
     }
     func setFipsBleEnabled(_ enabled: Bool, nearbyLanEnabled: Bool) {}
+    func updateNearbyLanAdvertisement(_ advertisement: NearbyLanAdvertisement?) {}
+    func pauseNearbyLanDiscovery() {}
+    func resumeNearbyLanDiscovery() {}
 }
 
 final class LiveRustAppClient: RustAppClient {
@@ -367,14 +373,16 @@ final class LiveRustAppClient: RustAppClient {
     func endReviewDemoLink() {
         reviewDemoLinkActive = false
         let snapshot = state()
+        let nearbyEnabled = snapshot.account != nil && snapshot.preferences.nearbyEnabled
         setFipsBleEnabled(
-            snapshot.account != nil && snapshot.preferences.nearbyBluetoothEnabled,
-            nearbyLanEnabled: snapshot.preferences.nearbyLanEnabled
+            nearbyEnabled && snapshot.preferences.nearbyBluetoothEnabled,
+            nearbyLanEnabled: nearbyEnabled && snapshot.preferences.nearbyLanEnabled
         )
     }
 #endif
 #if os(iOS) || os(macOS)
     private let fipsBle: IrisFipsBleLifecycle
+    private let nearbyLan: AppleNearbyLanDiscovery
 #endif
 
     init(dataDir: String, appVersion: String) {
@@ -385,6 +393,21 @@ final class LiveRustAppClient: RustAppClient {
             shutdownCore: { app.shutdownSafely() },
             makeSession: { IrisFipsBleRuntime(app: app) }
         )
+        self.nearbyLan = AppleNearbyLanDiscovery(
+            setNativeActive: { active in
+                app.setNativeLanDiscoveryActive(active: active)
+            },
+            reportPeer: { npub, addresses in
+                app.reportNearbyLanPeer(npub: npub, addresses: addresses)
+            },
+            removePeer: { npub in
+                app.removeNearbyLanPeer(npub: npub)
+            }
+        )
+        self.nearbyLan.start()
+        if let advert = app.nearbyLanAdvertisement() {
+            self.nearbyLan.updateAdvertisement(advert)
+        }
 #endif
     }
 
@@ -462,6 +485,24 @@ final class LiveRustAppClient: RustAppClient {
 #endif
     }
 
+    func updateNearbyLanAdvertisement(_ advertisement: NearbyLanAdvertisement?) {
+#if os(iOS) || os(macOS)
+        nearbyLan.updateAdvertisement(advertisement)
+#endif
+    }
+
+    func pauseNearbyLanDiscovery() {
+#if os(iOS) || os(macOS)
+        nearbyLan.pause()
+#endif
+    }
+
+    func resumeNearbyLanDiscovery() {
+#if os(iOS) || os(macOS)
+        nearbyLan.resume()
+#endif
+    }
+
 #if os(iOS) || os(macOS)
     func fipsBleDebugSnapshot() -> IrisFipsBleDebugSnapshot? {
         fipsBle.debugSnapshot()
@@ -470,6 +511,7 @@ final class LiveRustAppClient: RustAppClient {
 
     func shutdown() async {
 #if os(iOS) || os(macOS)
+        nearbyLan.stop()
         await fipsBle.shutdown()
 #endif
         let app = ffi
@@ -1119,7 +1161,7 @@ final class AppManager: ObservableObject {
             )
             nearbyIris.setFipsBluetoothVisible(initialState.account != nil)
         }
-        if initialState.preferences.nearbyLanEnabled {
+        if initialState.preferences.nearbyEnabled && initialState.preferences.nearbyLanEnabled {
             nearbyIris.setFipsLanVisible(initialState.account != nil)
         }
 #endif
@@ -2262,6 +2304,9 @@ final class AppManager: ObservableObject {
         appIsBackgrounded = false
         recordUserActivity()
         backgroundSuspendPrepared = false
+#if os(iOS)
+        rust.resumeNearbyLanDiscovery()
+#endif
         dispatchToRust(.appForegrounded)
 #if os(macOS)
         updates.runStartupCheckIfNeeded()
@@ -2337,6 +2382,7 @@ final class AppManager: ObservableObject {
         if nearbyIris.isLanVisible {
             nearbyIris.setFipsLanVisible(false)
         }
+        rust.pauseNearbyLanDiscovery()
 
         let runner = SuspendPreparationRunner(rust: rust)
         return Task { [weak self] in
@@ -2970,6 +3016,8 @@ final class AppManager: ObservableObject {
                 bluetoothPeerIds: bluetoothPeerIds,
                 lanPeerIds: lanPeerIds
             )
+        case .nearbyLanAdvertisementChanged(let advertisement):
+            rust.updateNearbyLanAdvertisement(advertisement)
         case .fullState(let nextState):
             applyFullState(nextState)
         }

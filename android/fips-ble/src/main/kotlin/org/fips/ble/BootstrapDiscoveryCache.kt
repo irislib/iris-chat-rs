@@ -63,6 +63,20 @@ internal class BootstrapDiscoveryCache(
         completed.remove(token)
     }
 
+    /**
+     * Clears a resolved peer after an unexpected L2CAP drop (not requested by
+     * FIPS `Close`) and arms a bounded rediscovery timer so the device picks
+     * up a peer's possibly-rotated L2CAP PSM even when Android coalesces
+     * duplicate BLE advertisements.
+     */
+    fun scheduleRediscovery(token: String, delayMs: Long = 2_000L) {
+        pending.remove(token)
+        completed.remove(token)
+        val boundedDelay = delayMs.coerceIn(1_000L, 60_000L)
+        failures[token] = Failure(boundedDelay, clock() + boundedDelay)
+        if (failures.size > capacity) failures.remove(failures.keys.first())
+    }
+
     fun clear() {
         pending.clear()
         completed.clear()

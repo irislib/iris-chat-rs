@@ -10,6 +10,7 @@ impl AppCore {
         if let Some(worker) = self.protocol_subscription_runtime.group_data.take() {
             worker.cancel();
         }
+        let _guard = self.runtime.enter();
         self.discovery_relays.stop(self.runtime.handle());
         self.discovery_relays = Arc::default();
         if let Some(mesh) = &mut self.device_sync {

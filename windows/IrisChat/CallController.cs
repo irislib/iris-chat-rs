@@ -77,7 +77,18 @@ public sealed class CallController : IDisposable
     {
         _manager = manager;
         _timer.Tick += (_, _) => Poll();
-        _timer.Start();
+    }
+    private bool NeedsPolling => _media != null || (Call?.phase == "incoming" && Visible);
+    private void UpdatePolling()
+    {
+        if (NeedsPolling)
+        {
+            if (!_timer.IsEnabled) _timer.Start();
+        }
+        else if (_timer.IsEnabled)
+        {
+            _timer.Stop();
+        }
     }
     public void Update(CallSnapshot? call)
     {
@@ -97,6 +108,7 @@ public sealed class CallController : IDisposable
             _media.Configure(call.muted, _videoOverride ?? call.video, call.targetBitrateBps, call.keyFrameGeneration);
         }
         else StopMedia();
+        UpdatePolling();
         Changed?.Invoke();
     }
     public void Receive(AppUpdate.CallMedia frame)
@@ -111,12 +123,14 @@ public sealed class CallController : IDisposable
         AudioMessagePlayback.SetCallActive(false);
         StopTone();
         StopMedia();
+        UpdatePolling();
         _manager.DispatchCall(new AppAction.EndCall(Call.callId));
         Changed?.Invoke();
     }
     public bool Visible => Call != null && _ending != Call.callId;
     private void Poll()
     {
+        if (!NeedsPolling) { _timer.Stop(); return; }
         if (Call?.phase == "incoming" && Visible && DateTime.UtcNow - _lastRing > TimeSpan.FromSeconds(3))
         {
             _lastRing = DateTime.UtcNow;

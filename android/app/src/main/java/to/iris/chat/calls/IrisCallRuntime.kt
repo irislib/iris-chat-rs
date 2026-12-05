@@ -74,9 +74,12 @@ class IrisCallRuntime(private val context: Context, private val app: AppManager,
             pendingPushCallId = null
             pushRecoveryJob?.cancel()
         }
+        val wasIdle = current == null && announcedId == null && !serviceReady && !telecomReady &&
+            audio == null && video == null
         current = call
         to.iris.chat.audio.VoiceMessagePlayback.setCallActive(call != null && call.phase != "ended")
         if (call == null || call.phase == "ended") {
+            if (call == null && wasIdle) return
             mutableAnswerRequest.value = null
             stopMedia()
             IrisConnectionService.finishCurrent()

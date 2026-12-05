@@ -153,4 +153,34 @@ class BootstrapDiscoveryCacheTest {
 
         assertTrue(cache.begin("c"))
     }
+
+    @Test
+    fun unexpectedDisconnectSchedulesBoundedRediscoveryWithoutNewAdvertisement() {
+        var now = 10_000L
+        val cache = BootstrapDiscoveryCache(clock = { now })
+        val peer = "AA:BB:CC:DD:EE:FF"
+
+        assertTrue(cache.begin(peer))
+        assertTrue(cache.complete(peer))
+        assertNull(cache.nextWakeupAt())
+
+        cache.scheduleRediscovery(peer, delayMs = 2_000L)
+        assertEquals(12_000L, cache.nextWakeupAt())
+        assertFalse(cache.begin(peer))
+        assertTrue(cache.dueRetries().isEmpty())
+
+        now = 12_000L
+        assertEquals(listOf(peer), cache.dueRetries())
+        assertTrue(cache.begin(peer))
+        assertTrue(cache.complete(peer))
+        assertNull(cache.nextWakeupAt())
+    }
+
+    @Test
+    fun lowPowerModeSelectsLowPowerBleScanAndAdvertiseDutyCycles() {
+        assertEquals(android.bluetooth.le.AdvertiseSettings.ADVERTISE_MODE_BALANCED, bleAdvertiseModeForPower(false))
+        assertEquals(android.bluetooth.le.AdvertiseSettings.ADVERTISE_MODE_LOW_POWER, bleAdvertiseModeForPower(true))
+        assertEquals(android.bluetooth.le.ScanSettings.SCAN_MODE_BALANCED, bleScanModeForPower(false))
+        assertEquals(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_POWER, bleScanModeForPower(true))
+    }
 }

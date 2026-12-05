@@ -35,7 +35,14 @@ async fn idle_file_listener_sleeps_but_commands_wake_it_immediately() {
     let polls = Arc::new(AtomicUsize::new(0));
     let observed = polls.clone();
     let task = tokio::spawn(async move {
-        let future = run(tcp, local, rx, tx, Arc::new(RwLock::new(HashMap::new())));
+        let future = run(
+            tcp,
+            local,
+            rx,
+            tx,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(Notify::new()),
+        );
         tokio::pin!(future);
         poll_fn(|cx| {
             observed.fetch_add(1, Ordering::Relaxed);
@@ -46,7 +53,7 @@ async fn idle_file_listener_sleeps_but_commands_wake_it_immediately() {
     tokio::time::sleep(Duration::from_millis(350)).await;
     let idle_polls = polls.load(Ordering::Relaxed);
     assert!(
-        idle_polls <= 8,
+        idle_polls <= 2,
         "idle file listener was polled {idle_polls} times"
     );
     commands

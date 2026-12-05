@@ -53,6 +53,11 @@ pub(super) struct DeviceSyncRuntime {
     key: String,
     peer_refresh_key: String,
     pub(super) endpoint: Arc<FipsEndpoint>,
+    pub(super) local_npub: String,
+    pub(super) lan_scope: String,
+    pub(super) nearby_ip_enabled: bool,
+    pub(super) bound_udp_listen_addrs: Vec<std::net::SocketAddr>,
+    pub(super) base_peer_config: Vec<fips_core::config::PeerConfig>,
     pub(super) configured_direct_peers: std::collections::BTreeSet<String>,
     pub(super) direct_files: Option<super::direct_file_tcp::DirectFileSender>,
     pub(super) calls_tx: Option<Sender<super::calls::MediaSend>>,
@@ -61,6 +66,7 @@ pub(super) struct DeviceSyncRuntime {
     snapshot_pending: bool,
     history: history::HistoryState,
     pub(super) nearby_enabled: bool,
+    pub(super) nearby_wake: Arc<tokio::sync::Notify>,
     pub(super) nearby_bootstrap_payloads: Arc<RwLock<Vec<Vec<u8>>>>,
     pub(super) nearby_outbox: Arc<RwLock<super::fips_nearby::FipsNearbyOutbox>>,
     _attachment_blobs: Option<Arc<super::attachment_upload::AttachmentBlobRuntime>>,
@@ -73,6 +79,14 @@ pub(super) struct DeviceSyncRuntime {
 }
 
 impl DeviceSyncRuntime {
+    pub(super) fn merge_recent_peers_into(&self, peers: &mut [fips_core::config::PeerConfig]) {
+        if let Some(recent_peers) = &self.recent_peers {
+            if let Ok(recent_peers) = recent_peers.read() {
+                recent_peers.merge_into(peers);
+            }
+        }
+    }
+
     pub(super) fn endpoint_peer_advert_filters(&self) -> Vec<Filter> {
         self.peer_advert_authors
             .iter()

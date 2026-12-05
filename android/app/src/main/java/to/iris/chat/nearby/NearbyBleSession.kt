@@ -28,6 +28,13 @@ internal class NearbyBleSession<T : AutoCloseable>(
     }
 
     @Synchronized
+    fun withActiveRuntime(action: (T) -> Unit) {
+        if (!closed) {
+            runtime?.let(action)
+        }
+    }
+
+    @Synchronized
     override fun close() {
         closed = true
         stop()

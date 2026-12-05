@@ -31,6 +31,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
     private var outgoingConnections = AppleBlePeripheralConnections()
     private var nextConnectionId: UInt64 = 1
     private var connections: [UInt64: AppleBleConnection] = [:]
+    private var locallyClosedConnections: Set<UInt64> = []
     private var isClosed = false
 #if os(iOS)
     private var backgrounded = false
@@ -119,6 +120,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         case let .write(requestId, connectionId, bytes):
             write(requestId: requestId, connectionId: connectionId, bytes: bytes)
         case let .close(connectionId):
+            locallyClosedConnections.insert(connectionId)
             connections[connectionId]?.close(reason: nil)
         }
     }
@@ -297,14 +299,18 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
             eventSink: { [weak self] event in self?.emit(event) },
             closed: { [weak self] id, reason in
                 guard let self else { return }
+                let wasLocallyClosed = locallyClosedConnections.remove(id) != nil
                 connections.removeValue(forKey: id)
                 if isOutgoing, outgoingConnections.remove(id) {
                     // L2CAP channels share a peripheral connection. Cancelling
                     // it here races a queued replacement open and disconnects
                     // other channels. Keep the discovered GATT connection while
-                    // scanning; stopScanning/close owns its eventual release.
+                    // scanning on deliberate local closes; on unexpected drops,
+                    // retire the stale GATT handle once idle so rediscovery gets
+                    // a fresh PSM.
                     if outgoingConnections.canDisconnect(
-                        peerIdentifier, scanning: scanRequest != nil,
+                        peerIdentifier,
+                        scanning: wasLocallyClosed && scanRequest != nil,
                         connecting: connectRequests[peerIdentifier] != nil
                     ),
                        let peripheral = peripherals[peerIdentifier] {
@@ -312,6 +318,10 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
                     } else if let peripheral = peripherals[peerIdentifier] {
                         cancelRetiredPeripheralIfIdle(peripheral)
                     }
+                }
+                if !wasLocallyClosed, scanRequest != nil, !isClosed {
+                    bootstrapDiscovery.scheduleRediscovery(peerIdentifier, after: 2)
+                    scheduleBootstrapRetry()
                 }
                 emit(.disconnected(connectionId: id, reason: reason))
             }
@@ -504,6 +514,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         }
         connections.values.forEach { $0.close(reason: nil) }
         connections.removeAll()
+        locallyClosedConnections.removeAll()
         connectRequests.removeAll()
         outgoingConnections.reset()
         peripherals.removeAll()
@@ -720,7 +731,11 @@ extension AppleFipsBlePlatform: CBCentralManagerDelegate {
         error: Error?
     ) {
         bootstrapReads.removeValue(forKey: peripheral.identifier)
-        bootstrapDiscovery.fail(peripheral.identifier)
+        if error != nil, scanRequest != nil, !isClosed {
+            bootstrapDiscovery.scheduleRediscovery(peripheral.identifier, after: 2)
+        } else {
+            bootstrapDiscovery.fail(peripheral.identifier)
+        }
         outgoingConnections.didDisconnect(peripheral.identifier)
         scheduleBootstrapRetry()
         if let request = connectRequests.removeValue(forKey: peripheral.identifier) {

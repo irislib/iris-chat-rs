@@ -304,12 +304,18 @@ impl AppCore {
         } else {
             format!("{DEVICE_SYNC_SCOPE_PREFIX}{}", config.owner_hex)
         };
+        let mdns_lan_enabled = config.nearby_ip_enabled
+            && (!self.native_lan_discovery_active || super::super::support::offline_lan::enabled());
+        let lan_scope = fixture_scope
+            .clone()
+            .unwrap_or_else(|| discovery_scope.clone());
         let runtime_key = format!(
-            "{}:same-host={}:nearby={}:ble={}:routed={:?}:static={:?}:udp={:?}:update={:?}:fixture-scope={:?}",
+            "{}:same-host={}:nearby={}:ble={}:mdns={}:routed={:?}:static={:?}:udp={:?}:update={:?}:fixture-scope={:?}",
             config.key,
             options.same_host_hashtree,
             nearby_enabled,
             host_ble_requested,
+            mdns_lan_enabled,
             options.routed_peers,
             options.additional_peers,
             options.udp_bind_addr,
@@ -319,7 +325,7 @@ impl AppCore {
         // Learning another contact changes routing, not our transport or Noise
         // identity. Keep established sessions (including an in-progress call).
         let peer_refresh_key = format!(
-            "{}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}",
+            "{}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}",
             config.owner_hex,
             config.local_npub,
             config.roster_at,
@@ -328,6 +334,7 @@ impl AppCore {
             options.same_host_hashtree,
             nearby_enabled,
             config.nearby_ip_enabled,
+            mdns_lan_enabled,
             host_ble_requested,
             options.udp_bind_addr,
             options.rendezvous_addr,
@@ -411,6 +418,7 @@ impl AppCore {
                 if let Ok(mut payloads) = runtime.nearby_bootstrap_payloads.write() {
                     *payloads = refreshed_bootstrap.unwrap_or_default();
                 }
+                runtime.nearby_wake.notify_one();
                 let endpoint = runtime.endpoint.clone();
                 runtime.configured_direct_peers =
                     configured_direct_peer_ids(&options.additional_peers);
@@ -424,9 +432,19 @@ impl AppCore {
                     .collect::<Vec<_>>();
                 let public_read_peers = options.additional_peers.clone();
                 peer_config.extend(options.additional_peers);
+                runtime.base_peer_config = peer_config.clone();
                 if let Some(recent_peers) = &runtime.recent_peers {
                     if let Ok(recent_peers) = recent_peers.read() {
                         recent_peers.merge_into(&mut peer_config);
+                    }
+                }
+                if runtime.nearby_ip_enabled {
+                    if let Ok(native_peers) = self.native_lan_peers.read() {
+                        super::super::fips_nearby::merge_native_lan_peers(
+                            &mut peer_config,
+                            &native_peers,
+                            &runtime.bound_udp_listen_addrs,
+                        );
                     }
                 }
                 let blobs = runtime._attachment_blobs.clone();
@@ -436,6 +454,7 @@ impl AppCore {
                     }
                     let _ = endpoint.update_peers(peer_config).await;
                 });
+                self.sync_nearby_lan_advertisement();
                 self.reconcile_mesh_protocol_subscriptions();
                 self.replay_mesh_outbox();
                 return;
@@ -463,6 +482,7 @@ impl AppCore {
         let configured_direct_peers = configured_direct_peer_ids(&options.additional_peers);
         let public_read_peers = options.additional_peers.clone();
         peer_config.extend(options.additional_peers);
+        let base_peer_config = peer_config.clone();
         let recent_peers = match DeviceSyncRecentPeers::load(
             self.data_dir.join(RECENT_PEERS_FILE_NAME),
             &config.local_npub,
@@ -483,6 +503,21 @@ impl AppCore {
         if let Some(recent_peers) = &recent_peers {
             if let Ok(recent_peers) = recent_peers.read() {
                 recent_peers.merge_into(&mut peer_config);
+            }
+        }
+        if config.nearby_ip_enabled {
+            if let Ok(native_peers) = self.native_lan_peers.read() {
+                let udp_family_hint: Vec<std::net::SocketAddr> = options
+                    .udp_bind_addr
+                    .as_deref()
+                    .and_then(|value| value.parse().ok())
+                    .map(|addr| vec![addr])
+                    .unwrap_or_else(|| vec!["0.0.0.0:0".parse().unwrap()]);
+                super::super::fips_nearby::merge_native_lan_peers(
+                    &mut peer_config,
+                    &native_peers,
+                    &udp_family_hint,
+                );
             }
         }
 
@@ -525,7 +560,7 @@ impl AppCore {
             fips_config.node.discovery.nostr.enabled = false;
             fips_config.node.discovery.nostr.advertise = false;
         }
-        configure_fips_lan(&mut fips_config, config.nearby_ip_enabled);
+        configure_fips_lan(&mut fips_config, config.nearby_ip_enabled, mdns_lan_enabled);
         if let Some(scope) = fixture_scope {
             fips_config.node.discovery.lan.scope = Some(scope);
         }
@@ -607,6 +642,13 @@ impl AppCore {
             }
         };
         self.host_ble_attached = attaching_ble;
+        let bound_udp_listen_addrs = if config.nearby_ip_enabled {
+            self.runtime
+                .block_on(endpoint.bound_udp_listen_addrs())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Exact-recipient live delivery remains available independently of
         // public nearby discovery and mailbag forwarding preferences.
         let nearby_receiver = if nearby_enabled || !config.peers.is_empty() {
@@ -806,13 +848,17 @@ impl AppCore {
                 }
             }));
         }
-        tasks.push(self.runtime.spawn(connection_monitor::run(
+        let nearby_wake = Arc::new(tokio::sync::Notify::new());
+        tasks.push(self.runtime.spawn(connection_monitor::run_with_nearby_wake(
             endpoint.clone(),
             nearby_bootstrap_payloads.clone(),
             nearby_outbox.clone(),
             self.core_sender.clone(),
             self.fips_connection_generation,
             nearby_enabled,
+            nearby_wake.clone(),
+            self.native_lan_peers.clone(),
+            self.app_in_foreground_flag.clone(),
         )));
         if let Some(recent_peers) = &recent_peers {
             tasks.push(self.runtime.spawn(run_recent_peer_observer(
@@ -832,6 +878,11 @@ impl AppCore {
             key: runtime_key,
             peer_refresh_key,
             endpoint,
+            local_npub: config.local_npub,
+            lan_scope,
+            nearby_ip_enabled: config.nearby_ip_enabled,
+            bound_udp_listen_addrs,
+            base_peer_config,
             calls_tx,
             configured_direct_peers,
             direct_files,
@@ -840,6 +891,7 @@ impl AppCore {
             snapshot_pending: false,
             history: history::HistoryState::default(),
             nearby_enabled,
+            nearby_wake,
             nearby_bootstrap_payloads,
             nearby_outbox,
             _attachment_blobs: attachment_store,
@@ -850,6 +902,7 @@ impl AppCore {
             recent_peers,
             tasks,
         });
+        self.sync_nearby_lan_advertisement();
         self.restrict_direct_file_devices();
         self.reconcile_mesh_protocol_subscriptions();
         self.replay_mesh_outbox();
@@ -899,6 +952,7 @@ impl AppCore {
             tasks,
             ..
         } = self.device_sync.take()?;
+        self.sync_nearby_lan_advertisement();
         let recent_peers = flush_recent_peers.then_some(recent_peers).flatten();
         if let Some(client) = &pubsub {
             let _ = client.set_replay_source(None);

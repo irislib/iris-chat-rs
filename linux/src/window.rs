@@ -117,21 +117,20 @@ pub fn build_ui(app: &adw::Application, present_on_create: bool) -> Option<Rc<Ap
                         );
                     }
                 }
-                AppUpdate::NearbyPublishedEvent {
-                    event_id,
-                    kind,
-                    created_at_secs,
-                    event_json,
-                } => {
-                    manager_for_updates.publish_nearby_event(
-                        event_id,
-                        kind,
-                        created_at_secs,
-                        event_json,
-                    );
+                AppUpdate::NearbyPublishedEvent { .. } => {}
+                AppUpdate::NearbyLanAdvertisementChanged { advertisement } => {
+                    manager_for_updates.update_nearby_lan_advertisement(advertisement);
                 }
-                AppUpdate::NearbyPeersChanged { snapshot, .. } => {
-                    manager_for_updates.apply_nearby_snapshot(snapshot);
+                AppUpdate::NearbyPeersChanged {
+                    snapshot,
+                    bluetooth_peer_ids,
+                    lan_peer_ids,
+                } => {
+                    manager_for_updates.apply_nearby_peers_update(
+                        snapshot,
+                        bluetooth_peer_ids,
+                        lan_peer_ids,
+                    );
                     apply_state(
                         &content_for_updates,
                         &header_for_updates,
@@ -175,11 +174,15 @@ pub fn build_ui(app: &adw::Application, present_on_create: bool) -> Option<Rc<Ap
             manager_for_focus.dispatch(AppAction::AppForegrounded);
             let state = current_for_focus.borrow();
             mark_active_chat_seen_if_allowed(&state, &manager_for_focus);
+        } else {
+            manager_for_focus.dispatch(AppAction::AppBackgrounded);
         }
     });
 
     if present_on_create {
         window.present();
+    } else {
+        manager.dispatch(AppAction::AppBackgrounded);
     }
     Some(manager)
 }

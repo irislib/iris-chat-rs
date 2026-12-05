@@ -13,6 +13,50 @@ use iris_chat_core::{image_load_urls, AttachmentDownloadResult, PreferencesSnaps
 const MAX_HTTP_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CACHED_IMAGES: usize = 160;
 const MAX_CACHED_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS: usize = 10;
+const IMAGE_FETCH_WORKERS: usize = 2;
+
+struct ImageFetchJob {
+    url: String,
+    allow_cross_origin_redirects: bool,
+    tx: async_channel::Sender<Option<Vec<u8>>>,
+}
+
+static IMAGE_FETCH_QUEUE: LazyLock<async_channel::Sender<ImageFetchJob>> = LazyLock::new(|| {
+    let (tx, rx) = async_channel::unbounded::<ImageFetchJob>();
+    for index in 0..IMAGE_FETCH_WORKERS {
+        let worker_rx = rx.clone();
+        let _ = thread::Builder::new()
+            .name(format!("iris-img-fetch-{index}"))
+            .spawn(move || {
+                while let Ok(job) = worker_rx.recv_blocking() {
+                    let bytes = load_image_bytes(
+                        &job.url,
+                        job.allow_cross_origin_redirects,
+                        iris_chat_core::download_hashtree_attachment,
+                    );
+                    let _ = job.tx.send_blocking(bytes);
+                }
+            });
+    }
+    tx
+});
+
+static HTTP_CLIENT_FOLLOW: LazyLock<Option<reqwest::blocking::Client>> = LazyLock::new(|| {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(MAX_IMAGE_REDIRECTS))
+        .build()
+        .ok()
+});
+
+static HTTP_CLIENT_NO_REDIRECT: LazyLock<Option<reqwest::blocking::Client>> = LazyLock::new(|| {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()
+});
 
 static BYTES_CACHE: LazyLock<Mutex<HashMap<String, Vec<u8>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -185,14 +229,10 @@ where
     }
 
     let (tx, rx) = async_channel::bounded::<Option<Vec<u8>>>(1);
-    let url_for_thread = url_owned.clone();
-    thread::spawn(move || {
-        let bytes = load_image_bytes(
-            &url_for_thread,
-            allow_cross_origin_redirects,
-            iris_chat_core::download_hashtree_attachment,
-        );
-        let _ = tx.send_blocking(bytes);
+    let _ = IMAGE_FETCH_QUEUE.send_blocking(ImageFetchJob {
+        url: url_owned.clone(),
+        allow_cross_origin_redirects,
+        tx,
     });
 
     let generation = GENERATION.with(Cell::get);
@@ -222,40 +262,52 @@ fn load_image_bytes(
             .ok();
     }
 
-    let origin = reqwest::Url::parse(url).ok().map(|url| url.origin());
-    let redirects = if allow_cross_origin_redirects {
-        reqwest::redirect::Policy::limited(10)
+    let response = if allow_cross_origin_redirects {
+        HTTP_CLIENT_FOLLOW
+            .as_ref()?
+            .get(url)
+            .send()
+            .ok()?
     } else {
-        reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many image redirects")
-            } else if Some(attempt.url().origin()) == origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
+        let client = HTTP_CLIENT_NO_REDIRECT.as_ref()?;
+        let mut current_url = reqwest::Url::parse(url).ok()?;
+        let initial_origin = current_url.origin();
+        let mut hops = 0;
+        loop {
+            let response = client.get(current_url.clone()).send().ok()?;
+            if response.status().is_redirection() {
+                if hops >= MAX_IMAGE_REDIRECTS {
+                    return None;
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())?;
+                let next_url = current_url.join(location).ok()?;
+                if next_url.origin() != initial_origin {
+                    return None;
+                }
+                current_url = next_url;
+                hops += 1;
+                continue;
             }
-        })
+            break response;
+        }
     };
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(redirects)
-        .build()
-        .ok()
-        .and_then(|client| client.get(url).send().ok())
-        .and_then(|response| response.error_for_status().ok())
-        .and_then(|response| {
-            use std::io::Read;
-            if response
-                .content_length()
-                .is_some_and(|len| len > MAX_HTTP_IMAGE_BYTES as u64)
-            {
-                return None;
-            }
-            let mut buf = Vec::new();
-            let mut limited = response.take((MAX_HTTP_IMAGE_BYTES + 1) as u64);
-            limited.read_to_end(&mut buf).ok()?;
-            (buf.len() <= MAX_HTTP_IMAGE_BYTES).then_some(buf)
-        })
+    let response = response.error_for_status().ok()?;
+    {
+        use std::io::Read;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_HTTP_IMAGE_BYTES as u64)
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        let mut limited = response.take((MAX_HTTP_IMAGE_BYTES + 1) as u64);
+        limited.read_to_end(&mut buf).ok()?;
+        (buf.len() <= MAX_HTTP_IMAGE_BYTES).then_some(buf)
+    }
 }
 
 fn complete_fetch(url_for_main: String, generation: u64, bytes: Option<Vec<u8>>) {

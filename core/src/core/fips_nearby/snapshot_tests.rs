@@ -249,9 +249,10 @@ fn bluetooth_dropouts_have_a_display_only_grace_period() {
     assert_eq!(bluetooth.as_slice(), std::slice::from_ref(&id));
     assert_eq!(rows.len(), 1);
     assert!(core.fips_nearby_links.is_empty());
-    let first_deadline = core.recent_nearby_peers[&id].expires;
+    let ble_key = (id.clone(), true);
+    let first_deadline = core.recent_nearby_peers[&ble_key].expires;
     core.expire_recent_nearby_peers(first_deadline - Duration::from_millis(1));
-    assert!(core.recent_nearby_peers.contains_key(&id));
+    assert!(core.recent_nearby_peers.contains_key(&ble_key));
 
     core.update_fips_connection_links(vec![ble.clone()]);
     assert_eq!(
@@ -263,10 +264,10 @@ fn bluetooth_dropouts_have_a_display_only_grace_period() {
     core.update_fips_connection_links(vec![]);
     core.expire_recent_nearby_peers(first_deadline);
     assert!(
-        core.recent_nearby_peers.contains_key(&id),
+        core.recent_nearby_peers.contains_key(&ble_key),
         "an old timer must respect the new deadline"
     );
-    core.expire_recent_nearby_peers(core.recent_nearby_peers[&id].expires);
+    core.expire_recent_nearby_peers(core.recent_nearby_peers[&ble_key].expires);
     assert!(snapshot().0.is_empty());
 
     core.update_fips_connection_links(vec![ble.clone()]);
@@ -347,7 +348,8 @@ fn lan_peers_stay_listed_through_brief_link_loss_and_then_expire() {
         core.fips_nearby_links.is_empty(),
         "transport state stays exact"
     );
-    let deadline = core.recent_nearby_peers[&id].expires;
+    let lan_key = (id.clone(), false);
+    let deadline = core.recent_nearby_peers[&lan_key].expires;
     assert!(deadline <= Instant::now() + super::NEARBY_PRESENCE_HOLD);
 
     // FIPS can re-path a same-LAN peer through the router's public address.
@@ -366,9 +368,9 @@ fn lan_peers_stay_listed_through_brief_link_loss_and_then_expire() {
     assert!(core.recent_nearby_peers.is_empty());
 
     core.update_fips_connection_links(vec![]);
-    let deadline = core.recent_nearby_peers[&id].expires;
+    let deadline = core.recent_nearby_peers[&lan_key].expires;
     core.expire_recent_nearby_peers(deadline - Duration::from_millis(1));
-    assert!(core.recent_nearby_peers.contains_key(&id));
+    assert!(core.recent_nearby_peers.contains_key(&lan_key));
     core.expire_recent_nearby_peers(deadline);
     assert_eq!(
         lan_rows(),
@@ -380,4 +382,175 @@ fn lan_peers_stay_listed_through_brief_link_loss_and_then_expire() {
     core.update_fips_connection_links(vec![]);
     core.set_nearby_lan_enabled(false);
     assert_eq!(lan_rows(), (0, vec![]), "turning LAN off ends the hold");
+}
+
+#[test]
+fn bluetooth_and_lan_holds_stay_independent_for_the_same_device() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tx, rx) = flume::unbounded();
+    let mut core = AppCore::new(
+        tx,
+        flume::unbounded().0,
+        directory.path().to_string_lossy().into_owned(),
+        Arc::new(RwLock::new(AppState::empty())),
+    );
+    core.preferences.nearby_enabled = true;
+    core.preferences.nearby_bluetooth_enabled = true;
+    core.preferences.nearby_lan_enabled = true;
+    let id = "ef".repeat(32);
+    let ble = crate::updates::FipsNearbyLinkSnapshot {
+        device_pubkey_hex: id.clone(),
+        transport_type: "BLE".to_owned(),
+        transport_addr: None,
+    };
+    let lan = crate::updates::FipsNearbyLinkSnapshot {
+        device_pubkey_hex: id.clone(),
+        transport_type: "udp".to_owned(),
+        transport_addr: Some("192.168.1.42:7370".to_owned()),
+    };
+
+    core.update_fips_connection_links(vec![ble]);
+    core.update_fips_connection_links(vec![lan]);
+    core.update_fips_connection_links(vec![]);
+    let (snapshot, bluetooth, lan_ids) = rx
+        .try_iter()
+        .filter_map(|update| match update {
+            AppUpdate::NearbyPeersChanged {
+                snapshot,
+                bluetooth_peer_ids,
+                lan_peer_ids,
+            } => Some((snapshot, bluetooth_peer_ids, lan_peer_ids)),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(
+        snapshot.peers.len(),
+        1,
+        "peer held on both transports must not duplicate in the peer list"
+    );
+    assert_eq!(bluetooth, vec![id.clone()]);
+    assert_eq!(lan_ids, vec![id]);
+}
+
+#[test]
+fn native_lan_sighting_keeps_repathed_authenticated_peer_nearby_without_showing_unauthenticated_adverts() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tx, rx) = flume::unbounded();
+    let mut core = AppCore::new(
+        tx,
+        flume::unbounded().0,
+        directory.path().to_string_lossy().into_owned(),
+        Arc::new(RwLock::new(AppState::empty())),
+    );
+    core.create_account("Local");
+    core.preferences.nearby_enabled = true;
+    core.preferences.nearby_lan_enabled = true;
+    let peer_keys = Keys::generate();
+    let peer_hex = peer_keys.public_key().to_hex();
+    let peer_npub = peer_keys.public_key().to_bech32().unwrap();
+
+    // Unauthenticated mDNS sighting alone must never surface a peer in Nearby.
+    core.report_nearby_lan_peer(
+        &peer_npub,
+        vec![
+            "127.0.0.1:7370".to_string(),
+            "8.8.8.8:7370".to_string(),
+            "192.168.1.88:54321".to_string(),
+        ],
+    );
+    {
+        let peers = core.native_lan_peers.read().unwrap();
+        let entry = peers.get(&peer_hex).expect("valid local LAN hint stored");
+        assert_eq!(
+            entry.addresses,
+            vec!["192.168.1.88:54321".parse::<std::net::SocketAddr>().unwrap()],
+            "loopback and public internet addresses must be stripped"
+        );
+    }
+    assert!(
+        core.build_nearby_snapshot().0.peers.is_empty(),
+        "unauthenticated LAN hints must not appear before FIPS Noise handshake"
+    );
+
+    // Once FIPS authenticates the peer, even if FIPS re-paths it over WebRTC or
+    // router hairpin NAT, the active local LAN sighting keeps it online in Nearby.
+    core.update_fips_connection_links(vec![crate::updates::FipsNearbyLinkSnapshot {
+        device_pubkey_hex: peer_hex.clone(),
+        transport_type: "webrtc".to_owned(),
+        transport_addr: Some("203.0.113.10:41234".to_owned()),
+    }]);
+    let (snapshot, _, lan_ids) = core.build_nearby_snapshot();
+    assert_eq!(lan_ids, vec![peer_hex.clone()]);
+    assert_eq!(snapshot.peers.len(), 1);
+
+    // When the peer leaves the local LAN, it enters the grace hold and no longer
+    // counts as a live local link.
+    core.remove_nearby_lan_peer(&peer_npub);
+    assert!(!core.is_local_nearby_link(&core.fips_nearby_links[0]));
+    let _ = rx;
+}
+
+#[test]
+fn native_lan_advertisement_exposes_only_device_npub_and_clears_when_disabled() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tx, rx) = flume::unbounded();
+    let mut core = AppCore::new(
+        tx,
+        flume::unbounded().0,
+        directory.path().to_string_lossy().into_owned(),
+        Arc::new(RwLock::new(AppState::empty())),
+    );
+    let owner_keys = Keys::generate();
+    let device_keys = Keys::generate();
+    assert_ne!(owner_keys.public_key(), device_keys.public_key());
+    let owner_hex = owner_keys.public_key().to_hex();
+    let owner_npub = owner_keys.public_key().to_bech32().unwrap();
+    let device_npub = device_keys.public_key().to_bech32().unwrap();
+    core.handle_action(AppAction::RestoreAccountBundle {
+        owner_nsec: None,
+        owner_pubkey_hex: owner_hex.clone(),
+        device_nsec: device_keys.secret_key().to_bech32().unwrap(),
+    });
+    core.set_native_lan_discovery_active(true);
+    core.set_nearby_enabled(true);
+    core.set_nearby_lan_enabled(true);
+    let advert = core
+        .current_nearby_lan_advertisement()
+        .expect("native LAN advertisement published when enabled");
+    assert_eq!(advert.npub, device_npub);
+    assert_ne!(
+        advert.npub, owner_npub,
+        "LAN advert must carry only device identity, never account owner pubkey"
+    );
+    assert_eq!(advert.scope, super::FIPS_NEARBY_SCOPE);
+    assert_ne!(advert.udp_port, 0);
+    assert_eq!(advert.protocol_version, 1);
+
+    #[cfg(target_os = "macos")]
+    {
+        let txt = crate::macos_lan::encode_txt_record(&advert);
+        let parsed = crate::macos_lan::parse_txt_record(&txt);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get("npub"), Some(&device_npub));
+        assert_eq!(parsed.get("scope").map(String::as_str), Some(super::FIPS_NEARBY_SCOPE));
+        assert_eq!(parsed.get("v").map(String::as_str), Some("1"));
+        let txt_str = String::from_utf8_lossy(&txt);
+        assert!(!txt_str.contains(&owner_hex));
+        assert!(!txt_str.contains(&owner_npub));
+    }
+
+    // Disabling LAN immediately clears the advertisement and emits None.
+    while rx.try_recv().is_ok() {}
+    core.set_nearby_lan_enabled(false);
+    assert!(core.current_nearby_lan_advertisement().is_none());
+    let cleared = rx.try_iter().any(|update| {
+        matches!(
+            update,
+            AppUpdate::NearbyLanAdvertisementChanged {
+                advertisement: None
+            }
+        )
+    });
+    assert!(cleared, "turning LAN off must notify native DNS-SD to stop advertising");
 }

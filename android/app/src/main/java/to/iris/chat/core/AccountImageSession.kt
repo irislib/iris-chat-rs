@@ -15,4 +15,9 @@ internal object AccountImageSession {
         generation += 1
         clearers.forEach { it() }
     }
+
+    /** Evicts in-memory UI bitmap/image caches without invalidating the active account session. */
+    @Synchronized fun trimMemory() {
+        clearers.forEach { it() }
+    }
 }

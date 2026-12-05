@@ -1,7 +1,24 @@
 use super::*;
-use crate::core::fips_nearby::{FipsNearbyOutbox, FIPS_NEARBY_PORT};
+use crate::core::fips_nearby::{is_local_udp_address, FipsNearbyOutbox, NativeLanPeer, FIPS_NEARBY_PORT};
 use crate::updates::FipsNearbyLinkSnapshot;
 use fips_core::{FipsEndpointOutboundDatagram, FipsEndpointPeer};
+
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const BACKGROUND_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(15);
+const LOCAL_PATH_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const TIMEOUTS_BEFORE_CLEAR_LINKS: u8 = 2;
+
+fn poll_interval_for(idle_elapsed: Duration, app_in_foreground: bool) -> Duration {
+    if idle_elapsed < IDLE_BACKOFF_AFTER {
+        ACTIVE_POLL_INTERVAL
+    } else if app_in_foreground {
+        IDLE_POLL_INTERVAL
+    } else {
+        BACKGROUND_IDLE_POLL_INTERVAL
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DiscoveryPeerState {
@@ -62,6 +79,7 @@ impl DiscoveryRouteEdges {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn run(
     endpoint: Arc<FipsEndpoint>,
     bootstrap_payloads: Arc<RwLock<Vec<Vec<u8>>>>,
@@ -70,12 +88,40 @@ pub(super) async fn run(
     generation: u64,
     nearby_enabled: bool,
 ) {
+    run_with_nearby_wake(
+        endpoint,
+        bootstrap_payloads,
+        outbox,
+        core_sender,
+        generation,
+        nearby_enabled,
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(RwLock::new(BTreeMap::new())),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_with_nearby_wake(
+    endpoint: Arc<FipsEndpoint>,
+    bootstrap_payloads: Arc<RwLock<Vec<Vec<u8>>>>,
+    outbox: Arc<RwLock<FipsNearbyOutbox>>,
+    core_sender: Sender<CoreMsg>,
+    generation: u64,
+    nearby_enabled: bool,
+    nearby_wake: Arc<tokio::sync::Notify>,
+    native_lan_peers: Arc<RwLock<BTreeMap<String, NativeLanPeer>>>,
+    app_in_foreground: Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut initialized_links = BTreeMap::<String, (u64, u64)>::new();
     let mut current_bootstrap = Vec::new();
     let mut bootstrap_revision = 0_u64;
     let mut reported_links = Vec::new();
     let mut discovery_edges = DiscoveryRouteEdges::default();
     let mut validated_keys = BTreeMap::new();
+    let mut last_activity_at = std::time::Instant::now();
+    let mut last_local_refresh = BTreeMap::<String, std::time::Instant>::new();
     let carrier = debug_snapshot_file_writes_enabled()
         .then(|| {
             endpoint
@@ -85,6 +131,7 @@ pub(super) async fn run(
         .flatten();
     let mut previous_carrier = None;
     loop {
+        let mut had_activity = false;
         if let Some(handle) = &carrier {
             let snapshot = handle.snapshot();
             if previous_carrier.as_ref() != Some(&snapshot) {
@@ -116,11 +163,18 @@ pub(super) async fn run(
             if *payloads != current_bootstrap {
                 current_bootstrap = payloads.clone();
                 bootstrap_revision = bootstrap_revision.wrapping_add(1);
+                had_activity = true;
             }
         }
+        let mut consecutive_timeouts = 0_u8;
         let peers = match peer_snapshot::query_with_timeout_handler(
             || endpoint.peers(),
-            || report_links(&core_sender, generation, &mut reported_links, Vec::new()),
+            || {
+                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                if consecutive_timeouts >= TIMEOUTS_BEFORE_CLEAR_LINKS {
+                    report_links(&core_sender, generation, &mut reported_links, Vec::new());
+                }
+            },
         )
         .await
         {
@@ -169,7 +223,48 @@ pub(super) async fn run(
                 .cmp(&right.device_pubkey_hex)
                 .then_with(|| left.transport_type.cmp(&right.transport_type))
         });
+        if current_links != reported_links {
+            had_activity = true;
+        }
         report_links(&core_sender, generation, &mut reported_links, current_links);
+        // When a connected peer is actively sighted on the local LAN via OS
+        // DNS-SD but currently routed over a non-local transport (e.g. WebRTC
+        // or router hairpin NAT), periodically nudge FIPS back onto direct LAN UDP.
+        let mut local_refresh_targets = Vec::new();
+        if let Ok(sighted) = native_lan_peers.read() {
+            if !sighted.is_empty() {
+                let now = std::time::Instant::now();
+                for (peer, (key, author)) in peers.iter().filter(|(peer, _)| peer.connected) {
+                    let pubkey_hex = author.to_hex();
+                    if !sighted.contains_key(&pubkey_hex) {
+                        continue;
+                    }
+                    let on_local_udp = peer
+                        .transport_type
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("udp"))
+                        && is_local_udp_address(peer.transport_addr.as_deref());
+                    if on_local_udp {
+                        last_local_refresh.remove(&pubkey_hex);
+                        continue;
+                    }
+                    let due = last_local_refresh.get(&pubkey_hex).is_none_or(|last| {
+                        now.saturating_duration_since(*last) >= LOCAL_PATH_REFRESH_INTERVAL
+                    });
+                    if due {
+                        last_local_refresh.insert(pubkey_hex, now);
+                        local_refresh_targets.push(FipsPeerIdentity::from_pubkey(*key));
+                    }
+                }
+                last_local_refresh.retain(|hex, _| sighted.contains_key(hex));
+            } else {
+                last_local_refresh.clear();
+            }
+        }
+        if !local_refresh_targets.is_empty() {
+            let _ = endpoint.refresh_peer_paths(local_refresh_targets).await;
+            had_activity = true;
+        }
         for (peer, (key, _)) in peers.into_iter().filter(|(peer, _)| peer.connected) {
             let mut identity = None;
             let initialization = (peer.link_id, bootstrap_revision);
@@ -242,12 +337,25 @@ pub(super) async fn run(
                 .await
                 .is_ok()
             {
+                had_activity = true;
                 if let Ok(mut outbox) = outbox.write() {
                     outbox.mark_sent_on_link(&peer.npub, peer.link_id, &event_ids);
                 }
             }
         }
-        sleep(Duration::from_secs(1)).await;
+        if had_activity {
+            last_activity_at = std::time::Instant::now();
+        }
+        let poll_interval = poll_interval_for(
+            last_activity_at.elapsed(),
+            app_in_foreground.load(std::sync::atomic::Ordering::Acquire),
+        );
+        tokio::select! {
+            _ = nearby_wake.notified() => {
+                last_activity_at = std::time::Instant::now();
+            }
+            _ = sleep(poll_interval) => {}
+        }
     }
 }
 
@@ -982,5 +1090,26 @@ mod tests {
             .expect("connection monitor did not stop")
             .expect("connection monitor panicked");
         sibling.shutdown().await.expect("shutdown sibling endpoint");
+    }
+
+    #[test]
+    fn poll_interval_backs_off_further_in_background() {
+        assert_eq!(
+            poll_interval_for(Duration::from_secs(0), true),
+            ACTIVE_POLL_INTERVAL
+        );
+        assert_eq!(
+            poll_interval_for(Duration::from_secs(5), false),
+            ACTIVE_POLL_INTERVAL
+        );
+        assert_eq!(
+            poll_interval_for(IDLE_BACKOFF_AFTER, true),
+            IDLE_POLL_INTERVAL
+        );
+        assert_eq!(
+            poll_interval_for(IDLE_BACKOFF_AFTER, false),
+            BACKGROUND_IDLE_POLL_INTERVAL
+        );
+        assert!(BACKGROUND_IDLE_POLL_INTERVAL >= IDLE_POLL_INTERVAL * 5);
     }
 }

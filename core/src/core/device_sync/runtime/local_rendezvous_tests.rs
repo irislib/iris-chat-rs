@@ -48,7 +48,7 @@ fn local_rendezvous_override_requires_nonzero_ipv4_loopback() {
 #[test]
 fn fips_lan_uses_scoped_bidirectional_ephemeral_udp() {
     let mut config = Config::new();
-    configure_fips_lan(&mut config, true);
+    configure_fips_lan(&mut config, true, true);
 
     assert!(config.node.discovery.lan.enabled);
     let TransportInstances::Single(udp) = config.transports.udp else {
@@ -64,8 +64,8 @@ fn fips_lan_uses_scoped_bidirectional_ephemeral_udp() {
 #[test]
 fn disabling_fips_lan_removes_udp_transport() {
     let mut config = Config::new();
-    configure_fips_lan(&mut config, true);
-    configure_fips_lan(&mut config, false);
+    configure_fips_lan(&mut config, true, true);
+    configure_fips_lan(&mut config, false, false);
 
     assert!(!config.node.discovery.lan.enabled);
     assert!(config.transports.udp.is_empty());

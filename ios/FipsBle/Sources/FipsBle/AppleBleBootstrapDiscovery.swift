@@ -91,4 +91,19 @@ struct AppleBleBootstrapDiscovery {
         resolved.remove(identifier)
         failures.removeValue(forKey: identifier)
     }
+
+    // An unexpected link or peripheral drop (not requested by FIPS `Close`)
+    // clears resolved state and arms a bounded retry so the central refreshes
+    // the peer's possibly-rotated L2CAP PSM even when CoreBluetooth coalesces
+    // duplicate advertisements.
+    mutating func scheduleRediscovery(
+        _ identifier: UUID,
+        after delay: TimeInterval = 2,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        pending.removeValue(forKey: identifier)
+        resolved.remove(identifier)
+        let boundedDelay = min(max(1, delay), 60)
+        failures[identifier] = Failure(delay: boundedDelay, retryAt: now + boundedDelay)
+    }
 }

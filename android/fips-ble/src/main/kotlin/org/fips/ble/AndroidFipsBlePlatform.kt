@@ -72,9 +72,26 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
     private var gattServer: BluetoothGattServer? = null
     private var bootstrapValue = byteArrayOf()
     private var pendingAdvertiseRequest: Long? = null
+    private var advertisingActive = false
+    private var lowPowerMode = false
     private var scanRequest: Long? = null
     private val closing = AtomicBoolean(false)
     private var closed = false
+
+    fun setLowPowerMode(lowPower: Boolean) {
+        state.post {
+            if (closed || lowPowerMode == lowPower) return@post
+            lowPowerMode = lowPower
+            // Re-apply only the radio duty cycle; active L2CAP links and the
+            // GATT bootstrap server stay open uninterrupted.
+            if (advertisingActive && pendingAdvertiseRequest == null && gattServer != null) {
+                restartAdvertisingForPowerMode()
+            }
+            if (scanRequest != null) {
+                restartScanningForPowerMode()
+            }
+        }
+    }
 
     override fun setEventSink(sink: HostBleEventSink) {
         state.post { eventSink = sink }
@@ -96,7 +113,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
                     HostBleCommand.StopScanning -> stopScanning()
                     is HostBleCommand.Connect -> connect(command)
                     is HostBleCommand.Write -> write(command)
-                    is HostBleCommand.Close -> closeConnection(command.connectionId, null)
+                    is HostBleCommand.Close -> closeConnection(command.connectionId, null, byHost = true)
                 }
             } catch (error: Exception) {
                 command.requestIdOrNull()?.let {
@@ -117,7 +134,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             pendingConnectSockets.values.forEach { runCatching { it.close() } }
             pendingConnectSockets.clear()
             pendingConnectRequests.clear()
-            connections.keys.toList().forEach { closeConnection(it, null) }
+            connections.keys.toList().forEach { closeConnection(it, null, byHost = true) }
             io.shutdownNow()
             stateThread.quitSafely()
         }
@@ -178,7 +195,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
                 runCatching { socket.close() }
                 return
             }
-            val connection = createConnection(socket) ?: return
+            val connection = createConnection(socket, socket.remoteDevice?.address) ?: return
             connections[connection.id] = connection
             connection.startReading()
             emit(
@@ -276,34 +293,58 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             }
         }
 
+    private fun buildAdvertiseSettings(): AdvertiseSettings =
+        AdvertiseSettings.Builder()
+            .setAdvertiseMode(bleAdvertiseModeForPower(lowPowerMode))
+            .setConnectable(true)
+            .setTimeout(0)
+            .build()
+
+    private fun buildAdvertiseData(): AdvertiseData =
+        AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(FIPS_SERVICE_UUID))
+            .build()
+
+    private fun buildScanSettings(): ScanSettings =
+        ScanSettings.Builder()
+            .setScanMode(bleScanModeForPower(lowPowerMode))
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .build()
+
     private fun beginAdvertising(requestId: Long) {
         val advertiser = adapter?.bluetoothLeAdvertiser
         if (advertiser == null) {
             failAdvertising(requestId, "BLE advertising became unavailable")
             return
         }
-        val settings =
-            AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-                .setConnectable(true)
-                .setTimeout(0)
-                .build()
-        val data =
-            AdvertiseData.Builder()
-                .setIncludeDeviceName(false)
-                .addServiceUuid(ParcelUuid(FIPS_SERVICE_UUID))
-                .build()
         try {
-            advertiser.startAdvertising(settings, data, advertiseCallback)
+            advertiser.startAdvertising(buildAdvertiseSettings(), buildAdvertiseData(), advertiseCallback)
         } catch (error: Exception) {
             failAdvertising(requestId, error.bleMessage("advertise"))
         }
+    }
+
+    private fun restartAdvertisingForPowerMode() {
+        val advertiser = adapter?.bluetoothLeAdvertiser ?: return
+        runCatching { advertiser.stopAdvertising(advertiseCallback) }
+        runCatching {
+            advertiser.startAdvertising(buildAdvertiseSettings(), buildAdvertiseData(), advertiseCallback)
+        }
+    }
+
+    private fun restartScanningForPowerMode() {
+        val scanner = adapter?.bluetoothLeScanner ?: return
+        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(FIPS_SERVICE_UUID)).build()
+        runCatching { scanner.stopScan(scanCallback) }
+        runCatching { scanner.startScan(listOf(filter), buildScanSettings(), scanCallback) }
     }
 
     private val advertiseCallback =
         object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                 state.post {
+                    advertisingActive = true
                     pendingAdvertiseRequest?.let {
                         pendingAdvertiseRequest = null
                         emit(HostBleEvent.AdvertisingStarted(it))
@@ -331,6 +372,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
     }
 
     private fun stopAdvertisingWithoutEvent() {
+        advertisingActive = false
         runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) }
         gattServer?.clearServices()
         gattServer?.close()
@@ -352,13 +394,8 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         discoveredTokens.clear()
         scanRequest = requestId
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(FIPS_SERVICE_UUID)).build()
-        val settings =
-            ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                .build()
         try {
-            scanner.startScan(listOf(filter), settings, scanCallback)
+            scanner.startScan(listOf(filter), buildScanSettings(), scanCallback)
             emit(HostBleEvent.ScanningStarted(requestId))
         } catch (error: Exception) {
             scanRequest = null
@@ -603,7 +640,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             runCatching { socket.close() }
             return
         }
-        val connection = createConnection(socket)
+        val connection = createConnection(socket, BlePeerToken.deviceAddress(command.peerToken))
         if (connection == null) {
             emit(HostBleEvent.Failed(command.requestId, "BLE connection reported an invalid MTU"))
             return
@@ -621,14 +658,20 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         )
     }
 
-    private fun createConnection(socket: BluetoothSocket): AndroidBleConnection? {
+    private fun createConnection(socket: BluetoothSocket, peerAddress: String?): AndroidBleConnection? {
         val sendMtu = socket.maxTransmitPacketSize
         val receiveMtu = socket.maxReceivePacketSize
         if (sendMtu <= 0 || receiveMtu <= 0) {
             runCatching { socket.close() }
             return null
         }
-        return AndroidBleConnection(nextConnectionId.getAndIncrement(), socket, sendMtu, receiveMtu)
+        return AndroidBleConnection(
+            nextConnectionId.getAndIncrement(),
+            socket,
+            peerAddress,
+            sendMtu,
+            receiveMtu,
+        )
     }
 
     private fun write(command: HostBleCommand.Write) {
@@ -640,15 +683,23 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         connection.write(command.requestId, command.bytes.copyOf())
     }
 
-    private fun closeConnection(connectionId: Long, reason: String?) {
+    private fun closeConnection(connectionId: Long, reason: String?, byHost: Boolean = false) {
         val connection = connections.remove(connectionId) ?: return
         connection.close()
+        if (!byHost && !closed && scanRequest != null) {
+            val address = connection.peerAddress
+            if (!address.isNullOrBlank()) {
+                discoveredTokens.scheduleRediscovery(address, 2_000L)
+                scheduleBootstrapRetry()
+            }
+        }
         emit(HostBleEvent.Disconnected(connectionId, reason))
     }
 
     private inner class AndroidBleConnection(
         val id: Long,
         private val socket: BluetoothSocket,
+        val peerAddress: String?,
         val sendMtu: Int,
         val receiveMtu: Int,
     ) {
@@ -716,6 +767,12 @@ private fun HostBleCommand.requestIdOrNull(): Long? =
         is HostBleCommand.Write -> requestId
         is HostBleCommand.Close, HostBleCommand.StopListening, HostBleCommand.StopScanning -> null
     }
+
+internal fun bleAdvertiseModeForPower(lowPower: Boolean): Int =
+    if (lowPower) AdvertiseSettings.ADVERTISE_MODE_LOW_POWER else AdvertiseSettings.ADVERTISE_MODE_BALANCED
+
+internal fun bleScanModeForPower(lowPower: Boolean): Int =
+    if (lowPower) ScanSettings.SCAN_MODE_LOW_POWER else ScanSettings.SCAN_MODE_BALANCED
 
 private fun Exception.bleMessage(operation: String): String =
     "$operation failed: ${message ?: javaClass.simpleName}"

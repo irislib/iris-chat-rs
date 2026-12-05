@@ -14,6 +14,23 @@ final class AppleBleBootstrapDiscoveryTests: XCTestCase {
         XCTAssertTrue(discovery.complete(peer))
     }
 
+    func testUnexpectedDropSchedulesBoundedRediscoveryWithoutNewAdvertisement() {
+        var discovery = AppleBleBootstrapDiscovery()
+        let peer = UUID()
+        XCTAssertTrue(discovery.begin(peer, now: 10))
+        XCTAssertTrue(discovery.complete(peer))
+        XCTAssertNil(discovery.nextWakeupAt())
+
+        discovery.scheduleRediscovery(peer, after: 2, now: 20)
+        XCTAssertEqual(discovery.nextWakeupAt(), 22)
+        XCTAssertFalse(discovery.begin(peer, now: 21))
+        XCTAssertTrue(discovery.dueRetries(now: 21).isEmpty)
+        XCTAssertEqual(discovery.dueRetries(now: 22), [peer])
+        XCTAssertTrue(discovery.begin(peer, now: 22))
+        XCTAssertTrue(discovery.complete(peer))
+        XCTAssertNil(discovery.nextWakeupAt())
+    }
+
     func testMissingDiscoveryCallbackTimesOutAndRetriesWithoutAnotherAdvertisement() {
         var discovery = AppleBleBootstrapDiscovery()
         let peer = UUID()

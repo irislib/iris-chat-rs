@@ -401,6 +401,7 @@ pub(super) fn synthetic_history_app(
     core.priority_sender = slot.foreground_tx.clone();
     core.set_shared_user_profiles(slot.shared_user_profiles.clone());
     crate::set_shared_db(&slot.shared_db, Some(core.shared_db()));
+    crate::set_runtime_handle(&slot.runtime_handle, Some(core.runtime_handle()));
     let supervisor = crate::CoreSupervisor {
         data_dir: core.data_dir.to_string_lossy().into_owned(),
         update_tx: core.update_tx.clone(),
@@ -410,6 +411,7 @@ pub(super) fn synthetic_history_app(
         background_rx: slot.background_rx.clone(),
         shared_state: slot.shared_state.clone(),
         shared_db: slot.shared_db.clone(),
+        runtime_handle: slot.runtime_handle.clone(),
         shared_user_profiles: slot.shared_user_profiles.clone(),
         queue_metrics: slot.queue_metrics.clone(),
         recovery: slot.recovery.clone(),

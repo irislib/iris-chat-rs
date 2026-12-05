@@ -29,10 +29,10 @@ impl AppCore {
         self.timers.protocol_liveness = self.timers.protocol_liveness.saturating_add(1);
         self.protocol_engine = None;
         if let Some(logged_in) = self.logged_in.take() {
-            let client = logged_in.client.clone();
             self.runtime.spawn(async move {
-                client.unsubscribe_all().await;
-                let _ = client.shutdown().await;
+                logged_in.client.unsubscribe_all().await;
+                let _ = logged_in.client.shutdown().await;
+                drop(logged_in);
             });
         }
 

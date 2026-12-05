@@ -24,25 +24,29 @@ import to.iris.chat.rust.FipsBleEvent as RustEvent
 class IrisFipsBleRuntime(
     context: Context,
     app: FfiApp,
+    initialLowPowerMode: Boolean = false,
 ) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bridge = FfiFipsBle(app = app)
+    private val platform = AndroidFipsBlePlatform(context).apply { setLowPowerMode(initialLowPowerMode) }
     private val runner =
         FipsBleCommandRunner(
-            AndroidFipsBlePlatform(context),
+            platform,
             HostBleEventSink { event ->
                 val accepted = bridge.emit(event.toRust())
                 IrisDebugLog.d(TAG, "${event.debugSummary()} accepted=$accepted")
             },
         )
+
+    fun setLowPowerMode(lowPower: Boolean) {
+        platform.setLowPowerMode(lowPower)
+    }
     private val pump: Job =
         scope.launch {
             while (isActive) {
-                val command = bridge.nextCommand(timeoutMs = 1_000u)
+                val command = bridge.nextCommand(timeoutMs = 30_000u)
                 if (command == null) {
-                    // A timeout is normally one second. If Rust has closed the
-                    // channel, keep this command pump from becoming a busy loop.
-                    delay(50)
+                    if (bridge.isClosed()) break
                     continue
                 }
                 val platformCommand = command.toPlatform()

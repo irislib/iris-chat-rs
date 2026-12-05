@@ -18,6 +18,14 @@ pub struct DesktopNearbySnapshot {
     pub peers: Vec<DesktopNearbyPeerSnapshot>,
 }
 
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct NearbyLanAdvertisement {
+    pub npub: String,
+    pub scope: String,
+    pub udp_port: u16,
+    pub protocol_version: u8,
+}
+
 #[uniffi::export(callback_interface)]
 pub trait DesktopNearbyObserver: Send + Sync + 'static {
     fn desktop_nearby_changed(&self, snapshot: DesktopNearbySnapshot);

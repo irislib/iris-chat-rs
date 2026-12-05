@@ -9,6 +9,7 @@ pub(super) fn new_ffi_app_inner(data_dir: String) -> Arc<FfiApp> {
     let queue_metrics = Arc::new(CoreQueueMetrics::default());
     let recovery = Arc::new(CoreRecoveryState::default());
     let shared_db = Arc::new(RwLock::new(None));
+    let runtime_handle = Arc::new(RwLock::new(None));
     let shared_user_profiles: user_profile::SharedUserProfiles = Default::default();
     let mut core_worker = None;
 
@@ -24,6 +25,7 @@ pub(super) fn new_ffi_app_inner(data_dir: String) -> Arc<FfiApp> {
             core.startup_restore = Arc::clone(&recovery.startup_restore);
             core.set_shared_user_profiles(Arc::clone(&shared_user_profiles));
             set_shared_db(&shared_db, Some(core.shared_db()));
+            set_runtime_handle(&runtime_handle, Some(core.runtime_handle()));
             let spawn_result = spawn_core_supervisor(
                 core,
                 CoreSupervisor {
@@ -35,6 +37,7 @@ pub(super) fn new_ffi_app_inner(data_dir: String) -> Arc<FfiApp> {
                     background_rx: background_rx.clone(),
                     shared_state: shared_state.clone(),
                     shared_db: shared_db.clone(),
+                    runtime_handle: runtime_handle.clone(),
                     shared_user_profiles: Arc::clone(&shared_user_profiles),
                     queue_metrics: queue_metrics.clone(),
                     recovery: recovery.clone(),
@@ -45,6 +48,7 @@ pub(super) fn new_ffi_app_inner(data_dir: String) -> Arc<FfiApp> {
                 Ok(worker) => core_worker = Some(worker),
                 Err(error) => {
                     set_shared_db(&shared_db, None);
+                    set_runtime_handle(&runtime_handle, None);
                     publish_core_failure_state(
                         &shared_state,
                         &update_tx_for_error,
@@ -67,6 +71,7 @@ pub(super) fn new_ffi_app_inner(data_dir: String) -> Arc<FfiApp> {
         listening: AtomicBool::new(false),
         shared_state,
         shared_db,
+        runtime_handle,
         shared_user_profiles,
         core_worker: Mutex::new(core_worker),
         core_stopped,
@@ -94,6 +99,7 @@ pub(super) fn ffi_app_failure(message: String) -> Arc<FfiApp> {
         listening: AtomicBool::new(false),
         shared_state,
         shared_db: Arc::new(RwLock::new(None)),
+        runtime_handle: Arc::new(RwLock::new(None)),
         shared_user_profiles: Default::default(),
         core_worker: Mutex::new(None),
         core_stopped,

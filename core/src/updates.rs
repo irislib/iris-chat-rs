@@ -1,6 +1,6 @@
 use crate::actions::AppAction;
 use crate::state::{AppState, MutualGroupsSnapshot, PeerProfileDebugSnapshot};
-use crate::DesktopNearbySnapshot;
+use crate::{DesktopNearbySnapshot, NearbyLanAdvertisement};
 use flume::Sender;
 use nostr_sdk::prelude::{Event, RelayStatus};
 
@@ -43,6 +43,9 @@ pub enum AppUpdate {
         bluetooth_peer_ids: Vec<String>,
         lan_peer_ids: Vec<String>,
     },
+    NearbyLanAdvertisementChanged {
+        advertisement: Option<NearbyLanAdvertisement>,
+    },
 }
 
 pub(crate) fn enqueue_update_for_delivery(
@@ -55,7 +58,8 @@ pub(crate) fn enqueue_update_for_delivery(
         full @ AppUpdate::FullState(_) => *latest_full_state = Some(full),
         nearby @ (AppUpdate::CallMedia { .. }
         | AppUpdate::NearbyPublishedEvent { .. }
-        | AppUpdate::NearbyPeersChanged { .. }) => after_full_state.push(nearby),
+        | AppUpdate::NearbyPeersChanged { .. }
+        | AppUpdate::NearbyLanAdvertisementChanged { .. }) => after_full_state.push(nearby),
         other => before_full_state.push(other),
     }
 }
@@ -99,6 +103,18 @@ pub(crate) enum CoreMsg {
         active: bool,
         reply_tx: Sender<bool>,
     },
+    SetNativeLanDiscoveryActive {
+        active: bool,
+    },
+    ReportNearbyLanPeer {
+        npub: String,
+        addresses: Vec<String>,
+    },
+    RemoveNearbyLanPeer {
+        npub: String,
+    },
+    NearbyLanAdvertisement(Sender<Option<NearbyLanAdvertisement>>),
+    NearbySnapshot(Sender<DesktopNearbySnapshot>),
     PrepareForSuspend(Sender<()>),
     /// Snapshot of core-internal perf counters (debug-snapshot
     /// rebuild count etc.) — read by `FfiApp::core_perf_counters()`

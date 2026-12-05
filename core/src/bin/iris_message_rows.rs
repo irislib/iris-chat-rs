@@ -7,6 +7,189 @@ use serde_json::{json, Value};
 
 use super::{print_stream_envelope, read_account_bundle};
 
+pub(crate) struct MessageRowWatcher {
+    conn: Option<Connection>,
+    last_rowid: i64,
+    last_checked_rev: u64,
+    chat: Option<String>,
+    owner: String,
+    seen: HashSet<String>,
+}
+
+impl MessageRowWatcher {
+    pub(crate) fn open(
+        data_dir: &Path,
+        chat: Option<String>,
+        owner: String,
+        initial_rev: u64,
+    ) -> Result<Self> {
+        let conn = open_readonly_db_validated(data_dir, &owner)?;
+        let (seen, last_rowid) = load_initial_keys_and_rowid(&conn, chat.as_deref())?;
+        Ok(Self {
+            conn: Some(conn),
+            last_rowid,
+            last_checked_rev: initial_rev,
+            chat,
+            owner,
+            seen,
+        })
+    }
+
+    /// Reads only newly inserted message rows when `current_rev` advances.
+    /// Zero disk I/O and zero SQLite queries while `current_rev` is unchanged.
+    pub(crate) fn poll(&mut self, data_dir: &Path, current_rev: u64) -> Result<Vec<Value>> {
+        if current_rev == self.last_checked_rev {
+            return Ok(Vec::new());
+        }
+        self.last_checked_rev = current_rev;
+        if self.conn.is_none() {
+            self.conn = Some(open_readonly_db_validated(data_dir, &self.owner)?);
+        }
+        let conn = self.conn.as_ref().expect("watcher connection");
+        match query_messages_after_rowid(conn, self.chat.as_deref(), self.last_rowid) {
+            Ok((rows, max_rowid)) => {
+                self.last_rowid = self.last_rowid.max(max_rowid);
+                let mut unseen = Vec::new();
+                for message in rows {
+                    let key = format!(
+                        "{}\0{}",
+                        message["chat_id"].as_str().unwrap_or_default(),
+                        message["id"].as_str().unwrap_or_default()
+                    );
+                    if self.seen.insert(key) {
+                        unseen.push(message);
+                    }
+                }
+                Ok(unseen)
+            }
+            Err(_) => {
+                // Database may have been reset or replaced; reopen once.
+                self.conn = None;
+                let conn = open_readonly_db_validated(data_dir, &self.owner)?;
+                let (rows, max_rowid) = query_messages_after_rowid(&conn, self.chat.as_deref(), 0)?;
+                self.last_rowid = max_rowid;
+                self.conn = Some(conn);
+                let mut unseen = Vec::new();
+                for message in rows {
+                    let key = format!(
+                        "{}\0{}",
+                        message["chat_id"].as_str().unwrap_or_default(),
+                        message["id"].as_str().unwrap_or_default()
+                    );
+                    if self.seen.insert(key) {
+                        unseen.push(message);
+                    }
+                }
+                Ok(unseen)
+            }
+        }
+    }
+}
+
+fn open_readonly_db_validated(data_dir: &Path, owner: &str) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        data_dir.join("core.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .context("Open Iris chat database")?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    iris_chat_core::validate_account_storage(&conn, owner)?;
+    Ok(conn)
+}
+
+fn load_initial_keys_and_rowid(
+    conn: &Connection,
+    chat: Option<&str>,
+) -> Result<(HashSet<String>, i64)> {
+    let mut seen = HashSet::new();
+    let mut max_rowid = 0_i64;
+    match chat {
+        Some(chat_id) => {
+            let mut stmt =
+                conn.prepare("SELECT rowid, chat_id, id FROM messages WHERE chat_id = ?1")?;
+            let rows = stmt.query_map([chat_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    format!("{}\0{}", row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                ))
+            })?;
+            for row in rows {
+                let (rowid, key) = row?;
+                max_rowid = max_rowid.max(rowid);
+                seen.insert(key);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare("SELECT rowid, chat_id, id FROM messages")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    format!("{}\0{}", row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                ))
+            })?;
+            for row in rows {
+                let (rowid, key) = row?;
+                max_rowid = max_rowid.max(rowid);
+                seen.insert(key);
+            }
+        }
+    }
+    Ok((seen, max_rowid))
+}
+
+fn query_messages_after_rowid(
+    conn: &Connection,
+    chat: Option<&str>,
+    after_rowid: i64,
+) -> Result<(Vec<Value>, i64)> {
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, Value)> {
+        Ok((
+            row.get::<_, i64>(0)?,
+            json!({
+                "chat_id": row.get::<_, String>(1)?,
+                "id": row.get::<_, String>(2)?,
+                "body": row.get::<_, String>(3)?,
+                "is_outgoing": row.get::<_, i64>(4)? != 0,
+                "created_at_secs": row.get::<_, i64>(5)?,
+                "delivery": row.get::<_, String>(6)?,
+            }),
+        ))
+    };
+    let mut messages = Vec::new();
+    let mut max_rowid = after_rowid;
+    match chat {
+        Some(chat_id) => {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, chat_id, id, body, is_outgoing, created_at_secs, delivery
+                 FROM messages
+                 WHERE chat_id = ?1 AND rowid > ?2
+                 ORDER BY created_at_secs ASC, id ASC",
+            )?;
+            let rows = stmt.query_map((chat_id, after_rowid), map_row)?;
+            for row in rows {
+                let (rowid, value) = row?;
+                max_rowid = max_rowid.max(rowid);
+                messages.push(value);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, chat_id, id, body, is_outgoing, created_at_secs, delivery
+                 FROM messages
+                 WHERE rowid > ?1
+                 ORDER BY created_at_secs ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([after_rowid], map_row)?;
+            for row in rows {
+                let (rowid, value) = row?;
+                max_rowid = max_rowid.max(rowid);
+                messages.push(value);
+            }
+        }
+    }
+    Ok((messages, max_rowid))
+}
+
 pub(crate) fn latest_message_keys(
     data_dir: &Path,
     chat: Option<&str>,

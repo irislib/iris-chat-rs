@@ -668,8 +668,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
                 }
                 break;
 
-            case AppUpdate.NearbyPublishedEvent nearby:
-                _ = Task.Run(() => PublishNearbySafely(nearby));
+            case AppUpdate.NearbyPublishedEvent:
+                break;
+            case AppUpdate.NearbyLanAdvertisementChanged:
                 break;
             case AppUpdate.NearbyPeersChanged nearby:
                 ApplyNearbySnapshot(nearby.snapshot);
@@ -957,26 +958,6 @@ public sealed partial class AppManager : INotifyPropertyChanged
         {
             LogFfiFailure("desktop_nearby.stop", error);
             if (showToastOnFailure) ShowToast(DispatchFailureToast);
-            return false;
-        }
-    }
-
-    private bool PublishNearbySafely(AppUpdate.NearbyPublishedEvent nearby)
-    {
-        if (_nearby is null) return false;
-        try
-        {
-            _nearby.Publish(
-                nearby.eventId,
-                nearby.kind,
-                nearby.createdAtSecs,
-                nearby.eventJson
-            );
-            return true;
-        }
-        catch (Exception error)
-        {
-            LogFfiFailure("desktop_nearby.publish", error);
             return false;
         }
     }

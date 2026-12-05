@@ -250,6 +250,7 @@ fn update_source_uses_secure_hashtree(
 
 fn run_secure_update(request: &UpdateRequest) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .context("failed to start update runtime")?;

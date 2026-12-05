@@ -584,10 +584,10 @@ impl AppCore {
         self.pending_private_invite_cleanup_retry = false;
         self.protocol_engine = None;
         if let Some(existing) = self.logged_in.take() {
-            let client = existing.client;
             self.runtime.spawn(async move {
-                client.unsubscribe_all().await;
-                let _ = client.shutdown().await;
+                existing.client.unsubscribe_all().await;
+                let _ = existing.client.shutdown().await;
+                drop(existing);
             });
         }
 
@@ -803,6 +803,7 @@ impl AppCore {
             // The outer restore action may emit an error snapshot. Do not let
             // that snapshot advertise an account whose projections did not save.
             // Durable heads and the protocol delivery journal remain for retry.
+            let _guard = self.runtime.enter();
             self.logged_in = None;
             return Err(error);
         }

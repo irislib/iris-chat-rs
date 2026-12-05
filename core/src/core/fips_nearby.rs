@@ -27,6 +27,60 @@ pub(crate) struct RecentNearbyPeer {
     pub(super) bluetooth: bool,
 }
 
+pub(crate) const NATIVE_LAN_MAX_PEERS: usize = 64;
+const NATIVE_LAN_MAX_ADDRS_PER_PEER: usize = 4;
+const NATIVE_LAN_PROTOCOL_VERSION: u8 = 1;
+
+/// A peer currently advertised on the local LAN through the OS DNS-SD daemon
+/// (`_fips._udp.`). Unauthenticated on its own: never displayed in Nearby
+/// until FIPS completes a Noise IK handshake against its identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeLanPeer {
+    pub(crate) npub: String,
+    pub(crate) pubkey_hex: String,
+    pub(crate) addresses: Vec<std::net::SocketAddr>,
+    pub(crate) last_seen: Instant,
+}
+
+pub(crate) fn merge_native_lan_peers(
+    peers: &mut Vec<fips_core::config::PeerConfig>,
+    native_lan_peers: &BTreeMap<String, NativeLanPeer>,
+    bound_udp_listen_addrs: &[std::net::SocketAddr],
+) {
+    let allow_v4 = bound_udp_listen_addrs.is_empty()
+        || bound_udp_listen_addrs.iter().any(|addr| addr.is_ipv4());
+    let allow_v6 = bound_udp_listen_addrs.is_empty()
+        || bound_udp_listen_addrs.iter().any(|addr| addr.is_ipv6());
+    for sighted in native_lan_peers.values() {
+        let filtered_addrs: Vec<fips_core::config::PeerAddress> = sighted
+            .addresses
+            .iter()
+            .filter(|addr| (addr.is_ipv4() && allow_v4) || (addr.is_ipv6() && allow_v6))
+            .map(|addr| fips_core::config::PeerAddress::new("udp", addr.to_string()).learned())
+            .collect();
+        if filtered_addrs.is_empty() {
+            continue;
+        }
+        if let Some(existing) = peers.iter_mut().find(|peer| peer.npub == sighted.npub) {
+            for addr in filtered_addrs {
+                if !existing
+                    .addresses
+                    .iter()
+                    .any(|current| current.transport == addr.transport && current.addr == addr.addr)
+                {
+                    existing.addresses.push(addr);
+                }
+            }
+        } else {
+            peers.push(fips_core::config::PeerConfig {
+                npub: sighted.npub.clone(),
+                addresses: filtered_addrs,
+                ..fips_core::config::PeerConfig::default()
+            });
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HostBleOwnership(Arc<std::sync::atomic::AtomicBool>);
 
@@ -418,6 +472,7 @@ impl AppCore {
                 entry.event_id == event_id && entry.recipient_targets == recipient_targets
             });
             outbox.insert_for_targets(event_id.clone(), payload.clone(), recipient_targets.clone());
+            runtime.nearby_wake.notify_one();
             new_demand
         } else {
             false
@@ -585,6 +640,181 @@ impl AppCore {
         if let Ok(mut payloads) = runtime.nearby_bootstrap_payloads.write() {
             *payloads = self.local_fips_nearby_bootstrap_payloads();
         }
+        runtime.nearby_wake.notify_one();
+    }
+
+    pub(super) fn set_native_lan_discovery_active(&mut self, active: bool) {
+        if self.native_lan_discovery_active == active {
+            return;
+        }
+        self.native_lan_discovery_active = active;
+        if !active {
+            self.clear_native_lan_peers();
+        }
+        self.reconcile_device_sync();
+        self.sync_nearby_lan_advertisement();
+    }
+
+    pub(super) fn clear_native_lan_peers(&mut self) {
+        let had_peers = self
+            .native_lan_peers
+            .write()
+            .map(|mut peers| {
+                let non_empty = !peers.is_empty();
+                peers.clear();
+                non_empty
+            })
+            .unwrap_or(false);
+        if had_peers {
+            self.push_native_lan_peers_to_endpoint(None);
+        }
+    }
+
+    pub(super) fn report_nearby_lan_peer(&mut self, npub: &str, raw_addresses: Vec<String>) {
+        if !self.nearby_transport_enabled(false) {
+            return;
+        }
+        let Ok(identity) = FipsPeerIdentity::from_npub(npub.trim()) else {
+            return;
+        };
+        let pubkey_hex = identity.pubkey_hex().to_ascii_lowercase();
+        let canonical_npub = identity.npub();
+        if self
+            .logged_in
+            .as_ref()
+            .is_some_and(|login| login.device_keys.public_key().to_hex().eq_ignore_ascii_case(&pubkey_hex))
+        {
+            return;
+        }
+        let mut parsed: Vec<std::net::SocketAddr> = raw_addresses
+            .into_iter()
+            .filter_map(|raw| raw.trim().parse::<std::net::SocketAddr>().ok())
+            .filter(|addr| addr.port() != 0 && crate::local_interfaces::is_local_ip(addr.ip()))
+            .collect();
+        parsed.sort_by_key(|addr| native_lan_addr_rank(*addr));
+        parsed.dedup();
+        parsed.truncate(NATIVE_LAN_MAX_ADDRS_PER_PEER);
+        if parsed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let changed = self
+            .native_lan_peers
+            .write()
+            .map(|mut peers| {
+                if !peers.contains_key(&pubkey_hex) && peers.len() >= NATIVE_LAN_MAX_PEERS {
+                    if let Some(oldest) = peers
+                        .iter()
+                        .min_by_key(|(_, peer)| peer.last_seen)
+                        .map(|(key, _)| key.clone())
+                    {
+                        peers.remove(&oldest);
+                    }
+                }
+                let changed = peers
+                    .get(&pubkey_hex)
+                    .is_none_or(|existing| existing.addresses != parsed);
+                peers.insert(
+                    pubkey_hex.clone(),
+                    NativeLanPeer {
+                        npub: canonical_npub,
+                        pubkey_hex: pubkey_hex.clone(),
+                        addresses: parsed,
+                        last_seen: now,
+                    },
+                );
+                changed
+            })
+            .unwrap_or(false);
+        if !changed {
+            return;
+        }
+        let connected_non_local = self.fips_nearby_links.iter().any(|link| {
+            link.device_pubkey_hex.eq_ignore_ascii_case(&pubkey_hex) && !link.is_local_nearby()
+        });
+        self.push_native_lan_peers_to_endpoint(Some(identity));
+        if connected_non_local {
+            self.emit_fips_nearby_peers();
+        }
+    }
+
+    pub(super) fn remove_nearby_lan_peer(&mut self, npub: &str) {
+        let Ok(identity) = FipsPeerIdentity::from_npub(npub.trim()) else {
+            return;
+        };
+        let pubkey_hex = identity.pubkey_hex().to_ascii_lowercase();
+        let removed = self
+            .native_lan_peers
+            .write()
+            .map(|mut peers| peers.remove(&pubkey_hex).is_some())
+            .unwrap_or(false);
+        if !removed {
+            return;
+        }
+        self.push_native_lan_peers_to_endpoint(None);
+        if self
+            .fips_nearby_links
+            .iter()
+            .any(|link| link.device_pubkey_hex.eq_ignore_ascii_case(&pubkey_hex))
+        {
+            self.emit_fips_nearby_peers();
+        }
+    }
+
+    fn push_native_lan_peers_to_endpoint(&self, refresh_target: Option<FipsPeerIdentity>) {
+        let Some(runtime) = self.device_sync.as_ref() else {
+            return;
+        };
+        if !runtime.nearby_ip_enabled {
+            return;
+        }
+        let mut peer_config = runtime.base_peer_config.clone();
+        runtime.merge_recent_peers_into(&mut peer_config);
+        if let Ok(native_peers) = self.native_lan_peers.read() {
+            merge_native_lan_peers(&mut peer_config, &native_peers, &runtime.bound_udp_listen_addrs);
+        }
+        let endpoint = runtime.endpoint.clone();
+        let wake = runtime.nearby_wake.clone();
+        self.runtime.spawn(async move {
+            let _ = endpoint.update_peers(peer_config).await;
+            if let Some(identity) = refresh_target {
+                let _ = endpoint.refresh_peer_paths(vec![identity]).await;
+            }
+            wake.notify_one();
+        });
+    }
+
+    pub(super) fn current_nearby_lan_advertisement(&self) -> Option<crate::NearbyLanAdvertisement> {
+        if !self.nearby_transport_enabled(false) {
+            return None;
+        }
+        let runtime = self.device_sync.as_ref()?;
+        if !runtime.nearby_ip_enabled {
+            return None;
+        }
+        let udp_port = runtime
+            .bound_udp_listen_addrs
+            .iter()
+            .find(|addr| addr.is_ipv4() && addr.port() != 0)
+            .or_else(|| runtime.bound_udp_listen_addrs.iter().find(|addr| addr.port() != 0))
+            .map(|addr| addr.port())?;
+        Some(crate::NearbyLanAdvertisement {
+            npub: runtime.local_npub.clone(),
+            scope: runtime.lan_scope.clone(),
+            udp_port,
+            protocol_version: NATIVE_LAN_PROTOCOL_VERSION,
+        })
+    }
+
+    pub(super) fn sync_nearby_lan_advertisement(&mut self) {
+        let advertisement = self.current_nearby_lan_advertisement();
+        if self.last_emitted_lan_advert == advertisement {
+            return;
+        }
+        self.last_emitted_lan_advert = advertisement.clone();
+        let _ = self
+            .update_tx
+            .send(AppUpdate::NearbyLanAdvertisementChanged { advertisement });
     }
 
     pub(super) fn handle_fips_nearby_packet(
@@ -709,34 +939,38 @@ impl AppCore {
         // to a LAN link that then drops. Live links still win in the snapshot.
         let live: BTreeSet<_> = links
             .iter()
-            .filter(|link| link.is_local_nearby())
+            .filter(|link| self.is_local_nearby_link(link))
             .map(|link| (link.device_pubkey_hex.as_str(), link.is_bluetooth()))
             .collect();
-        self.recent_nearby_peers.retain(|id, held| {
-            held.expires > now && !live.contains(&(id.as_str(), held.bluetooth))
+        self.recent_nearby_peers.retain(|(id, bluetooth), held| {
+            held.expires > now && !live.contains(&(id.as_str(), *bluetooth))
         });
         let deadline = now + NEARBY_PRESENCE_HOLD;
-        let mut lost_peers = false;
-        for link in self
+        let lost: Vec<(String, bool)> = self
             .fips_nearby_links
             .iter()
-            .filter(|link| link.is_local_nearby())
-        {
-            let bluetooth = link.is_bluetooth();
-            if live.contains(&(link.device_pubkey_hex.as_str(), bluetooth))
-                || !self.nearby_transport_enabled(bluetooth)
-            {
-                continue;
-            }
+            .filter(|link| self.is_local_nearby_link(link))
+            .filter_map(|link| {
+                let bluetooth = link.is_bluetooth();
+                if live.contains(&(link.device_pubkey_hex.as_str(), bluetooth))
+                    || !self.nearby_transport_enabled(bluetooth)
+                {
+                    None
+                } else {
+                    Some((link.device_pubkey_hex.clone(), bluetooth))
+                }
+            })
+            .collect();
+        let lost_peers = !lost.is_empty();
+        for (device_pubkey_hex, bluetooth) in lost {
             self.recent_nearby_peers.insert(
-                link.device_pubkey_hex.clone(),
+                (device_pubkey_hex, bluetooth),
                 RecentNearbyPeer {
                     expires: deadline,
                     last_seen_secs: last_seen,
                     bluetooth,
                 },
             );
-            lost_peers = true;
         }
         if lost_peers {
             let sender = self.core_sender.clone();
@@ -801,7 +1035,22 @@ impl AppCore {
         }
     }
 
-    pub(super) fn emit_fips_nearby_peers(&self) {
+    pub(super) fn is_local_nearby_link(&self, link: &crate::updates::FipsNearbyLinkSnapshot) -> bool {
+        if link.is_local_nearby() {
+            return true;
+        }
+        // An authenticated FIPS peer that is simultaneously sighted on the
+        // local LAN via native OS DNS-SD remains nearby even if FIPS
+        // temporarily re-pathed it onto WebRTC or router hairpin NAT.
+        self.nearby_transport_enabled(false)
+            && self
+                .native_lan_peers
+                .read()
+                .map(|peers| peers.contains_key(&link.device_pubkey_hex.to_ascii_lowercase()))
+                .unwrap_or(false)
+    }
+
+    pub(super) fn build_nearby_snapshot(&self) -> (DesktopNearbySnapshot, Vec<String>, Vec<String>) {
         let now = unix_now().get();
         let local_device = self
             .logged_in
@@ -813,75 +1062,87 @@ impl AppCore {
             .and_then(|login| self.app_keys.get(&login.owner_pubkey.to_hex()));
         let mut bluetooth_peer_ids = Vec::new();
         let mut lan_peer_ids = Vec::new();
-        let live = self
+        let live: Vec<_> = self
             .fips_nearby_links
             .iter()
-            .filter(|link| link.is_local_nearby())
-            .map(|link| (&link.device_pubkey_hex, link.is_bluetooth(), now));
+            .filter(|link| self.is_local_nearby_link(link))
+            .map(|link| (link.device_pubkey_hex.as_str(), link.is_bluetooth(), now))
+            .collect();
         let clock = Instant::now();
         // Prefer a live local link to a remembered sighting of the same device.
-        let live_ids: BTreeSet<_> = if self.recent_nearby_peers.is_empty() {
+        let live_ids: BTreeSet<&str> = if self.recent_nearby_peers.is_empty() {
             BTreeSet::new()
         } else {
-            live.clone().map(|(id, _, _)| id).collect()
+            live.iter().map(|(id, _, _)| *id).collect()
         };
         let recent = self
             .recent_nearby_peers
             .iter()
-            .filter(|(id, held)| held.expires > clock && !live_ids.contains(id))
-            .map(|(id, held)| (id, held.bluetooth, held.last_seen_secs));
-        let peers = live
-            .chain(recent)
-            .filter_map(|(id, bluetooth, last_seen_secs)| {
-                if local_device
-                    .as_ref()
-                    .is_some_and(|device| device.eq_ignore_ascii_case(id))
-                    || own_devices.is_some_and(|keys| {
-                        keys.devices
-                            .iter()
-                            .any(|device| device.identity_pubkey_hex.eq_ignore_ascii_case(id))
-                    })
-                {
-                    // Keep our device links for sync, but don't present them as other people.
-                    return None;
-                }
-                if bluetooth {
-                    bluetooth_peer_ids.push(id.clone());
-                } else {
-                    lan_peer_ids.push(id.clone());
-                }
-                let owner_pubkey_hex = self.app_keys.iter().find_map(|(owner, app_keys)| {
-                    app_keys
-                        .devices
+            .filter(|((id, _), held)| held.expires > clock && !live_ids.contains(id.as_str()))
+            .map(|((id, _), held)| (id.as_str(), held.bluetooth, held.last_seen_secs));
+        let mut seen_peer_ids = BTreeSet::new();
+        let mut peers = Vec::new();
+        for (id, bluetooth, last_seen_secs) in live.into_iter().chain(recent) {
+            if local_device
+                .as_ref()
+                .is_some_and(|device| device.eq_ignore_ascii_case(id))
+                || own_devices.is_some_and(|keys| {
+                    keys.devices
                         .iter()
                         .any(|device| device.identity_pubkey_hex.eq_ignore_ascii_case(id))
-                        .then(|| owner.clone())
-                });
-                let name = owner_pubkey_hex
-                    .as_deref()
-                    .map(|owner| self.owner_display_label(owner))
-                    .unwrap_or_else(|| "Nearby user".to_string());
-                let picture_url = owner_pubkey_hex
-                    .as_deref()
-                    .and_then(|owner| self.owner_picture_url(owner));
-                Some(DesktopNearbyPeerSnapshot {
-                    id: id.clone(),
-                    name,
-                    owner_pubkey_hex,
-                    picture_url,
-                    profile_event_id: None,
-                    last_seen_secs,
                 })
-            })
-            .collect::<Vec<_>>();
+            {
+                // Keep our device links for sync, but don't present them as other people.
+                continue;
+            }
+            let id_owned = id.to_string();
+            if bluetooth {
+                if !bluetooth_peer_ids.contains(&id_owned) {
+                    bluetooth_peer_ids.push(id_owned.clone());
+                }
+            } else if !lan_peer_ids.contains(&id_owned) {
+                lan_peer_ids.push(id_owned.clone());
+            }
+            if !seen_peer_ids.insert(id_owned.clone()) {
+                continue;
+            }
+            let owner_pubkey_hex = self.app_keys.iter().find_map(|(owner, app_keys)| {
+                app_keys
+                    .devices
+                    .iter()
+                    .any(|device| device.identity_pubkey_hex.eq_ignore_ascii_case(id))
+                    .then(|| owner.clone())
+            });
+            let name = owner_pubkey_hex
+                .as_deref()
+                .map(|owner| self.owner_display_label(owner))
+                .unwrap_or_else(|| "Nearby user".to_string());
+            let picture_url = owner_pubkey_hex
+                .as_deref()
+                .and_then(|owner| self.owner_picture_url(owner));
+            peers.push(DesktopNearbyPeerSnapshot {
+                id: id_owned,
+                name,
+                owner_pubkey_hex,
+                picture_url,
+                profile_event_id: None,
+                last_seen_secs,
+            });
+        }
         let visible = self.preferences.nearby_enabled
             && (self.preferences.nearby_bluetooth_enabled || self.preferences.nearby_lan_enabled);
+        let snapshot = DesktopNearbySnapshot {
+            visible,
+            status: if visible { "Visible" } else { "Off" }.to_string(),
+            peers,
+        };
+        (snapshot, bluetooth_peer_ids, lan_peer_ids)
+    }
+
+    pub(super) fn emit_fips_nearby_peers(&self) {
+        let (snapshot, bluetooth_peer_ids, lan_peer_ids) = self.build_nearby_snapshot();
         let _ = self.update_tx.send(AppUpdate::NearbyPeersChanged {
-            snapshot: DesktopNearbySnapshot {
-                visible,
-                status: if visible { "Visible" } else { "Off" }.to_string(),
-                peers,
-            },
+            snapshot,
             bluetooth_peer_ids,
             lan_peer_ids,
         });
@@ -922,14 +1183,22 @@ fn configured_fips_nearby_peers<'a>(
         .collect()
 }
 
-fn is_local_udp_address(address: Option<&str>) -> bool {
+fn native_lan_addr_rank(addr: std::net::SocketAddr) -> u8 {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_private() => 0,
+        std::net::IpAddr::V4(v4) if v4.is_link_local() => 1,
+        std::net::IpAddr::V4(_) => 2,
+        std::net::IpAddr::V6(v6) if v6.is_unique_local() => 3,
+        std::net::IpAddr::V6(v6) if v6.is_unicast_link_local() => 5,
+        std::net::IpAddr::V6(_) => 4,
+    }
+}
+
+pub(crate) fn is_local_udp_address(address: Option<&str>) -> bool {
     let Some(address) = address.and_then(|value| value.parse::<std::net::SocketAddr>().ok()) else {
         return false;
     };
-    match address.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-        std::net::IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.is_unique_local(),
-    }
+    crate::local_interfaces::is_local_ip(address.ip())
 }
 
 #[cfg(test)]

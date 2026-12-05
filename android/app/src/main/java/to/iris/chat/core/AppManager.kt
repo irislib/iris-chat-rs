@@ -377,6 +377,7 @@ class AppManager(
         mutableAppForegrounded.value = true
         mutableForegroundedAtSecs.value = currentTimeSeconds()
         recordUserActivity()
+        rust.setBackgroundMode(false)
         selfUpdateManager.startAutomaticChecks()
         dispatchToRust(AppAction.AppForegrounded, showsToastOnFailure = false)
     }
@@ -384,6 +385,8 @@ class AppManager(
     fun appBackgrounded() {
         appInForeground = false
         mutableAppForegrounded.value = false
+        rust.setBackgroundMode(true)
+        AccountImageSession.trimMemory()
         selfUpdateManager.stopAutomaticChecks()
         dispatchToRust(AppAction.AppBackgrounded, showsToastOnFailure = false)
         suspendBackgroundNetworkIfIdle()
@@ -1118,6 +1121,9 @@ class AppManager(
                     update.lanPeerIds,
                 )
             }
+            is AppUpdate.NearbyLanAdvertisementChanged -> {
+                rust.updateNearbyLanAdvertisement(update.advertisement)
+            }
             is AppUpdate.FullState -> {
                 // Rust owns authoritative state. The shell only accepts the newest full snapshot.
                 if (update.v1.rev <= lastRevApplied) {
@@ -1404,6 +1410,7 @@ class AppManager(
     private fun bindRust(client: RustAppClient): AppState {
         rust = client
         rustGeneration += 1
+        client.setBackgroundMode(!appInForeground)
         val generation = rustGeneration
         val initial = client.state()
         lastRevApplied = initial.rev
@@ -1773,7 +1780,7 @@ class AppManager(
             nearbyLanEnabled = snapshot.preferences.nearbyLanEnabled,
         )
         mutableState.value = snapshot
-        if (snapshot.account != null) readNotificationCleanup.schedule {
+        if (snapshot.account != null && googlePushAvailable) readNotificationCleanup.schedule {
             (cachedAccountBundle ?: loadPersistedBundle())?.let { bundle ->
                 to.iris.chat.push.MobilePushNotifier.dismissRead(appContext, rustDataDir, bundle.ownerPubkeyHex, bundle.deviceNsec)
             }

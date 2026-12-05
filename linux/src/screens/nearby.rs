@@ -1,7 +1,10 @@
-use std::{cmp::Ordering, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    rc::Rc,
+};
 
 use adw::prelude::*;
-use gtk::glib;
 use iris_chat_core::{AppAction, ChatKind, DesktopNearbyPeerSnapshot, DesktopNearbySnapshot};
 
 use crate::app_manager::AppManager;
@@ -21,13 +24,17 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
     content.set_margin_end(18);
 
     let prefs = manager.current_state().preferences;
+    let syncing = Rc::new(Cell::new(false));
 
     let master = adw::SwitchRow::builder().title("Nearby").build();
     master.set_active(prefs.nearby_enabled);
     {
         let manager = manager.clone();
+        let syncing = syncing.clone();
         master.connect_active_notify(move |row| {
-            manager.set_nearby_enabled(row.is_active());
+            if !syncing.get() {
+                manager.set_nearby_enabled(row.is_active());
+            }
         });
     }
     content.append(&master);
@@ -37,11 +44,28 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
     lan.set_sensitive(prefs.nearby_enabled);
     {
         let manager = manager.clone();
+        let syncing = syncing.clone();
         lan.connect_active_notify(move |row| {
-            manager.set_nearby_lan_enabled(row.is_active());
+            if !syncing.get() {
+                manager.set_nearby_lan_enabled(row.is_active());
+            }
         });
     }
     content.append(&lan);
+
+    let bluetooth = adw::SwitchRow::builder().title("Bluetooth").build();
+    bluetooth.set_active(prefs.nearby_bluetooth_enabled);
+    bluetooth.set_sensitive(prefs.nearby_enabled);
+    {
+        let manager = manager.clone();
+        let syncing = syncing.clone();
+        bluetooth.connect_active_notify(move |row| {
+            if !syncing.get() {
+                manager.set_nearby_bluetooth_enabled(row.is_active());
+            }
+        });
+    }
+    content.append(&bluetooth);
 
     // Mirrors the Wi-Fi row so Mailbag reads as another transport-
     // layer thing the user can pause without losing the bag's
@@ -58,10 +82,13 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
     mailbag.set_sensitive(prefs.nearby_enabled);
     {
         let manager = manager.clone();
+        let syncing = syncing.clone();
         mailbag.connect_active_notify(move |row| {
-            manager.dispatch(AppAction::SetNearbyMailbagEnabled {
-                enabled: row.is_active(),
-            });
+            if !syncing.get() {
+                manager.dispatch(AppAction::SetNearbyMailbagEnabled {
+                    enabled: row.is_active(),
+                });
+            }
         });
     }
     content.append(&mailbag);
@@ -76,35 +103,57 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
     list.add_css_class("boxed-list");
     content.append(&list);
 
-    let mut rendered = None;
-    update_list(&list, &status, &manager, &mut rendered);
+    let rendered = Rc::new(RefCell::new(None));
+    update_list(&list, &status, &manager, &mut rendered.borrow_mut());
 
+    let closed = Rc::new(Cell::new(false));
+    {
+        let closed = closed.clone();
+        dialog.connect_closed(move |_| {
+            closed.set(true);
+        });
+    }
     let list_for_updates = list.downgrade();
     let status_for_updates = status.downgrade();
+    let master_for_updates = master.downgrade();
     let lan_for_updates = lan.downgrade();
+    let bluetooth_for_updates = bluetooth.downgrade();
     let mailbag_for_updates = mailbag.downgrade();
     let manager_for_updates = manager.clone();
-    glib::timeout_add_seconds_local(1, move || {
-        // Stop once the dialog is gone.
-        let (Some(list), Some(status), Some(lan), Some(mailbag)) = (
+    manager.subscribe_nearby_changes(move || {
+        if closed.get() {
+            return false;
+        }
+        let (Some(list), Some(status), Some(master), Some(lan), Some(bluetooth), Some(mailbag)) = (
             list_for_updates.upgrade(),
             status_for_updates.upgrade(),
+            master_for_updates.upgrade(),
             lan_for_updates.upgrade(),
+            bluetooth_for_updates.upgrade(),
             mailbag_for_updates.upgrade(),
         ) else {
-            return glib::ControlFlow::Break;
+            return false;
         };
-        if list.root().is_none() {
-            return glib::ControlFlow::Break;
+        let prefs = manager_for_updates.current_state().preferences;
+        syncing.set(true);
+        if master.is_active() != prefs.nearby_enabled {
+            master.set_active(prefs.nearby_enabled);
         }
-        let nearby_enabled = manager_for_updates
-            .current_state()
-            .preferences
-            .nearby_enabled;
-        lan.set_sensitive(nearby_enabled);
-        mailbag.set_sensitive(nearby_enabled);
-        update_list(&list, &status, &manager_for_updates, &mut rendered);
-        glib::ControlFlow::Continue
+        if lan.is_active() != prefs.nearby_lan_enabled {
+            lan.set_active(prefs.nearby_lan_enabled);
+        }
+        if bluetooth.is_active() != prefs.nearby_bluetooth_enabled {
+            bluetooth.set_active(prefs.nearby_bluetooth_enabled);
+        }
+        if mailbag.is_active() != prefs.nearby_mailbag_enabled {
+            mailbag.set_active(prefs.nearby_mailbag_enabled);
+        }
+        syncing.set(false);
+        lan.set_sensitive(prefs.nearby_enabled);
+        bluetooth.set_sensitive(prefs.nearby_enabled);
+        mailbag.set_sensitive(prefs.nearby_enabled);
+        update_list(&list, &status, &manager_for_updates, &mut rendered.borrow_mut());
+        true
     });
 
     // Scroll when many people are nearby; otherwise keep the natural height.
@@ -221,10 +270,22 @@ fn is_wifi_blocking_status(status: &str) -> bool {
 
 fn peer_row(peer: &DesktopNearbyPeerSnapshot, manager: &Rc<AppManager>) -> adw::ActionRow {
     let title = nearby_peer_resolved_name(peer, manager, "Nearby user");
-    let row = adw::ActionRow::builder()
+    let subtitle = match (
+        manager.nearby_peer_is_bluetooth(&peer.id),
+        manager.nearby_peer_is_lan(&peer.id),
+    ) {
+        (true, true) => Some("Bluetooth · Wi-Fi"),
+        (true, false) => Some("Bluetooth"),
+        (false, true) => Some("Wi-Fi"),
+        (false, false) => None,
+    };
+    let mut builder = adw::ActionRow::builder()
         .title(title.as_str())
-        .activatable(peer.owner_pubkey_hex.is_some())
-        .build();
+        .activatable(peer.owner_pubkey_hex.is_some());
+    if let Some(subtitle) = subtitle {
+        builder = builder.subtitle(subtitle);
+    }
+    let row = builder.build();
     if peer.owner_pubkey_hex.is_some() {
         row.show_pointer_cursor();
     }

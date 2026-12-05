@@ -293,10 +293,10 @@ final class IrisFipsBleRuntime: IrisFipsBleSession, @unchecked Sendable {
 
     private func pumpCommands() {
         while !isStopped {
-            guard let command = bridge.nextCommand(timeoutMs: 1_000) else {
-                // A timeout is normally one second. If Rust has closed the
-                // channel, keep this command pump from becoming a busy loop.
-                Thread.sleep(forTimeInterval: 0.05)
+            guard let command = bridge.nextCommand(timeoutMs: 30_000) else {
+                if bridge.isClosed() {
+                    break
+                }
                 continue
             }
             let platformCommand = command.platformCommand

@@ -10,8 +10,10 @@ use crate::widgets::image_cache;
 
 pub(super) fn nearby_row(manager: &Rc<AppManager>) -> gtk::Widget {
     let snapshot = manager.nearby_snapshot();
-    let nearby_enabled = manager.current_state().preferences.nearby_enabled;
-    let active = nearby_enabled && snapshot.visible;
+    let prefs = manager.current_state().preferences;
+    let nearby_enabled = prefs.nearby_enabled;
+    let active = nearby_enabled
+        && (snapshot.visible || prefs.nearby_lan_enabled || prefs.nearby_bluetooth_enabled);
     let peers = if nearby_enabled {
         snapshot.peers.as_slice()
     } else {

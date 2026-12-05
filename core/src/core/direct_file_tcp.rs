@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, RwLock},
     time::Instant,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 
 mod files;
 mod wire;
@@ -64,7 +64,7 @@ pub(crate) enum DirectFileEvent {
 }
 
 #[derive(Clone)]
-pub(crate) struct DirectFileSender(flume::Sender<Command>, Restrictions);
+pub(crate) struct DirectFileSender(flume::Sender<Command>, Restrictions, Arc<Notify>);
 type Restrictions = Arc<RwLock<HashMap<String, HashSet<String>>>>;
 enum Command {
     Offer {
@@ -95,6 +95,7 @@ impl DirectFileSender {
             .write()
             .map_err(|_| "File authorization unavailable")?
             .insert(id.into(), peers.into_iter().map(peer_hex).collect());
+        self.2.notify_one();
         Ok(())
     }
     pub fn register_offer(
@@ -197,10 +198,18 @@ pub(crate) async fn start_direct_file_tcp(
     .map_err(|error| error.to_string())?;
     let (tx, rx) = flume::bounded(32);
     let restrictions = Arc::new(RwLock::new(HashMap::new()));
+    let restrictions_changed = Arc::new(Notify::new());
     let local = endpoint.identity();
     Ok((
-        DirectFileSender(tx, restrictions.clone()),
-        tokio::spawn(run(tcp, local, rx, event_tx, restrictions)),
+        DirectFileSender(tx, restrictions.clone(), restrictions_changed.clone()),
+        tokio::spawn(run(
+            tcp,
+            local,
+            rx,
+            event_tx,
+            restrictions,
+            restrictions_changed,
+        )),
     ))
 }
 
@@ -300,27 +309,50 @@ async fn run(
     commands: flume::Receiver<Command>,
     events: flume::Sender<DirectFileEvent>,
     restrictions: Restrictions,
+    restrictions_changed: Arc<Notify>,
 ) {
     let started = Instant::now();
     let mut offers = HashMap::<String, Offer>::new();
     let mut connections = HashMap::<ConnectionId, Connection>::new();
     loop {
         let time = now(started);
-        // Socket input and commands wake this select immediately. With no
-        // application streams, only offer expiry and TCP handshake/close
-        // housekeeping need a timer; do not wake the runtime 100 times/second.
-        // Keep this within TCP's minimum retransmission interval, including
-        // half-open streams which have not reached accept() yet.
-        let poll_interval =
-            std::time::Duration::from_millis(if connections.is_empty() { 200 } else { 10 });
+        // Socket input, commands, and roster updates wake this select immediately.
+        // Sleep until the next TCP retransmit/housekeeping deadline or offer expiry
+        // instead of polling on a fixed timer when idle.
+        let offer_expiry = offers.values().map(|offer| offer.expires).min();
+        let active_tick = (!connections.is_empty()).then(|| time.saturating_add(10));
+        let deadline = tcp
+            .next_poll_at(time)
+            .into_iter()
+            .chain(offer_expiry)
+            .chain(active_tick)
+            .min();
         tokio::select! {
             command = commands.recv_async() => match command {
                 Ok(command) => handle_command(command, local, &mut tcp, &mut offers, &mut connections, &events, &restrictions, time).await,
                 Err(_) => break,
             },
-            result = tokio::time::timeout(poll_interval, tcp.receive(time)) => {
-                if matches!(result, Ok(Err(fips_tcp_endpoint::AdapterError::Closed))) { break; }
+            _ = restrictions_changed.notified() => {},
+            ready = tcp.wait_for_input() => {
+                if matches!(ready, Err(fips_tcp_endpoint::AdapterError::Closed)) {
+                    break;
+                }
+                if ready.is_ok() {
+                    if matches!(tcp.receive(now(started)).await, Err(fips_tcp_endpoint::AdapterError::Closed)) {
+                        break;
+                    }
+                }
             },
+            _ = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        at.saturating_sub(now(started)),
+                    ))
+                    .await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
         }
         let time = now(started);
         // Read fresh policy each poll; roster changes cannot sit behind data or

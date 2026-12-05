@@ -44,7 +44,7 @@ impl DeviceSyncRecentPeers {
         ))
     }
 
-    pub(super) fn merge_into(&self, peers: &mut [PeerConfig]) -> usize {
+    pub(in crate::core) fn merge_into(&self, peers: &mut [PeerConfig]) -> usize {
         self.recent.merge_into_peer_configs(peers)
     }
 

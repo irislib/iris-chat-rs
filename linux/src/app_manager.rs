@@ -28,8 +28,8 @@ use gtk::prelude::{ObjectExt, WidgetExt};
 use iris_chat_core::{
     optimistic_push_screen_stack, pending_navigation_settled, AppAction, AppReconciler, AppState,
     AppUpdate, ChatThreadSnapshot, DesktopNearbyObserver, DesktopNearbySnapshot,
-    DeviceAuthorizationState, FfiApp, FfiDesktopNearby, OutgoingAttachment, Router, Screen,
-    SearchResultSnapshot,
+    DeviceAuthorizationState, FfiApp, FfiDesktopNearby, NearbyLanAdvertisement, OutgoingAttachment,
+    Router, Screen, SearchResultSnapshot,
 };
 use serde::Serialize;
 
@@ -86,8 +86,17 @@ pub struct AppManager {
     data_dir: PathBuf,
     updates: std::rc::Rc<crate::updater::DesktopUpdates>,
     nearby: Arc<FfiDesktopNearby>,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    native_lan: RefCell<Option<iris_chat_core::linux_lan::LinuxNearbyLan>>,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    native_ble: RefCell<Option<iris_chat_core::linux_ble::LinuxFipsBleRuntime>>,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    native_ble_failed: Cell<bool>,
     nearby_update_rx: async_channel::Receiver<DesktopNearbySnapshot>,
     nearby_snapshot: RefCell<DesktopNearbySnapshot>,
+    nearby_bluetooth_peer_ids: RefCell<std::collections::HashSet<String>>,
+    nearby_lan_peer_ids: RefCell<std::collections::HashSet<String>>,
+    nearby_watchers: RefCell<Vec<Box<dyn Fn() -> bool>>>,
     nearby_avatar_badges: RefCell<Vec<(String, glib::WeakRef<gtk::Widget>)>>,
     user_profile_bindings: RefCell<Vec<crate::widgets::user_profile::Binding>>,
     local_state: RefCell<AppState>,
@@ -194,6 +203,14 @@ impl AppManager {
                 tx: nearby_tx.clone(),
             }),
         );
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        let native_lan = if std::env::var_os("IRIS_UI_TEST_RUN_ID").is_none()
+            || std::env::var_os("IRIS_ALLOW_TEST_LAN").is_some()
+        {
+            iris_chat_core::linux_lan::LinuxNearbyLan::start(ffi.clone())
+        } else {
+            None
+        };
         let nearby_snapshot = catch_ffi("desktop_nearby.snapshot", empty_nearby_snapshot(), || {
             nearby.snapshot()
         });
@@ -247,8 +264,17 @@ impl AppManager {
             data_dir: data_dir.clone(),
             updates,
             nearby,
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            native_lan: RefCell::new(native_lan),
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            native_ble: RefCell::new(None),
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            native_ble_failed: Cell::new(false),
             nearby_update_rx: nearby_rx,
             nearby_snapshot: RefCell::new(nearby_snapshot),
+            nearby_bluetooth_peer_ids: RefCell::new(std::collections::HashSet::new()),
+            nearby_lan_peer_ids: RefCell::new(std::collections::HashSet::new()),
+            nearby_watchers: RefCell::new(Vec::new()),
             nearby_avatar_badges: RefCell::new(Vec::new()),
             user_profile_bindings: RefCell::new(Vec::new()),
             last_rev_applied: Cell::new(initial_state.rev),
@@ -271,8 +297,23 @@ impl AppManager {
         };
         if !manager.logout_if_current_device_revoked(&manager.current_state()) {
             manager.sync_current_device_labels_if_needed(&manager.current_state());
+            manager.sync_nearby_preference(&manager.current_state());
         }
         manager
+    }
+
+    pub fn shutdown(&self) {
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        {
+            if let Some(ble) = self.native_ble.borrow_mut().take() {
+                ble.stop();
+            }
+            if let Some(lan) = self.native_lan.borrow_mut().take() {
+                lan.stop();
+            }
+        }
+        self.stop_nearby_safely(false);
+        let _ = catch_ffi("ffiapp.shutdown", (), || self.ffi.shutdown());
     }
 
     pub fn updates(&self) -> std::rc::Rc<crate::updater::DesktopUpdates> {
@@ -409,17 +450,69 @@ impl AppManager {
         });
         *self.nearby_snapshot.borrow_mut() = snapshot;
         self.refresh_nearby_avatar_badges(&self.current_state());
+        self.notify_nearby_watchers();
+    }
+
+    pub fn apply_nearby_peers_update(
+        &self,
+        snapshot: DesktopNearbySnapshot,
+        bluetooth_peer_ids: Vec<String>,
+        lan_peer_ids: Vec<String>,
+    ) {
+        *self.nearby_bluetooth_peer_ids.borrow_mut() = bluetooth_peer_ids.into_iter().collect();
+        *self.nearby_lan_peer_ids.borrow_mut() = lan_peer_ids.into_iter().collect();
+        self.apply_nearby_snapshot(snapshot);
     }
 
     /// The desktop Nearby service reports visibility only; FIPS owns the peer
     /// list. Keep current peers while visible so start/stop cannot erase them.
     pub fn apply_nearby_service_snapshot(&self, snapshot: DesktopNearbySnapshot) {
-        let peers = if snapshot.visible {
+        let prefs = self.current_state().preferences;
+        let bluetooth_active = prefs.nearby_enabled && prefs.nearby_bluetooth_enabled;
+        let visible = snapshot.visible || bluetooth_active;
+        let peers = if visible {
             self.nearby_snapshot.borrow().peers.clone()
         } else {
             Vec::new()
         };
-        self.apply_nearby_snapshot(DesktopNearbySnapshot { peers, ..snapshot });
+        let status = if !snapshot.visible && bluetooth_active {
+            "Visible".to_string()
+        } else {
+            snapshot.status
+        };
+        self.apply_nearby_snapshot(DesktopNearbySnapshot {
+            visible,
+            status,
+            peers,
+        });
+    }
+
+    pub fn subscribe_nearby_changes(&self, watcher: impl Fn() -> bool + 'static) {
+        self.nearby_watchers.borrow_mut().push(Box::new(watcher));
+    }
+
+    fn notify_nearby_watchers(&self) {
+        let watchers = std::mem::take(&mut *self.nearby_watchers.borrow_mut());
+        let remaining: Vec<_> = watchers.into_iter().filter(|watch| watch()).collect();
+        let mut slot = self.nearby_watchers.borrow_mut();
+        slot.splice(0..0, remaining);
+    }
+
+    pub fn update_nearby_lan_advertisement(&self, advertisement: Option<NearbyLanAdvertisement>) {
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        if let Some(lan) = self.native_lan.borrow().as_ref() {
+            lan.set_advertisement(advertisement);
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+        let _ = advertisement;
+    }
+
+    pub fn nearby_peer_is_bluetooth(&self, peer_id: &str) -> bool {
+        self.nearby_bluetooth_peer_ids.borrow().contains(peer_id)
+    }
+
+    pub fn nearby_peer_is_lan(&self, peer_id: &str) -> bool {
+        self.nearby_lan_peer_ids.borrow().contains(peer_id)
     }
 
     pub fn track_nearby_avatar_badge(&self, owner: &str, badge: &gtk::Widget) {
@@ -783,13 +876,36 @@ impl AppManager {
             self.stop_nearby_safely(true);
         }
         self.dispatch_to_rust(AppAction::SetNearbyLanEnabled { enabled }, false);
+        self.notify_nearby_watchers();
+    }
+
+    pub fn set_nearby_bluetooth_enabled(&self, enabled: bool) {
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        {
+            self.native_ble_failed.set(false);
+            if !enabled {
+                if let Some(ble) = self.native_ble.borrow_mut().take() {
+                    ble.stop();
+                }
+            }
+        }
+        self.dispatch_to_rust(AppAction::SetNearbyBluetoothEnabled { enabled }, false);
+        self.notify_nearby_watchers();
     }
 
     pub fn set_nearby_enabled(&self, enabled: bool) {
         if !enabled {
             self.stop_nearby_safely(false);
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            if let Some(ble) = self.native_ble.borrow_mut().take() {
+                ble.stop();
+            }
+        } else {
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            self.native_ble_failed.set(false);
         }
         self.dispatch_to_rust(AppAction::SetNearbyEnabled { enabled }, false);
+        self.notify_nearby_watchers();
     }
 
     pub fn set_nearby_show_in_chat_list(&self, enabled: bool) {
@@ -800,33 +916,38 @@ impl AppManager {
         self.refresh_nearby_avatar_badges(state);
         if state.preferences.nearby_enabled && state.preferences.nearby_lan_enabled {
             self.start_nearby_safely(false);
-        } else if self.nearby_snapshot.borrow().visible {
+        } else if self.nearby_snapshot.borrow().visible
+            && !(state.preferences.nearby_enabled && state.preferences.nearby_bluetooth_enabled)
+        {
             self.stop_nearby_safely(false);
         }
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        self.sync_native_bluetooth(state);
+        self.notify_nearby_watchers();
     }
 
-    pub fn publish_nearby_event(
-        &self,
-        event_id: String,
-        kind: u32,
-        created_at_secs: u64,
-        event_json: String,
-    ) {
-        let nearby = self.nearby.clone();
-        if let Err(error) = thread::Builder::new()
-            .name("iris-nearby-publish".to_string())
-            .spawn(move || {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                    nearby.publish(event_id, kind, created_at_secs, event_json);
-                })) {
-                    eprintln!(
-                        "Iris Chat FFI call failed (desktop_nearby.publish): {}",
-                        panic_payload_message(payload.as_ref())
-                    );
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    fn sync_native_bluetooth(&self, state: &AppState) {
+        let allow_ble = std::env::var_os("IRIS_UI_TEST_RUN_ID").is_none()
+            || std::env::var_os("IRIS_ALLOW_TEST_BLE").is_some();
+        let want_ble = allow_ble
+            && state.account.is_some()
+            && state.preferences.nearby_enabled
+            && state.preferences.nearby_bluetooth_enabled;
+        if want_ble {
+            if self.native_ble.borrow().is_none() && !self.native_ble_failed.get() {
+                match iris_chat_core::linux_ble::LinuxFipsBleRuntime::start(self.ffi.clone()) {
+                    Ok(runtime) => {
+                        *self.native_ble.borrow_mut() = Some(runtime);
+                    }
+                    Err(error) => {
+                        self.native_ble_failed.set(true);
+                        self.log_client_failure("linux_ble.start", &error);
+                    }
                 }
-            })
-        {
-            self.log_client_failure("desktop_nearby.publish", &format!("spawn failed: {error}"));
+            }
+        } else if let Some(ble) = self.native_ble.borrow_mut().take() {
+            ble.stop();
         }
     }
 
@@ -852,6 +973,12 @@ impl AppManager {
         }
         self.clear_search();
         self.search.borrow_mut().clear();
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        if let Some(ble) = self.native_ble.borrow_mut().take() {
+            ble.stop();
+        }
+        self.nearby_bluetooth_peer_ids.borrow_mut().clear();
+        self.nearby_lan_peer_ids.borrow_mut().clear();
         crate::widgets::image_cache::clear();
         self.dispatch_to_rust(AppAction::Logout, false);
         let _ = std::fs::remove_dir_all(&self.data_dir);

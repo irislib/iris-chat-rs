@@ -40,8 +40,17 @@ pub(super) fn run(cli: Cli) -> Result<()> {
             chat,
             interval_ms,
             nearby_lan,
+            nearby_bluetooth,
         }) => {
-            listen(&data_dir, chat.as_deref(), interval_ms, nearby_lan)?;
+            listen(&data_dir, chat.as_deref(), interval_ms, nearby_lan, nearby_bluetooth)?;
+            return Ok(());
+        }
+        Commands::Nearby(iris_nearby::NearbyCommands::Watch {
+            interval_ms,
+            lan,
+            bluetooth,
+        }) => {
+            iris_nearby::watch_standalone(&data_dir, interval_ms, lan, bluetooth)?;
             return Ok(());
         }
         command => {

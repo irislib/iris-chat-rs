@@ -30,6 +30,7 @@ fn main() -> glib::ExitCode {
         None::<std::rc::Rc<app_manager::AppManager>>,
     ));
     let active_manager = manager.clone();
+    let manager_for_shutdown = manager.clone();
     app.connect_activate(move |app| {
         if let Some(manager) = window::build_ui(app, !start_in_background) {
             *active_manager.borrow_mut() = Some(manager);
@@ -50,6 +51,11 @@ fn main() -> glib::ExitCode {
             .or_else(|| app.windows().into_iter().next())
         {
             window.present();
+        }
+    });
+    app.connect_shutdown(move |_| {
+        if let Some(manager) = manager_for_shutdown.borrow_mut().take() {
+            manager.shutdown();
         }
     });
     app.run_with_args(&gtk_args)

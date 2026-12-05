@@ -30,7 +30,7 @@ class AppContainer(context: Context) {
                 secureSecretStore = secureSecretStore,
             )
         nearbyIrisService = IrisNearbyService(appContext)
-        nearbyIrisService.observeAppState(appManager.state, applicationScope)
+        nearbyIrisService.observeAppState(appManager.state, applicationScope, appManager.appForegrounded)
         appManager.setFipsNearbyPeersPublisher(nearbyIrisService::applyFipsPeerSnapshot)
         callRuntime = IrisCallRuntime(appContext, appManager, applicationScope)
         backgroundDelivery = AndroidBackgroundDelivery(appContext, appManager, applicationScope)

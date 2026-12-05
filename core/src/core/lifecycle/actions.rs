@@ -92,9 +92,18 @@ impl AppCore {
                     crate::core::protocol::anonymous_reads::invalidate_relay_addresses();
                 }
                 self.app_in_foreground = true;
+                self.app_in_foreground_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(device_sync) = &self.device_sync {
+                    device_sync.nearby_wake.notify_one();
+                }
                 self.handle_app_foregrounded();
             }
-            AppAction::AppBackgrounded => self.app_in_foreground = false,
+            AppAction::AppBackgrounded => {
+                self.app_in_foreground = false;
+                self.app_in_foreground_flag
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
             AppAction::Logout => self.logout(),
             AppAction::CreateChat { peer_input } => self.create_chat(&peer_input),
             AppAction::CreateGroup {

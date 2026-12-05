@@ -9,9 +9,9 @@ pub(super) fn fips_client_config() -> Config {
     config
 }
 
-pub(super) fn configure_fips_lan(config: &mut Config, enabled: bool) {
-    config.node.discovery.lan.enabled = enabled;
-    config.transports.udp = if enabled {
+pub(super) fn configure_fips_lan(config: &mut Config, udp_enabled: bool, mdns_enabled: bool) {
+    config.node.discovery.lan.enabled = udp_enabled && mdns_enabled;
+    config.transports.udp = if udp_enabled {
         TransportInstances::Single(UdpConfig {
             bind_addr: Some("0.0.0.0:0".to_string()),
             advertise_on_nostr: Some(false),

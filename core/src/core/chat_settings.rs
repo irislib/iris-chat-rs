@@ -207,9 +207,12 @@ impl AppCore {
             return;
         }
         if !enabled {
+            self.clear_native_lan_peers();
             self.forget_disabled_recent_nearby_peers();
         }
         self.reconcile_device_sync();
+        self.sync_nearby_lan_advertisement();
+        self.emit_fips_nearby_peers();
         self.rebuild_persist_and_emit_state();
     }
 
@@ -237,6 +240,7 @@ impl AppCore {
         if !enabled {
             self.forget_disabled_recent_nearby_peers();
         }
+        self.emit_fips_nearby_peers();
         self.rebuild_persist_and_emit_state();
     }
 
@@ -246,9 +250,12 @@ impl AppCore {
         }
         self.preferences.nearby_lan_enabled = enabled;
         if !enabled {
+            self.clear_native_lan_peers();
             self.forget_disabled_recent_nearby_peers();
         }
         self.reconcile_device_sync();
+        self.sync_nearby_lan_advertisement();
+        self.emit_fips_nearby_peers();
         self.rebuild_persist_and_emit_state();
     }
 

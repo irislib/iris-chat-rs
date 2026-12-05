@@ -1,8 +1,8 @@
 package to.iris.chat.ui.components
 
+import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.produceState
-import java.util.concurrent.ConcurrentHashMap
 import to.iris.chat.core.AccountImageSession
 import to.iris.chat.core.AppManager
 
@@ -32,13 +32,18 @@ internal fun rememberNhashImageData(
 }
 
 internal object NhashImageDataCache {
-    private val images = ConcurrentHashMap<String, ByteArray>()
-    init { AccountImageSession.register { images.clear() } }
+    private const val MaxCacheKb = 12 * 1024
+    private val images =
+        object : LruCache<String, ByteArray>(MaxCacheKb) {
+            override fun sizeOf(key: String, value: ByteArray): Int =
+                (value.size / 1024).coerceAtLeast(1)
+        }
+    init { AccountImageSession.register { images.evictAll() } }
 
-    fun get(nhash: String): ByteArray? = images[nhash]
+    fun get(nhash: String): ByteArray? = images.get(nhash)
 
     fun put(nhash: String, data: ByteArray, generation: Long) {
-        AccountImageSession.ifCurrent(generation) { images[nhash] = data }
+        AccountImageSession.ifCurrent(generation) { images.put(nhash, data) }
     }
 }
 

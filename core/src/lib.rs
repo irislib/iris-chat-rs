@@ -28,7 +28,14 @@ mod fips_ble_ffi;
 mod forwarding;
 pub mod image_proxy;
 pub mod invite_record;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub mod linux_ble;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub mod linux_lan;
+mod local_interfaces;
 pub mod local_relay;
+#[cfg(target_os = "macos")]
+pub mod macos_lan;
 pub mod perflog;
 mod person_name;
 pub use person_name::{present_person_name, PersonNamePresentation};
@@ -227,6 +234,9 @@ pub struct FfiApp {
     /// Shared SQLite handle used by direct read FFI calls. The core
     /// supervisor swaps this when it recreates `AppCore` after a panic.
     shared_db: Arc<RwLock<Option<FfiDatabase>>>,
+    /// Shared Tokio runtime handle owned by `AppCore`, reused by `FfiFipsBle`
+    /// so BLE bridging does not allocate an extra runtime or worker thread.
+    runtime_handle: Arc<RwLock<Option<tokio::runtime::Handle>>>,
     core_worker: Mutex<Option<thread::JoinHandle<()>>>,
     /// Disconnects only after the supervisor releases its core and runtime.
     core_stopped: Receiver<()>,
@@ -780,6 +790,76 @@ impl FfiApp {
         )
     }
 
+    pub fn set_native_lan_discovery_active(&self, active: bool) {
+        ffi_or("ffiapp.set_native_lan_discovery_active", (), || {
+            let _ = self
+                .background_tx
+                .send(CoreMsg::SetNativeLanDiscoveryActive { active });
+        })
+    }
+
+    pub fn report_nearby_lan_peer(&self, npub: String, addresses: Vec<String>) {
+        ffi_or("ffiapp.report_nearby_lan_peer", (), || {
+            let _ = self
+                .background_tx
+                .send(CoreMsg::ReportNearbyLanPeer { npub, addresses });
+        })
+    }
+
+    pub fn remove_nearby_lan_peer(&self, npub: String) {
+        ffi_or("ffiapp.remove_nearby_lan_peer", (), || {
+            let _ = self
+                .background_tx
+                .send(CoreMsg::RemoveNearbyLanPeer { npub });
+        })
+    }
+
+    pub fn nearby_lan_advertisement(&self) -> Option<NearbyLanAdvertisement> {
+        ffi_or("ffiapp.nearby_lan_advertisement", None, || {
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            if self
+                .foreground_tx
+                .send(CoreMsg::NearbyLanAdvertisement(reply_tx))
+                .is_err()
+            {
+                return None;
+            }
+            reply_rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        })
+    }
+
+    pub fn nearby_snapshot(&self) -> DesktopNearbySnapshot {
+        ffi_or(
+            "ffiapp.nearby_snapshot",
+            DesktopNearbySnapshot {
+                visible: false,
+                status: "Off".to_string(),
+                peers: Vec::new(),
+            },
+            || {
+                let (reply_tx, reply_rx) = flume::bounded(1);
+                if self
+                    .foreground_tx
+                    .send(CoreMsg::NearbySnapshot(reply_tx))
+                    .is_err()
+                {
+                    return DesktopNearbySnapshot {
+                        visible: false,
+                        status: "Off".to_string(),
+                        peers: Vec::new(),
+                    };
+                }
+                reply_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or(DesktopNearbySnapshot {
+                        visible: false,
+                        status: "Off".to_string(),
+                        peers: Vec::new(),
+                    })
+            },
+        )
+    }
+
     pub fn prepare_for_suspend(&self) {
         self.prepare_for_suspend_inner(cfg!(target_os = "ios"));
     }
@@ -936,6 +1016,9 @@ impl FfiApp {
                             AppUpdate::ClearPendingDeviceLink => "ClearPendingDeviceLink",
                             AppUpdate::NearbyPublishedEvent { .. } => "NearbyPublishedEvent",
                             AppUpdate::NearbyPeersChanged { .. } => "NearbyPeersChanged",
+                            AppUpdate::NearbyLanAdvertisementChanged { .. } => {
+                                "NearbyLanAdvertisementChanged"
+                            }
                             AppUpdate::SignerLoginSignEvent { .. } => "SignerLoginSignEvent",
                         };
                         let t0 = crate::perflog::now_ms();
@@ -1068,6 +1151,13 @@ impl FfiApp {
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+
+    pub(crate) fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime_handle
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
 }
 
 struct CoreSupervisor {
@@ -1079,6 +1169,7 @@ struct CoreSupervisor {
     background_rx: Receiver<CoreMsg>,
     shared_state: Arc<RwLock<AppState>>,
     shared_db: Arc<RwLock<Option<FfiDatabase>>>,
+    runtime_handle: Arc<RwLock<Option<tokio::runtime::Handle>>>,
     shared_user_profiles: user_profile::SharedUserProfiles,
     queue_metrics: Arc<CoreQueueMetrics>,
     recovery: Arc<CoreRecoveryState>,
@@ -1151,6 +1242,7 @@ fn spawn_core_supervisor(
                 }
             }
             set_shared_db(&supervisor.shared_db, None);
+            set_runtime_handle(&supervisor.runtime_handle, None);
             supervisor.shared_user_profiles.write().unwrap_or_else(|e| e.into_inner()).clear();
             drop(core_slot);
         })
@@ -1160,6 +1252,7 @@ fn recover_core_after_panic(supervisor: &CoreSupervisor, detail: String) -> Opti
     let restart_count = supervisor.recovery.mark_panic(detail);
     crate::perflog!("core.supervisor.restart count={restart_count}");
     set_shared_db(&supervisor.shared_db, None);
+    set_runtime_handle(&supervisor.runtime_handle, None);
     supervisor
         .shared_user_profiles
         .write()
@@ -1188,6 +1281,7 @@ fn recover_core_after_panic(supervisor: &CoreSupervisor, detail: String) -> Opti
     core.set_shared_user_profiles(Arc::clone(&supervisor.shared_user_profiles));
     core.startup_restore = Arc::clone(&supervisor.recovery.startup_restore);
     set_shared_db(&supervisor.shared_db, Some(core.shared_db()));
+    set_runtime_handle(&supervisor.runtime_handle, Some(core.runtime_handle()));
     if let Some(action) = supervisor.recovery.restore_action() {
         crate::perflog!(
             "core.supervisor.restore action={:?}",
@@ -1221,6 +1315,16 @@ fn set_shared_db(
     let value = value.map(FfiDatabase::new);
     match shared_db.write() {
         Ok(mut slot) => *slot = value,
+        Err(poison) => *poison.into_inner() = value,
+    }
+}
+
+fn set_runtime_handle(
+    slot: &Arc<RwLock<Option<tokio::runtime::Handle>>>,
+    value: Option<tokio::runtime::Handle>,
+) {
+    match slot.write() {
+        Ok(mut guard) => *guard = value,
         Err(poison) => *poison.into_inner() = value,
     }
 }

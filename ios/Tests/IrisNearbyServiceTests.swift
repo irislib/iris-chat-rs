@@ -136,6 +136,33 @@ final class IrisNearbyServiceTests: XCTestCase {
         XCTAssertEqual(changes, 2)
     }
 
+    func testAppleNearbyLanTxtRecordRoundTripAndPrivacy() {
+        let advert = NearbyLanAdvertisement(
+            npub: "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0w0a2l",
+            scope: "iris-local",
+            udpPort: 42424,
+            protocolVersion: 1
+        )
+        let encoded = AppleNearbyLanDiscovery.encodeTxtRecord(advert)
+        let parsed = AppleNearbyLanDiscovery.parseTxtRecord(encoded)
+        XCTAssertEqual(Set(parsed.keys), Set(["npub", "scope", "v"]))
+        XCTAssertEqual(parsed["npub"], advert.npub)
+        XCTAssertEqual(parsed["scope"], "iris-local")
+        XCTAssertEqual(parsed["v"], "1")
+
+        let unscoped = NearbyLanAdvertisement(
+            npub: advert.npub,
+            scope: "",
+            udpPort: 42424,
+            protocolVersion: 1
+        )
+        let parsedUnscoped = AppleNearbyLanDiscovery.parseTxtRecord(
+            AppleNearbyLanDiscovery.encodeTxtRecord(unscoped)
+        )
+        XCTAssertEqual(Set(parsedUnscoped.keys), Set(["npub", "v"]))
+        XCTAssertNil(parsedUnscoped["scope"])
+    }
+
     private func peer(lastSeen: UInt64 = 1) -> DesktopNearbyPeerSnapshot {
         DesktopNearbyPeerSnapshot(
             id: "device", name: "Alice", ownerPubkeyHex: "alice",

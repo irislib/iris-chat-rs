@@ -6,12 +6,27 @@ use flume::Sender;
 
 use crate::{CoreMsg, FfiApp, FipsBleCommand, FipsBleEvent};
 
+enum BleBridgeRuntime {
+    Shared(tokio::runtime::Handle),
+    Owned(tokio::runtime::Runtime),
+}
+
+impl BleBridgeRuntime {
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        match self {
+            Self::Shared(handle) => handle.block_on(future),
+            Self::Owned(runtime) => runtime.block_on(future),
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct FfiFipsBle {
-    runtime: tokio::runtime::Runtime,
+    runtime: BleBridgeRuntime,
     adapter: Arc<fips_core::transport::ble::host::HostBleAdapter>,
     core_tx: Sender<CoreMsg>,
     closed: AtomicBool,
+    closed_notify: Arc<tokio::sync::Notify>,
     ownership: crate::core::HostBleOwnership,
 }
 
@@ -35,21 +50,43 @@ impl std::error::Error for FipsBleBridgeError {}
 impl FfiFipsBle {
     #[uniffi::constructor]
     pub fn new(app: Arc<FfiApp>) -> Result<Arc<Self>, FipsBleBridgeError> {
-        Self::connect(app.background_tx.clone(), Duration::from_secs(2))
+        Self::connect_with_runtime(
+            app.background_tx.clone(),
+            app.runtime_handle(),
+            Duration::from_secs(2),
+        )
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     pub fn next_command(&self, timeout_ms: u64) -> Option<FipsBleCommand> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         let timeout = Duration::from_millis(timeout_ms.clamp(1, 60_000));
         self.runtime.block_on(async {
-            tokio::time::timeout(timeout, self.adapter.next_command())
-                .await
-                .ok()
-                .flatten()
-                .map(Into::into)
+            tokio::select! {
+                _ = self.closed_notify.notified() => None,
+                result = tokio::time::timeout(timeout, self.adapter.next_command()) => {
+                    match result {
+                        Ok(Some(command)) => Some(command.into()),
+                        Ok(None) => {
+                            self.closed.store(true, Ordering::Release);
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                }
+            }
         })
     }
 
     pub fn emit(&self, event: FipsBleEvent) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         self.runtime
             .block_on(self.adapter.emit(event.into()))
             .is_ok()
@@ -75,19 +112,57 @@ impl FfiFipsBle {
 }
 
 impl FfiFipsBle {
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    pub(crate) async fn next_command_async(&self) -> Option<FipsBleCommand> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        tokio::select! {
+            _ = self.closed_notify.notified() => None,
+            result = self.adapter.next_command() => match result {
+                Some(command) => Some(command.into()),
+                None => {
+                    self.closed.store(true, Ordering::Release);
+                    None
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    pub(crate) async fn emit_async(&self, event: FipsBleEvent) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.adapter.emit(event.into()).await.is_ok()
+    }
+
+    #[cfg(test)]
     pub(crate) fn connect(
         core_tx: Sender<CoreMsg>,
         timeout: Duration,
     ) -> Result<Arc<Self>, FipsBleBridgeError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_time()
-            .build()
-            .map_err(|error| {
-                FipsBleBridgeError::Initialization(format!(
-                    "Could not create the FIPS BLE runtime: {error}"
-                ))
-            })?;
+        Self::connect_with_runtime(core_tx, None, timeout)
+    }
+
+    fn connect_with_runtime(
+        core_tx: Sender<CoreMsg>,
+        shared_handle: Option<tokio::runtime::Handle>,
+        timeout: Duration,
+    ) -> Result<Arc<Self>, FipsBleBridgeError> {
+        let runtime = match shared_handle {
+            Some(handle) => BleBridgeRuntime::Shared(handle),
+            None => BleBridgeRuntime::Owned(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .map_err(|error| {
+                        FipsBleBridgeError::Initialization(format!(
+                            "Could not create the FIPS BLE runtime: {error}"
+                        ))
+                    })?,
+            ),
+        };
         let local_token = format!(
             "iris-{}",
             SystemTime::now()
@@ -117,6 +192,7 @@ impl FfiFipsBle {
             adapter: Arc::new(adapter),
             core_tx,
             closed: AtomicBool::new(false),
+            closed_notify: Arc::new(tokio::sync::Notify::new()),
             ownership,
         });
         let (reply_tx, reply_rx) = flume::bounded(1);
@@ -164,13 +240,15 @@ impl FfiFipsBle {
             ))
         })?;
         self.closed.store(true, Ordering::Release);
+        self.closed_notify.notify_waiters();
         Ok(())
     }
 }
 
 impl Drop for FfiFipsBle {
     fn drop(&mut self) {
-        if !self.closed.load(Ordering::Acquire) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.closed_notify.notify_waiters();
             self.ownership.cancel();
             let (reply_tx, _) = flume::bounded(1);
             let _ = self.core_tx.send(CoreMsg::DetachHostBle {

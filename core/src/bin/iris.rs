@@ -11,8 +11,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use iris_chat_core::{
     AppAction, AppReconciler, AppState, AppUpdate, ChatKind, ChatMessageSnapshot,
-    ChatThreadSnapshot, CurrentChatSnapshot, DeliveryState, DesktopNearbyObserver,
-    DesktopNearbySnapshot, DeviceAuthorizationState, FfiApp, FfiDesktopNearby,
+    ChatThreadSnapshot, CurrentChatSnapshot, DeliveryState, DeviceAuthorizationState, FfiApp,
     GroupDetailsSnapshot,
 };
 use serde::Serialize;
@@ -21,6 +20,7 @@ use serde_json::{json, Value};
 mod iris_account_file;
 mod iris_cli_run;
 mod iris_contacts;
+mod iris_nearby;
 mod iris_service;
 mod iris_service_transport;
 use iris_cli_run::run;
@@ -75,6 +75,9 @@ Invites and Devices:
 Message Servers:
   relay      Message server tools
 
+Nearby:
+  nearby     Nearby Wi-Fi and Bluetooth tools
+
 Maintenance:
   state      Show local state
   sync       Sync now
@@ -124,6 +127,8 @@ enum Commands {
     InvitesAndDevices(InviteDeviceTopCommands),
     #[command(flatten)]
     MessageServers(MessageServerTopCommands),
+    #[command(subcommand)]
+    Nearby(iris_nearby::NearbyCommands),
     #[command(subcommand)]
     Privacy(PrivacyCommands),
     #[command(flatten)]
@@ -217,6 +222,8 @@ enum MessageTopCommands {
         interval_ms: u64,
         #[arg(long)]
         nearby_lan: bool,
+        #[arg(long)]
+        nearby_bluetooth: bool,
     },
 }
 
@@ -441,25 +448,89 @@ struct AccountBundle {
 struct CliReconciler {
     data_dir: PathBuf,
     updates: Mutex<Vec<AppUpdate>>,
+    nearby: Mutex<iris_nearby::CachedNearbyPeers>,
+    native_nearby: Mutex<Option<Arc<iris_nearby::CliNativeNearby>>>,
+}
+
+impl CliReconciler {
+    fn attach_native_nearby(&self, native: Arc<iris_nearby::CliNativeNearby>) {
+        if let Ok(mut slot) = self.native_nearby.lock() {
+            *slot = Some(native);
+        }
+    }
+
+    fn nearby_snapshot(&self, app: &Arc<FfiApp>) -> iris_nearby::CachedNearbyPeers {
+        let cached = self
+            .nearby
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if cached.revision > 0 {
+            return cached;
+        }
+        let snapshot = app.nearby_snapshot();
+        iris_nearby::CachedNearbyPeers {
+            revision: 0,
+            snapshot,
+            bluetooth_peer_ids: Vec::new(),
+            lan_peer_ids: Vec::new(),
+        }
+    }
 }
 
 struct ReconcilerHandle(Arc<CliReconciler>);
 
 impl AppReconciler for ReconcilerHandle {
     fn reconcile(&self, update: AppUpdate) {
-        if let AppUpdate::PersistAccountBundle {
-            owner_nsec,
-            owner_pubkey_hex,
-            device_nsec,
-            ..
-        } = &update
-        {
-            let bundle = AccountBundle {
-                owner_nsec: owner_nsec.clone(),
-                owner_pubkey_hex: owner_pubkey_hex.clone(),
-                device_nsec: device_nsec.clone(),
-            };
-            let _ = write_account_bundle(&self.0.data_dir, &bundle);
+        match &update {
+            AppUpdate::PersistAccountBundle {
+                owner_nsec,
+                owner_pubkey_hex,
+                device_nsec,
+                ..
+            } => {
+                let bundle = AccountBundle {
+                    owner_nsec: owner_nsec.clone(),
+                    owner_pubkey_hex: owner_pubkey_hex.clone(),
+                    device_nsec: device_nsec.clone(),
+                };
+                let _ = write_account_bundle(&self.0.data_dir, &bundle);
+            }
+            AppUpdate::NearbyPeersChanged {
+                snapshot,
+                bluetooth_peer_ids,
+                lan_peer_ids,
+            } => {
+                if let Ok(mut slot) = self.0.nearby.lock() {
+                    slot.revision = slot.revision.wrapping_add(1).max(1);
+                    slot.snapshot = snapshot.clone();
+                    slot.bluetooth_peer_ids = bluetooth_peer_ids.clone();
+                    slot.lan_peer_ids = lan_peer_ids.clone();
+                }
+            }
+            AppUpdate::NearbyLanAdvertisementChanged { advertisement } => {
+                let native = self
+                    .0
+                    .native_nearby
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(native) = native {
+                    native.set_lan_advertisement(advertisement.clone());
+                }
+            }
+            AppUpdate::FullState(state) => {
+                let native = self
+                    .0
+                    .native_nearby
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(native) = native {
+                    native.sync_from_state(state);
+                }
+            }
+            _ => {}
         }
         if let Ok(mut updates) = self.0.updates.lock() {
             updates.push(update);
@@ -470,12 +541,6 @@ impl AppReconciler for ReconcilerHandle {
 struct CliApp {
     app: Arc<FfiApp>,
     reconciler: Arc<CliReconciler>,
-}
-
-struct CliNearbyObserver;
-
-impl DesktopNearbyObserver for CliNearbyObserver {
-    fn desktop_nearby_changed(&self, _snapshot: DesktopNearbySnapshot) {}
 }
 
 #[derive(Serialize)]
@@ -521,6 +586,8 @@ impl CliApp {
         let reconciler = Arc::new(CliReconciler {
             data_dir: data_dir.to_path_buf(),
             updates: Mutex::new(Vec::new()),
+            nearby: Mutex::new(iris_nearby::CachedNearbyPeers::default()),
+            native_nearby: Mutex::new(None),
         });
         app.listen_for_updates(Box::new(ReconcilerHandle(reconciler.clone())));
         fail_on_toast(&app.state())?;
@@ -765,6 +832,7 @@ fn handle_command(cli: &CliApp, data_dir: &Path, command: Commands) -> Result<Va
         Commands::MessageServers(MessageServerTopCommands::Relay(command)) => {
             handle_relay_command(cli, data_dir, command)
         }
+        Commands::Nearby(command) => iris_nearby::handle_nearby_command(cli, command),
         Commands::Privacy(command) => handle_privacy_command(cli, command),
         Commands::Maintenance(command) => handle_maintenance_command(cli, command),
     }
@@ -1096,7 +1164,10 @@ fn handle_maintenance_command(cli: &CliApp, command: MaintenanceTopCommands) -> 
         MaintenanceTopCommands::Service(_) => {
             anyhow::bail!("Service commands require the service entry point")
         }
-        MaintenanceTopCommands::State => Ok(state_json(&cli.app.state())),
+        MaintenanceTopCommands::State => Ok(state_json(
+            &cli.app.state(),
+            &cli.reconciler.nearby_snapshot(&cli.app),
+        )),
         MaintenanceTopCommands::Debug { wait_ms } => {
             if wait_ms > 0 {
                 let timeout = Duration::from_millis(wait_ms.max(100));
@@ -1110,7 +1181,7 @@ fn handle_maintenance_command(cli: &CliApp, command: MaintenanceTopCommands) -> 
             let timeout = Duration::from_millis(wait_ms.max(100));
             let _ = cli.dispatch_and_wait_network(AppAction::AppForegrounded, timeout)?;
             let state = cli.wait_for_network_runtime_ready(timeout, true)?;
-            Ok(state_json(&state))
+            Ok(state_json(&state, &cli.reconciler.nearby_snapshot(&cli.app)))
         }
         MaintenanceTopCommands::Update(cmd) => {
             run_iris_update(cmd, false)?;
@@ -1436,90 +1507,66 @@ fn tail_messages(data_dir: &Path, limit: usize, chat: Option<&str>) -> Result<Va
     Ok(json!({ "messages": messages }))
 }
 
-fn listen(data_dir: &Path, chat: Option<&str>, interval_ms: u64, nearby_lan: bool) -> Result<()> {
+fn listen(
+    data_dir: &Path,
+    chat: Option<&str>,
+    interval_ms: u64,
+    nearby_lan: bool,
+    nearby_bluetooth: bool,
+) -> Result<()> {
     let interval = Duration::from_millis(interval_ms.max(100));
     let cli = CliApp::open(data_dir)?;
     let state = cli.app.state();
     fail_on_toast(&state)?;
     let owner = require_account(&state)?.public_key_hex;
     let chat_filter = normalize_chat_filter(&state, chat);
-    let mut seen = latest_message_keys(data_dir, chat_filter.as_deref(), &owner)?;
-    let _nearby = if nearby_lan {
-        let service = FfiDesktopNearby::new(cli.app.clone(), Box::new(CliNearbyObserver));
-        let name = state
-            .account
-            .as_ref()
-            .map(|account| account.display_name.trim())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("Iris")
-            .to_string();
-        service.start(name);
-        Some(service)
-    } else {
-        None
-    };
-    if nearby_lan {
-        cli.app
-            .dispatch(AppAction::SetNearbyEnabled { enabled: true });
-        cli.app
-            .dispatch(AppAction::SetNearbyLanEnabled { enabled: true });
-    }
+    let mut watcher =
+        iris_message_rows::MessageRowWatcher::open(data_dir, chat_filter.clone(), owner, state.rev)?;
+    let native_nearby = Arc::new(iris_nearby::CliNativeNearby::start(cli.app.clone()));
+    cli.reconciler.attach_native_nearby(native_nearby.clone());
+    iris_nearby::enable_requested_nearby_transports(&cli, nearby_lan, nearby_bluetooth)?;
     let _ = cli.dispatch_and_wait_network(AppAction::AppForegrounded, Duration::from_secs(8))?;
     let state = cli.wait_for_network_runtime_ready(Duration::from_secs(55), true)?;
     fail_on_toast(&state)?;
+    native_nearby.sync_from_state(&state);
 
+    let stream_nearby = nearby_lan
+        || nearby_bluetooth
+        || (state.preferences.nearby_enabled
+            && (state.preferences.nearby_lan_enabled
+                || state.preferences.nearby_bluetooth_enabled));
     print_stream_envelope(
         "listen",
         json!({
             "ready": true,
             "chat": chat_filter.clone(),
             "network": true,
-            "nearby_lan": nearby_lan,
+            "nearby_lan": nearby_lan || state.preferences.nearby_lan_enabled,
+            "nearby_bluetooth": nearby_bluetooth || state.preferences.nearby_bluetooth_enabled,
         }),
     )?;
+    let mut last_nearby_rev = 0;
+    if stream_nearby {
+        let initial = cli.reconciler.nearby_snapshot(&cli.app);
+        last_nearby_rev = initial.revision;
+        print_stream_envelope("nearby", iris_nearby::nearby_stream_payload(&initial))?;
+    }
     loop {
         thread::sleep(interval);
-        stream_new_messages(data_dir, chat_filter.as_deref(), &mut seen, &owner)?;
-        // Drain updates so a long listen stays bounded; report nearby changes.
-        let updates = cli
-            .reconciler
-            .updates
-            .lock()
-            .map(|mut updates| std::mem::take(&mut *updates))
-            .unwrap_or_default();
-        let nearby = updates.into_iter().rev().find_map(|update| match update {
-            AppUpdate::NearbyPeersChanged {
-                snapshot,
-                bluetooth_peer_ids,
-                lan_peer_ids,
-            } => Some((snapshot, bluetooth_peer_ids, lan_peer_ids)),
-            _ => None,
-        });
-        if let Some((snapshot, bluetooth, lan)) = nearby {
-            let peers = snapshot
-                .peers
-                .iter()
-                .map(|peer| {
-                    let transport = if bluetooth.contains(&peer.id) {
-                        "bluetooth"
-                    } else if lan.contains(&peer.id) {
-                        "lan"
-                    } else {
-                        "other"
-                    };
-                    json!({
-                        "id": peer.id,
-                        "name": peer.name,
-                        "owner_pubkey_hex": peer.owner_pubkey_hex,
-                        "transport": transport,
-                        "last_seen_secs": peer.last_seen_secs,
-                    })
-                })
-                .collect::<Vec<_>>();
-            print_stream_envelope(
-                "nearby",
-                json!({ "visible": snapshot.visible, "peers": peers }),
-            )?;
+        let current_rev = cli.app.state().rev;
+        for message in watcher.poll(data_dir, current_rev)? {
+            print_stream_envelope("message", message)?;
+        }
+        // Drain updates so a long listen stays bounded.
+        if let Ok(mut updates) = cli.reconciler.updates.lock() {
+            updates.clear();
+        }
+        if stream_nearby {
+            let current = cli.reconciler.nearby_snapshot(&cli.app);
+            if current.revision != last_nearby_rev {
+                last_nearby_rev = current.revision;
+                print_stream_envelope("nearby", iris_nearby::nearby_stream_payload(&current))?;
+            }
         }
     }
 }
@@ -1668,6 +1715,7 @@ fn command_name(command: &Commands) -> &'static str {
             InviteDeviceTopCommands::Link(_) => "link",
         },
         Commands::MessageServers(_) => "relay",
+        Commands::Nearby(_) => "nearby",
         Commands::Privacy(_) => "privacy",
         Commands::Maintenance(command) => match command {
             MaintenanceTopCommands::Service(_) => "service",
@@ -1691,13 +1739,14 @@ fn account_json(account: &iris_chat_core::AccountSnapshot) -> Value {
     })
 }
 
-fn state_json(state: &AppState) -> Value {
+fn state_json(state: &AppState, nearby: &iris_nearby::CachedNearbyPeers) -> Value {
     json!({
         "account": state.account.as_ref().map(account_json),
         "chats": chat_list_json(state),
         "groups": group_list_json(state),
         "current_chat": state.current_chat.as_ref().map(|chat| chat_json(chat, usize::MAX)),
         "message_servers": state.preferences.nostr_relay_urls,
+        "nearby": iris_nearby::nearby_summary_json(state, nearby),
         "accept_unknown_direct_messages": state.preferences.accept_unknown_direct_messages,
         "accept_social_graph_direct_messages": state.preferences.accept_social_graph_direct_messages,
         "accept_overmuted_direct_messages": state.preferences.accept_overmuted_direct_messages,

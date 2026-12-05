@@ -11,6 +11,7 @@ impl AppCore {
         if crate::core::fips_nearby::is_fips_nearby_bootstrap_event(event) {
             self.refresh_fips_nearby_bootstrap();
         }
+        #[cfg(test)]
         send_nearby_published_event(&self.update_tx, event);
     }
 

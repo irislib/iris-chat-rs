@@ -26,7 +26,17 @@ public partial class NearbyView : UserControl
         Unloaded += (_, _) => App.CurrentManager.PropertyChanged -= OnChanged;
     }
 
-    private void OnChanged(object? sender, PropertyChangedEventArgs e) => Refresh();
+    private void OnChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(e.PropertyName)
+            || e.PropertyName is nameof(AppManager.NearbySnapshot)
+                or nameof(AppManager.Preferences)
+                or nameof(AppManager.ChatList)
+                or nameof(AppManager.Account))
+        {
+            Refresh();
+        }
+    }
 
     private void Refresh()
     {

@@ -183,4 +183,37 @@ class NearbyBleSessionTest {
             session.close()
         }
     }
+
+    @Test
+    fun withActiveRuntimeUpdatesLiveBridgeWithoutRestartingIt() {
+        var attachments = 0
+        val modes = mutableListOf<Boolean>()
+        class FakeRuntime : AutoCloseable {
+            fun setLowPower(lowPower: Boolean) { modes += lowPower }
+            override fun close() = Unit
+        }
+        val session = NearbyBleSession { attachments++; FakeRuntime() }
+        session.withActiveRuntime { it.setLowPower(true) }
+        assertTrue(modes.isEmpty())
+        session.update(enabled = true, nearbyLanEnabled = true)
+        session.withActiveRuntime { it.setLowPower(true) }
+        session.withActiveRuntime { it.setLowPower(false) }
+        assertEquals(1, attachments)
+        assertEquals(listOf(true, false), modes)
+        session.close()
+        session.withActiveRuntime { it.setLowPower(true) }
+        assertEquals(listOf(true, false), modes)
+    }
+
+    @Test
+    fun trimMemoryEvictsCachesWithoutInvalidatingCurrentAccountGeneration() {
+        var clears = 0
+        to.iris.chat.core.AccountImageSession.register { clears++ }
+        val genBefore = to.iris.chat.core.AccountImageSession.current()
+        to.iris.chat.core.AccountImageSession.trimMemory()
+        assertTrue(clears >= 1)
+        assertTrue(to.iris.chat.core.AccountImageSession.isCurrent(genBefore))
+        to.iris.chat.core.AccountImageSession.clear()
+        assertFalse(to.iris.chat.core.AccountImageSession.isCurrent(genBefore))
+    }
 }

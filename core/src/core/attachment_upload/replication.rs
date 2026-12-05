@@ -246,7 +246,7 @@ impl AppCore {
                     }
                     Ok(None) => tokio::select! {
                         _ = worker_store.wake.notified() => (),
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => (),
+                        _ = tokio::time::sleep(Duration::from_secs(300)) => (),
                     },
                     Err(error) if error.is::<local_store::StorageSuspended>() => continue,
                     Err(_) => break,

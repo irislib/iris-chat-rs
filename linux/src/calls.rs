@@ -37,6 +37,8 @@ pub struct Calls {
     call: Option<CallSnapshot>,
     media: Option<Arc<DesktopCallMedia>>,
     tone: Option<Arc<DesktopCallTone>>,
+    weak_self: std::rc::Weak<RefCell<Self>>,
+    poll_source: Option<glib::SourceId>,
 }
 impl Calls {
     pub fn new(parent: &adw::ApplicationWindow, manager: Rc<AppManager>) -> Rc<RefCell<Self>> {
@@ -132,7 +134,10 @@ impl Calls {
             call: None,
             media: None,
             tone: None,
+            weak_self: std::rc::Weak::new(),
+            poll_source: None,
         }));
+        calls.borrow_mut().weak_self = Rc::downgrade(&calls);
         let weak = Rc::downgrade(&calls);
         share.connect_clicked(move |_| {
             if let Some(calls) = weak.upgrade() {
@@ -176,14 +181,6 @@ impl Calls {
             if let Some(c) = weak.upgrade() {
                 c.borrow_mut().shutdown();
             }
-        });
-        let weak = Rc::downgrade(&calls);
-        glib::timeout_add_local(Duration::from_millis(15), move || {
-            let Some(c) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            c.borrow_mut().poll();
-            glib::ControlFlow::Continue
         });
         calls
     }
@@ -248,6 +245,7 @@ impl Calls {
                         Ok(()) => {
                             calls.video_override = Some(true);
                             calls.screen = Some(capture);
+                            calls.update_polling();
                             calls.share.set_label("Stop sharing");
                             calls.camera.set_sensitive(false);
                             calls
@@ -453,6 +451,7 @@ impl Calls {
                 app.withdraw_notification("iris-call");
             }
         }
+        self.update_polling();
     }
     pub fn receive(
         &self,
@@ -577,7 +576,49 @@ impl Calls {
             self.audio_devices = Some(devices);
         }
     }
+    fn needs_polling(&self) -> bool {
+        self.media.is_some()
+            || self.screen.is_some()
+            || self.call.as_ref().is_some_and(|c| {
+                c.phase != "ended" && self.ending.as_deref() != Some(&c.call_id)
+            })
+    }
+    fn update_polling(&mut self) {
+        if self.needs_polling() {
+            if self.poll_source.is_some() {
+                return;
+            }
+            let weak = self.weak_self.clone();
+            self.poll_source = Some(glib::timeout_add_local(
+                Duration::from_millis(15),
+                move || {
+                    let Some(c) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let mut calls = c.borrow_mut();
+                    if !calls.needs_polling() {
+                        calls.poll_source = None;
+                        return glib::ControlFlow::Break;
+                    }
+                    calls.poll();
+                    if !calls.needs_polling() {
+                        calls.poll_source = None;
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                },
+            ));
+        } else {
+            self.stop_polling();
+        }
+    }
+    fn stop_polling(&mut self) {
+        if let Some(source) = self.poll_source.take() {
+            source.remove();
+        }
+    }
     fn stop(&mut self) {
+        self.stop_polling();
         self.stop_screen(false);
         self.video_override = None;
         self.audio_devices = None;
@@ -606,6 +647,10 @@ pub fn verify_ui(manager: Rc<AppManager>) {
     screen_share::verify_capture_ui();
     let parent = adw::ApplicationWindow::builder().title("Call test").build();
     let calls = Calls::new(&parent, manager);
+    assert!(
+        calls.borrow().poll_source.is_none(),
+        "idle calls must not arm a 15ms timer"
+    );
     let mut call = CallSnapshot {
         outgoing: false,
         target_bitrate_bps: 150_000,
@@ -626,6 +671,10 @@ pub fn verify_ui(manager: Rc<AppManager>) {
         end_reason: None,
     };
     calls.borrow_mut().sync(Some(call.clone()));
+    assert!(
+        calls.borrow().poll_source.is_some(),
+        "active call should arm polling timer"
+    );
     assert!(
         calls.borrow().media.is_none(),
         "incoming calls must not open microphone or camera"
@@ -726,6 +775,10 @@ pub fn verify_ui(manager: Rc<AppManager>) {
     calls.borrow().audio.popdown();
     call.phase = "outgoing".into();
     calls.borrow_mut().sync(Some(call.clone()));
+    assert!(
+        calls.borrow().poll_source.is_some(),
+        "active call should arm polling timer"
+    );
     assert_eq!(calls.borrow().status.text(), "Calling…");
     assert!(
         calls.borrow().media.is_none(),
@@ -740,6 +793,10 @@ pub fn verify_ui(manager: Rc<AppManager>) {
     assert!(!calls.borrow().window.is_visible());
     calls.borrow_mut().sync(None);
     assert!(calls.borrow().media.is_none());
+    assert!(
+        calls.borrow().poll_source.is_none(),
+        "ended call must stop 15ms polling timer"
+    );
     calls.borrow_mut().shutdown();
     parent.destroy();
     println!("Desktop call UI: ringing, outgoing, declined, audio device refresh, and device privacy passed");

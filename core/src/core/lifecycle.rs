@@ -42,12 +42,16 @@ impl AppCore {
         shared_state: Arc<RwLock<AppState>>,
     ) -> anyhow::Result<Self> {
         let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
-        // The default Android pool scales with CPU cores, adding scheduler
-        // overhead to small networking turns even while the app is idle.
-        // Two async workers keep independent I/O moving without that scheduler
-        // churn; blocking jobs and FIPS packet encryption use separate pools.
-        #[cfg(target_os = "android")]
-        runtime_builder.worker_threads(2);
+        // The default Tokio pool scales with CPU cores, adding scheduler
+        // overhead, idle worker threads, and stack/allocator footprint even
+        // while the app is idle. Mobile uses 2 async workers; desktop and CLI
+        // cap at 4. Blocking jobs and FIPS packet encryption use separate pools.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let worker_threads = 2;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let worker_threads = std::thread::available_parallelism()
+            .map_or(2, |cores| cores.get().clamp(2, 4));
+        runtime_builder.worker_threads(worker_threads);
         let runtime = runtime_builder
             .enable_all()
             .max_blocking_threads(8)
@@ -155,6 +159,9 @@ impl AppCore {
             fips_nearby_links: Vec::new(),
             nearby_group_wakes_sent: Default::default(),
             recent_nearby_peers: BTreeMap::new(),
+            native_lan_discovery_active: false,
+            native_lan_peers: Arc::new(RwLock::new(BTreeMap::new())),
+            last_emitted_lan_advert: None,
             fips_nearby_bootstrap: Default::default(),
             fips_connection_generation: 0,
             #[cfg(test)]
@@ -186,6 +193,7 @@ impl AppCore {
             suspended: false,
             ble_background: Default::default(),
             app_in_foreground: true,
+            app_in_foreground_flag: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
@@ -193,6 +201,10 @@ impl AppCore {
     /// behind its foreground actions or relay batches.
     pub(crate) fn shared_db(&self) -> super::storage::SharedConnection {
         self.app_store.shared()
+    }
+
+    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
     }
 
     pub fn handle_message(&mut self, msg: CoreMsg) -> bool {
@@ -305,6 +317,11 @@ impl AppCore {
             CoreMsg::AttachHostBle { .. } => "AttachHostBle",
             CoreMsg::DetachHostBle { .. } => "DetachHostBle",
             CoreMsg::HostBleActivity { .. } => "HostBleActivity",
+            CoreMsg::SetNativeLanDiscoveryActive { .. } => "SetNativeLanDiscoveryActive",
+            CoreMsg::ReportNearbyLanPeer { .. } => "ReportNearbyLanPeer",
+            CoreMsg::RemoveNearbyLanPeer { .. } => "RemoveNearbyLanPeer",
+            CoreMsg::NearbyLanAdvertisement(_) => "NearbyLanAdvertisement",
+            CoreMsg::NearbySnapshot(_) => "NearbySnapshot",
             CoreMsg::CorePerfCounters(_) => "CorePerfCounters",
             CoreMsg::PrepareForSuspend(_) => "PrepareForSuspend",
             CoreMsg::Shutdown(_) => "Shutdown",
@@ -391,6 +408,21 @@ impl AppCore {
                 let accepted = self.set_host_ble_activity(&ownership, generation, active);
                 let _ = reply_tx.send(accepted);
             }
+            CoreMsg::SetNativeLanDiscoveryActive { active } => {
+                self.set_native_lan_discovery_active(active);
+            }
+            CoreMsg::ReportNearbyLanPeer { npub, addresses } => {
+                self.report_nearby_lan_peer(&npub, addresses);
+            }
+            CoreMsg::RemoveNearbyLanPeer { npub } => {
+                self.remove_nearby_lan_peer(&npub);
+            }
+            CoreMsg::NearbyLanAdvertisement(reply_tx) => {
+                let _ = reply_tx.send(self.current_nearby_lan_advertisement());
+            }
+            CoreMsg::NearbySnapshot(reply_tx) => {
+                let _ = reply_tx.send(self.build_nearby_snapshot().0);
+            }
             CoreMsg::CorePerfCounters(reply_tx) => {
                 let _ = reply_tx.send(crate::updates::CorePerfCountersSnapshot {
                     debug_snapshot_builds: self.debug_snapshot_build_count(),
@@ -475,9 +507,10 @@ impl AppCore {
         self.debug_snapshot.write_dirty = false;
         self.protocol_engine = None;
         if let Some(existing) = self.logged_in.take() {
-            self.runtime.block_on(async {
+            self.runtime.block_on(async move {
                 existing.client.unsubscribe_all().await;
                 let _ = existing.client.shutdown().await;
+                drop(existing);
             });
         }
     }
