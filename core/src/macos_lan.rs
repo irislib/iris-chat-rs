@@ -722,13 +722,16 @@ fn push_txt_entry(out: &mut Vec<u8>, key: &str, value: &str) {
 pub(crate) fn parse_txt_record(raw: &[u8]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let mut i = 0;
-    while i < raw.len() {
-        let len = raw[i] as usize;
+    while let Some(&len_byte) = raw.get(i) {
+        let len = len_byte as usize;
         i += 1;
-        if len == 0 || i + len > raw.len() {
+        if len == 0 {
             break;
         }
-        if let Ok(entry) = std::str::from_utf8(&raw[i..i + len]) {
+        let Some(slice) = raw.get(i..i + len) else {
+            break;
+        };
+        if let Ok(entry) = std::str::from_utf8(slice) {
             if let Some((key, value)) = entry.split_once('=') {
                 map.insert(key.to_string(), value.to_string());
             }

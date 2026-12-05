@@ -512,7 +512,7 @@ impl AppCore {
                     .as_deref()
                     .and_then(|value| value.parse().ok())
                     .map(|addr| vec![addr])
-                    .unwrap_or_else(|| vec!["0.0.0.0:0".parse().unwrap()]);
+                    .unwrap_or_else(|| vec![std::net::SocketAddr::from(([0, 0, 0, 0], 0))]);
                 super::super::fips_nearby::merge_native_lan_peers(
                     &mut peer_config,
                     &native_peers,

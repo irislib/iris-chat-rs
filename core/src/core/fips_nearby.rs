@@ -4,16 +4,26 @@ use fips_core::transport::ble::host::HostBleIo;
 use fips_core::PeerIdentity as FipsPeerIdentity;
 use std::collections::BTreeSet;
 pub(in crate::core) mod diagnostics;
+mod native_lan;
+mod outbox;
 mod private_targets;
 pub(super) use diagnostics::ReceiveDiagnostics;
+pub(crate) use native_lan::{
+    is_local_udp_address, merge_native_lan_peers, NativeLanPeer, NATIVE_LAN_MAX_PEERS,
+};
+use native_lan::{
+    native_lan_addr_rank, NATIVE_LAN_MAX_ADDRS_PER_PEER, NATIVE_LAN_PROTOCOL_VERSION,
+};
+pub(super) use outbox::{
+    encode_fips_nearby_event, is_fips_nearby_bootstrap_event, FipsNearbyOutbox, FipsNearbyPacket,
+    FIPS_NEARBY_OUTBOX_MAX_EVENTS,
+};
+#[cfg(test)]
+use outbox::{FIPS_NEARBY_MAX_PACKET_BYTES, FIPS_NEARBY_OUTBOX_MAX_LINKS_PER_EVENT};
 pub(in crate::core) use private_targets::is_private_transport_event;
 
 pub(super) const FIPS_NEARBY_PORT: u16 = 7370;
 pub(super) const FIPS_NEARBY_SCOPE: &str = "iris-chat-nearby-v1";
-const FIPS_NEARBY_VERSION: u8 = 1;
-const FIPS_NEARBY_MAX_PACKET_BYTES: usize = 48 * 1024;
-pub(super) const FIPS_NEARBY_OUTBOX_MAX_EVENTS: usize = 256;
-const FIPS_NEARBY_OUTBOX_MAX_LINKS_PER_EVENT: usize = 32;
 /// How long a nearby peer stays listed after its last local link drops.
 /// FIPS declares a silent link dead after 30 seconds; the hold also covers
 /// rediscovery and handshake after a brief Wi-Fi or Bluetooth gap.
@@ -25,60 +35,6 @@ pub(crate) struct RecentNearbyPeer {
     pub(super) expires: Instant,
     pub(super) last_seen_secs: u64,
     pub(super) bluetooth: bool,
-}
-
-pub(crate) const NATIVE_LAN_MAX_PEERS: usize = 64;
-const NATIVE_LAN_MAX_ADDRS_PER_PEER: usize = 4;
-const NATIVE_LAN_PROTOCOL_VERSION: u8 = 1;
-
-/// A peer currently advertised on the local LAN through the OS DNS-SD daemon
-/// (`_fips._udp.`). Unauthenticated on its own: never displayed in Nearby
-/// until FIPS completes a Noise IK handshake against its identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NativeLanPeer {
-    pub(crate) npub: String,
-    pub(crate) pubkey_hex: String,
-    pub(crate) addresses: Vec<std::net::SocketAddr>,
-    pub(crate) last_seen: Instant,
-}
-
-pub(crate) fn merge_native_lan_peers(
-    peers: &mut Vec<fips_core::config::PeerConfig>,
-    native_lan_peers: &BTreeMap<String, NativeLanPeer>,
-    bound_udp_listen_addrs: &[std::net::SocketAddr],
-) {
-    let allow_v4 = bound_udp_listen_addrs.is_empty()
-        || bound_udp_listen_addrs.iter().any(|addr| addr.is_ipv4());
-    let allow_v6 = bound_udp_listen_addrs.is_empty()
-        || bound_udp_listen_addrs.iter().any(|addr| addr.is_ipv6());
-    for sighted in native_lan_peers.values() {
-        let filtered_addrs: Vec<fips_core::config::PeerAddress> = sighted
-            .addresses
-            .iter()
-            .filter(|addr| (addr.is_ipv4() && allow_v4) || (addr.is_ipv6() && allow_v6))
-            .map(|addr| fips_core::config::PeerAddress::new("udp", addr.to_string()).learned())
-            .collect();
-        if filtered_addrs.is_empty() {
-            continue;
-        }
-        if let Some(existing) = peers.iter_mut().find(|peer| peer.npub == sighted.npub) {
-            for addr in filtered_addrs {
-                if !existing
-                    .addresses
-                    .iter()
-                    .any(|current| current.transport == addr.transport && current.addr == addr.addr)
-                {
-                    existing.addresses.push(addr);
-                }
-            }
-        } else {
-            peers.push(fips_core::config::PeerConfig {
-                npub: sighted.npub.clone(),
-                addresses: filtered_addrs,
-                ..fips_core::config::PeerConfig::default()
-            });
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -139,269 +95,6 @@ impl std::fmt::Debug for HostBleAttachment {
             .field("available", &self.io.is_some())
             .finish()
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub(super) enum FipsNearbyPacket {
-    Event {
-        v: u8,
-        event_id: String,
-        event_json: String,
-    },
-    Receipt {
-        v: u8,
-        event_id: String,
-    },
-}
-
-impl FipsNearbyPacket {
-    pub(super) fn event(event_id: String, event_json: String) -> Option<Self> {
-        (valid_event_id(&event_id) && event_json.len() <= FIPS_NEARBY_MAX_PACKET_BYTES).then_some(
-            Self::Event {
-                v: FIPS_NEARBY_VERSION,
-                event_id,
-                event_json,
-            },
-        )
-    }
-
-    pub(super) fn receipt(event_id: String) -> Option<Self> {
-        valid_event_id(&event_id).then_some(Self::Receipt {
-            v: FIPS_NEARBY_VERSION,
-            event_id,
-        })
-    }
-
-    pub(super) fn encode(&self) -> Option<Vec<u8>> {
-        let encoded = serde_json::to_vec(self).ok()?;
-        (encoded.len() <= FIPS_NEARBY_MAX_PACKET_BYTES).then_some(encoded)
-    }
-
-    #[cfg(test)]
-    pub(super) fn decode(data: &[u8]) -> Option<Self> {
-        Self::decode_diagnostic(data).ok()
-    }
-
-    fn decode_diagnostic(data: &[u8]) -> Result<Self, &'static str> {
-        if data.len() > FIPS_NEARBY_MAX_PACKET_BYTES {
-            return Err("packet_size");
-        }
-        let packet = serde_json::from_slice::<Self>(data).map_err(|_| "packet_json")?;
-        let (version, event_id) = match &packet {
-            Self::Event { v, event_id, .. } | Self::Receipt { v, event_id } => (*v, event_id),
-        };
-        if version != FIPS_NEARBY_VERSION {
-            return Err("packet_version");
-        }
-        if !valid_event_id(event_id) {
-            return Err("packet_id");
-        }
-        match &packet {
-            Self::Event { event_json, .. } if event_json.len() > FIPS_NEARBY_MAX_PACKET_BYTES => {
-                Err("event_size")
-            }
-            _ => Ok(packet),
-        }
-    }
-}
-
-fn valid_event_id(event_id: &str) -> bool {
-    event_id.len() == 64 && event_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub(super) fn encode_fips_nearby_event(event: &Event) -> Option<Vec<u8>> {
-    FipsNearbyPacket::event(event.id.to_string(), serde_json::to_string(event).ok()?)?.encode()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FipsNearbyOutboxLink {
-    peer_npub: String,
-    link_id: u64,
-    attempts: u8,
-    retry_at: Instant,
-}
-
-#[derive(Clone, Debug)]
-struct FipsNearbyOutboxEntry {
-    event_id: String,
-    payload: Vec<u8>,
-    sent_links: VecDeque<FipsNearbyOutboxLink>,
-    acknowledged_peers: VecDeque<String>,
-    // None is public bootstrap/gossip. Private envelopes have exact live
-    // recipients, including an empty set while an invite mapping is unavailable.
-    recipient_targets: Option<BTreeSet<String>>,
-}
-
-impl FipsNearbyOutboxEntry {
-    fn acknowledged_by(&self, peer_npub: &str) -> bool {
-        self.acknowledged_peers.iter().any(|peer| peer == peer_npub)
-    }
-}
-
-/// Bounded nearby-event queue shared with the FIPS link monitor.
-///
-/// Transport acceptance is not a delivery acknowledgement. Retry unacknowledged
-/// events on the same link with exponential backoff (2 to 30 seconds), or
-/// immediately on a new link. A receipt stops retries to that peer only: another
-/// peer may still need the event when it connects. Retention remains bounded.
-#[derive(Default, Debug)]
-pub(super) struct FipsNearbyOutbox {
-    entries: VecDeque<FipsNearbyOutboxEntry>,
-}
-
-impl FipsNearbyOutbox {
-    pub(super) fn has_pending_private_for_peer(&self, peer_npub: &str) -> bool {
-        self.entries.iter().any(|entry| {
-            entry
-                .recipient_targets
-                .as_ref()
-                .is_some_and(|targets| targets.contains(peer_npub))
-                && !entry.acknowledged_by(peer_npub)
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn insert(&mut self, event_id: String, payload: Vec<u8>) {
-        let targets = private_targets::encoded_private_targets(&payload);
-        self.insert_for_targets(event_id, payload, targets);
-    }
-
-    pub(super) fn insert_for_targets(
-        &mut self,
-        event_id: String,
-        payload: Vec<u8>,
-        recipient_targets: Option<BTreeSet<String>>,
-    ) {
-        let (sent_links, acknowledged_peers) = self
-            .entries
-            .iter()
-            .position(|entry| entry.event_id == event_id)
-            .and_then(|index| self.entries.remove(index))
-            .map(|entry| (entry.sent_links, entry.acknowledged_peers))
-            .unwrap_or_default();
-        while self.entries.len() >= FIPS_NEARBY_OUTBOX_MAX_EVENTS {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(FipsNearbyOutboxEntry {
-            event_id,
-            payload,
-            sent_links,
-            acknowledged_peers,
-            recipient_targets,
-        });
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_for_link(&self, peer_npub: &str, link_id: u64) -> Vec<(String, Vec<u8>)> {
-        self.pending_for_link_with_public(peer_npub, link_id, true)
-    }
-
-    pub(super) fn pending_for_link_with_public(
-        &self,
-        peer_npub: &str,
-        link_id: u64,
-        allow_public: bool,
-    ) -> Vec<(String, Vec<u8>)> {
-        let now = Instant::now();
-        self.entries
-            .iter()
-            .filter(|entry| allow_public || entry.recipient_targets.is_some())
-            .filter(|entry| {
-                entry
-                    .recipient_targets
-                    .as_ref()
-                    .is_none_or(|targets| targets.contains(peer_npub))
-                    && !entry.acknowledged_by(peer_npub)
-                    && !entry.sent_links.iter().any(|link| {
-                        link.peer_npub == peer_npub
-                            && link.link_id == link_id
-                            && now < link.retry_at
-                    })
-            })
-            .map(|entry| (entry.event_id.clone(), entry.payload.clone()))
-            .collect()
-    }
-
-    pub(super) fn mark_sent_on_link(
-        &mut self,
-        peer_npub: &str,
-        link_id: u64,
-        event_ids: &[String],
-    ) {
-        let now = Instant::now();
-        for entry in self
-            .entries
-            .iter_mut()
-            .filter(|entry| event_ids.contains(&entry.event_id))
-        {
-            if let Some(link) = entry
-                .sent_links
-                .iter_mut()
-                .find(|link| link.peer_npub == peer_npub && link.link_id == link_id)
-            {
-                link.attempts = link.attempts.saturating_add(1);
-                let delay_secs = (1_u64 << link.attempts.min(5)).min(30);
-                link.retry_at = now + Duration::from_secs(delay_secs);
-                continue;
-            }
-            while entry.sent_links.len() >= FIPS_NEARBY_OUTBOX_MAX_LINKS_PER_EVENT {
-                entry.sent_links.pop_front();
-            }
-            entry.sent_links.push_back(FipsNearbyOutboxLink {
-                peer_npub: peer_npub.to_string(),
-                link_id,
-                attempts: 1,
-                retry_at: now + Duration::from_secs(2),
-            });
-        }
-    }
-
-    pub(super) fn acknowledge(&mut self, peer_npub: &str, event_id: &str) -> bool {
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.event_id == event_id)
-        else {
-            return false;
-        };
-        if entry
-            .recipient_targets
-            .as_ref()
-            .is_some_and(|targets| !targets.contains(peer_npub))
-        {
-            return false;
-        }
-        if entry.acknowledged_by(peer_npub) {
-            return true;
-        }
-        while entry.acknowledged_peers.len() >= FIPS_NEARBY_OUTBOX_MAX_LINKS_PER_EVENT {
-            entry.acknowledged_peers.pop_front();
-        }
-        entry.acknowledged_peers.push_back(peer_npub.to_owned());
-        true
-    }
-
-    fn acknowledged_by(&self, peer_npub: &str, event_id: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.event_id == event_id && entry.acknowledged_by(peer_npub))
-    }
-
-    // Explicit cancellation (for example group removal) still discards all copies.
-    pub(super) fn forget(&mut self, event_id: &str) {
-        self.entries.retain(|entry| entry.event_id != event_id);
-    }
-}
-
-pub(super) fn is_fips_nearby_bootstrap_event(event: &Event) -> bool {
-    event.kind == Kind::Metadata
-        || is_app_keys_event(event)
-        || event.kind.as_u16() as u32 == INVITE_EVENT_KIND
 }
 
 impl AppCore {
@@ -1197,24 +890,6 @@ fn configured_fips_nearby_peers<'a>(
         .filter(|device| *device != local_hex)
         .filter_map(fips_peer_from_hex)
         .collect()
-}
-
-fn native_lan_addr_rank(addr: std::net::SocketAddr) -> u8 {
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) if v4.is_private() => 0,
-        std::net::IpAddr::V4(v4) if v4.is_link_local() => 1,
-        std::net::IpAddr::V4(_) => 2,
-        std::net::IpAddr::V6(v6) if v6.is_unique_local() => 3,
-        std::net::IpAddr::V6(v6) if v6.is_unicast_link_local() => 5,
-        std::net::IpAddr::V6(_) => 4,
-    }
-}
-
-pub(crate) fn is_local_udp_address(address: Option<&str>) -> bool {
-    let Some(address) = address.and_then(|value| value.parse::<std::net::SocketAddr>().ok()) else {
-        return false;
-    };
-    crate::local_interfaces::is_local_ip(address.ip())
 }
 
 #[cfg(test)]
