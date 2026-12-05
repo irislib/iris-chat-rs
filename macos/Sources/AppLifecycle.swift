@@ -42,6 +42,11 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
         manager?.appBackgrounded()
     }
 
+    func applicationDidHide(_ notification: Notification) {
+        manager?.appBackgrounded()
+        manager?.trimMemoryForHide()
+    }
+
     // Redirect the yellow minimize and red close buttons to NSApp.hide so the
     // window folds into the existing dock icon instead of spawning a second
     // thumbnail or destroying the WindowGroup window outright.
@@ -86,6 +91,7 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
             manager?.handleNotificationTap(chatID: chatID, accountID: accountID)
         }
         if startsHidden {
+            manager.appBackgrounded()
             hideMainWindowSoon()
         }
     }

@@ -5,16 +5,21 @@ use fips_core::{FipsEndpointOutboundDatagram, FipsEndpointPeer};
 
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const BACKGROUND_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const BACKGROUND_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(15);
 const LOCAL_PATH_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const TIMEOUTS_BEFORE_CLEAR_LINKS: u8 = 2;
 
 fn poll_interval_for(idle_elapsed: Duration, app_in_foreground: bool) -> Duration {
-    if idle_elapsed < IDLE_BACKOFF_AFTER {
-        ACTIVE_POLL_INTERVAL
-    } else if app_in_foreground {
-        IDLE_POLL_INTERVAL
+    if app_in_foreground {
+        if idle_elapsed < IDLE_BACKOFF_AFTER {
+            ACTIVE_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        }
+    } else if idle_elapsed < IDLE_BACKOFF_AFTER {
+        BACKGROUND_ACTIVE_POLL_INTERVAL
     } else {
         BACKGROUND_IDLE_POLL_INTERVAL
     }
@@ -132,31 +137,34 @@ pub(super) async fn run_with_nearby_wake(
     let mut previous_carrier = None;
     loop {
         let mut had_activity = false;
-        if let Some(handle) = &carrier {
-            let snapshot = handle.snapshot();
-            if previous_carrier.as_ref() != Some(&snapshot) {
-                let transports = snapshot
-                    .transports
-                    .iter()
-                    .filter(|value| value.submitted_packets > 0)
-                    .map(|value| {
-                        format!(
-                            "{}:{}/{}",
-                            value.transport, value.submitted_packets, value.fips_payload_bytes
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let detail = format!(
-                    "generation={generation} discarded={} transports={transports}",
-                    snapshot.discarded_outputs
-                );
-                crate::perflog!("fips_nearby.tx.carrier {detail}");
-                let _ = core_sender.send(CoreMsg::Internal(Box::new(InternalEvent::DebugLog {
-                    category: "fips_nearby.tx.carrier".to_string(),
-                    detail,
-                })));
-                previous_carrier = Some(snapshot);
+        let in_foreground = app_in_foreground.load(std::sync::atomic::Ordering::Acquire);
+        if in_foreground {
+            if let Some(handle) = &carrier {
+                let snapshot = handle.snapshot();
+                if previous_carrier.as_ref() != Some(&snapshot) {
+                    let transports = snapshot
+                        .transports
+                        .iter()
+                        .filter(|value| value.submitted_packets > 0)
+                        .map(|value| {
+                            format!(
+                                "{}:{}/{}",
+                                value.transport, value.submitted_packets, value.fips_payload_bytes
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let detail = format!(
+                        "generation={generation} discarded={} transports={transports}",
+                        snapshot.discarded_outputs
+                    );
+                    crate::perflog!("fips_nearby.tx.carrier {detail}");
+                    let _ = core_sender.send(CoreMsg::Internal(Box::new(InternalEvent::DebugLog {
+                        category: "fips_nearby.tx.carrier".to_string(),
+                        detail,
+                    })));
+                    previous_carrier = Some(snapshot);
+                }
             }
         }
         if let Ok(payloads) = bootstrap_payloads.read() {
@@ -231,34 +239,36 @@ pub(super) async fn run_with_nearby_wake(
         // DNS-SD but currently routed over a non-local transport (e.g. WebRTC
         // or router hairpin NAT), periodically nudge FIPS back onto direct LAN UDP.
         let mut local_refresh_targets = Vec::new();
-        if let Ok(sighted) = native_lan_peers.read() {
-            if !sighted.is_empty() {
-                let now = std::time::Instant::now();
-                for (peer, (key, author)) in peers.iter().filter(|(peer, _)| peer.connected) {
-                    let pubkey_hex = author.to_hex();
-                    if !sighted.contains_key(&pubkey_hex) {
-                        continue;
+        if in_foreground {
+            if let Ok(sighted) = native_lan_peers.read() {
+                if !sighted.is_empty() {
+                    let now = std::time::Instant::now();
+                    for (peer, (key, author)) in peers.iter().filter(|(peer, _)| peer.connected) {
+                        let pubkey_hex = author.to_hex();
+                        if !sighted.contains_key(&pubkey_hex) {
+                            continue;
+                        }
+                        let on_local_udp = peer
+                            .transport_type
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case("udp"))
+                            && is_local_udp_address(peer.transport_addr.as_deref());
+                        if on_local_udp {
+                            last_local_refresh.remove(&pubkey_hex);
+                            continue;
+                        }
+                        let due = last_local_refresh.get(&pubkey_hex).is_none_or(|last| {
+                            now.saturating_duration_since(*last) >= LOCAL_PATH_REFRESH_INTERVAL
+                        });
+                        if due {
+                            last_local_refresh.insert(pubkey_hex, now);
+                            local_refresh_targets.push(FipsPeerIdentity::from_pubkey(*key));
+                        }
                     }
-                    let on_local_udp = peer
-                        .transport_type
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case("udp"))
-                        && is_local_udp_address(peer.transport_addr.as_deref());
-                    if on_local_udp {
-                        last_local_refresh.remove(&pubkey_hex);
-                        continue;
-                    }
-                    let due = last_local_refresh.get(&pubkey_hex).is_none_or(|last| {
-                        now.saturating_duration_since(*last) >= LOCAL_PATH_REFRESH_INTERVAL
-                    });
-                    if due {
-                        last_local_refresh.insert(pubkey_hex, now);
-                        local_refresh_targets.push(FipsPeerIdentity::from_pubkey(*key));
-                    }
+                    last_local_refresh.retain(|hex, _| sighted.contains_key(hex));
+                } else {
+                    last_local_refresh.clear();
                 }
-                last_local_refresh.retain(|hex, _| sighted.contains_key(hex));
-            } else {
-                last_local_refresh.clear();
             }
         }
         if !local_refresh_targets.is_empty() {
@@ -1100,7 +1110,7 @@ mod tests {
         );
         assert_eq!(
             poll_interval_for(Duration::from_secs(5), false),
-            ACTIVE_POLL_INTERVAL
+            BACKGROUND_ACTIVE_POLL_INTERVAL
         );
         assert_eq!(
             poll_interval_for(IDLE_BACKOFF_AFTER, true),
@@ -1110,6 +1120,7 @@ mod tests {
             poll_interval_for(IDLE_BACKOFF_AFTER, false),
             BACKGROUND_IDLE_POLL_INTERVAL
         );
+        assert!(BACKGROUND_ACTIVE_POLL_INTERVAL > ACTIVE_POLL_INTERVAL);
         assert!(BACKGROUND_IDLE_POLL_INTERVAL >= IDLE_POLL_INTERVAL * 5);
     }
 }

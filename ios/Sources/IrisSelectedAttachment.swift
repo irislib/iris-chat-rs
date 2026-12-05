@@ -192,6 +192,10 @@ enum IrisStagedThumbnailCache {
     static func store(_ image: PlatformImage, for key: String) {
         cache.setObject(image, forKey: key as NSString, cost: irisAvatarImageCost(image))
     }
+
+    static func removeAll() {
+        cache.removeAllObjects()
+    }
 }
 
 func irisLoadStagedThumbnail(path: String) -> PlatformImage? {

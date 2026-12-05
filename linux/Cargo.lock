@@ -2539,9 +2539,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-transport"
-version = "0.5.3"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d426b74ee93c8f5f36be106c2ad87a500bea777bf904a086f7c58dea4fd855a7"
+checksum = "b718b442a8af61239d4ee38c3840d9e5847ee4035e23f11c5eb34210bc2cfc24"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3983,9 +3983,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-fips"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3905e65017f38904f698f408a60d48678510aa16928901acb56e6ac385b8353a"
+checksum = "e3f3a1a39f8a9d6fe0642b3d6e6ce473d0daf0f043700821ec6eaf9d5b4b302e"
 dependencies = [
  "async-trait",
  "nostr",
@@ -4196,9 +4196,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-core"
-version = "0.4.129"
+version = "0.4.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43717ba924236fa156ad36ac53d8423ff4451baa03d1810a59b391638199fc28"
+checksum = "1198a5d2c70b90c43f1e7c59e69a5655dc26923a2a01e7f165bef66887caf4b0"
 dependencies = [
  "async-wsocket",
  "base64 0.22.1",
@@ -4247,9 +4247,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-endpoint"
-version = "0.4.129"
+version = "0.4.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cce43a33a7bb462660cc4573e7a487005f609ee81996763cf0c952c7401a821"
+checksum = "996bcdd76716717d05e0b711e418616cecc68ca27e36d7f7944b3423c3c31980"
 dependencies = [
  "nvpn-fips-core",
 ]
@@ -4277,9 +4277,9 @@ checksum = "653a04169fbdbe996d8a0980da0a2ea4ef7d0685f3b4a90569acf5efca41b2f6"
 
 [[package]]
 name = "nvpn-fips-tcp-endpoint"
-version = "0.2.63"
+version = "0.2.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee278b927bf8e173fc45d4dca8722cbcb787322e6e101ba732b87b4ded9d13c"
+checksum = "06e087c70a6216b047a5cd10fb6214baa42e105d90cb08b665169b5b1495e480"
 dependencies = [
  "nvpn-fips-core",
  "nvpn-fips-tcp",

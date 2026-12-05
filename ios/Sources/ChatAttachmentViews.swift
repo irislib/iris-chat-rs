@@ -21,6 +21,10 @@ enum ChatAttachmentPreviewImageCache {
     static func store(_ image: PlatformImage, for key: String) {
         cache.setObject(image, forKey: key as NSString, cost: imagePreviewCost(image))
     }
+
+    static func removeAll() {
+        cache.removeAllObjects()
+    }
 }
 
 func imagePreviewCost(_ image: PlatformImage) -> Int {

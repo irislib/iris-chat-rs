@@ -2332,6 +2332,13 @@ final class AppManager: ObservableObject {
         appSceneIsActive = false
     }
 
+#if os(macOS)
+    func trimMemoryForHide() {
+        ChatAttachmentPreviewImageCache.removeAll()
+        IrisStagedThumbnailCache.removeAll()
+    }
+#endif
+
     @discardableResult
     func appBackgrounded() -> Task<Void, Never>? {
         let enteredBackground = !appIsBackgrounded

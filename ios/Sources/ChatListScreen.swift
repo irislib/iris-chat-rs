@@ -55,7 +55,16 @@ struct ChatListScreen: View {
                 search.queryChanged(searchText)
                 autoProceedIfShortcut()
             }
-            .onReceive(chatListRelativeTimeTicker) { relativeNow = $0 }
+            .onReceive(chatListRelativeTimeTicker) { now in
+                if manager.appSceneIsActive && !manager.state.chatList.isEmpty {
+                    relativeNow = now
+                }
+            }
+            .irisOnChange(of: manager.appSceneIsActive) { active in
+                if active {
+                    relativeNow = Date()
+                }
+            }
             .task(id: searchRequest) {
                 let request = searchRequest
                 guard search.needsRefresh(request) else { return }

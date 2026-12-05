@@ -242,8 +242,11 @@ public sealed partial class AppManager : INotifyPropertyChanged
         Notify(nameof(CanMarkActiveChatSeen));
     }
 
-    public void AppWindowDeactivated() =>
+    public void AppWindowDeactivated()
+    {
+        DispatchToRust(new AppAction.AppBackgrounded(), showToastOnFailure: false);
         Notify(nameof(CanMarkActiveChatSeen));
+    }
 
     public void RecordUserActivity()
     {
