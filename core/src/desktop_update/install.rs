@@ -21,6 +21,14 @@ pub(super) enum Prepared {
     Package(PathBuf),
 }
 
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if let Self::AppBundle { unpacked, .. } = self {
+            let _ = fs::remove_dir_all(unpacked);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum Applied {
     /// The new app is in place; a helper reopens it once this process exits.
@@ -195,9 +203,22 @@ pub(super) fn check_signature(running_app: Option<&Path>, prepared: &Prepared) -
     let Some((team, identifier)) = signing_identity(running_app) else {
         return Ok(());
     };
-    let requirement = format!(
-        "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\""
-    );
+    verify_bundle_signature(bundle, &team, &identifier)
+}
+
+/// Inline `-R` requirement for `/usr/bin/codesign`: the leading `=` tells
+/// `codesign` to compile literal requirement source text instead of reading
+/// a file path.
+#[cfg(target_os = "macos")]
+fn codesign_requirement(team: &str, identifier: &str) -> String {
+    format!(
+        "=anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\""
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn verify_bundle_signature(bundle: &Path, team: &str, identifier: &str) -> Result<()> {
+    let requirement = codesign_requirement(team, identifier);
     run_tool(
         std::process::Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict", "-R"])
@@ -262,19 +283,16 @@ pub(super) fn apply(
     app_path: Option<&Path>,
     relaunch: &Relaunch,
 ) -> Result<Applied, InstallError> {
-    match prepared {
-        Prepared::Installer(path) => Ok(Applied::Installer(path)),
+    match &prepared {
+        Prepared::Installer(path) => Ok(Applied::Installer(path.clone())),
         Prepared::Package(path) => {
-            prepare_linux_package_for_user(&path)?;
-            Ok(Applied::Downloaded(path))
+            prepare_linux_package_for_user(path)?;
+            Ok(Applied::Downloaded(path.clone()))
         }
-        Prepared::AppBundle { bundle, unpacked } => {
-            let result = app_path
-                .ok_or_else(|| InstallError::Failed(anyhow!("the app's location is unknown")))
-                .and_then(|app| replace_bundle(&bundle, app, relaunch));
-            let _ = fs::remove_dir_all(&unpacked);
-            result.map(|()| Applied::Relaunch)
-        }
+        Prepared::AppBundle { bundle, .. } => app_path
+            .ok_or_else(|| InstallError::Failed(anyhow!("the app's location is unknown")))
+            .and_then(|app| replace_bundle(bundle, app, relaunch))
+            .map(|()| Applied::Relaunch),
     }
 }
 
@@ -533,4 +551,77 @@ fn folder_name(folder: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| folder.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_app_bundle_cleans_up_unpacked_dir_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let unpacked = dir.path().join("unpacked");
+        let bundle = unpacked.join("Iris Chat.app");
+        fs::create_dir_all(&bundle).unwrap();
+        {
+            let _prepared = Prepared::AppBundle {
+                bundle: bundle.clone(),
+                unpacked: unpacked.clone(),
+            };
+            assert!(unpacked.exists());
+        }
+        assert!(!unpacked.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codesign_requirement_uses_inline_prefix() {
+        assert_eq!(
+            codesign_requirement("TEAM123456", "com.example.irischat"),
+            "=anchor apple generic and identifier \"com.example.irischat\" and certificate leaf[subject.OU] = \"TEAM123456\""
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_bundle_signature_compiles_inline_requirement_against_real_codesign() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Iris Chat.app");
+        let exec = bundle.join("Contents/MacOS/Iris Chat");
+        fs::create_dir_all(exec.parent().unwrap()).unwrap();
+        fs::write(&exec, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "com.example.irischat",
+            ])
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(
+            signed.status.success(),
+            "ad-hoc codesign failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+
+        let err = verify_bundle_signature(&bundle, "TEAM123456", "com.example.irischat")
+            .expect_err("ad-hoc bundle must not satisfy Apple-anchored team requirement");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to satisfy"),
+            "expected compiled requirement mismatch, got: {msg}"
+        );
+        assert!(
+            !msg.contains("invalid requirement specification")
+                && !msg.contains("No such file or directory"),
+            "codesign treated inline requirement as a file path: {msg}"
+        );
+    }
 }
