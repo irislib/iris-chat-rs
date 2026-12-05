@@ -2,6 +2,27 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
+## v2026.12.6
+
+### GitHub
+
+- Improve nearby Wi-Fi and Bluetooth discovery and stay-online reliability across iOS, Android, macOS, Windows, Linux, and CLI with native OS DNS-SD, a native Linux BlueZ FIPS BLE v2 driver, fast 2-second recovery after unexpected Bluetooth drops, stay-online peer holds, and adaptive polling.
+- Reduce desktop, CLI, and Android background CPU, wakeup, thread, and memory usage with bounded Tokio runtimes, on-demand idle-reaping FIPS AEAD workers, cached WebRTC system API/DTLS certificates, removal of 15 ms idle call timers on Linux/Windows, macOS `--background` login and hide cache trims, and Android low-power background Bluetooth scanning with paused local network multicast locks and bounded image caches.
+- Fix macOS updater codesign requirement prefix handling, use `notifications.iris.to` by default for debug mobile push, and avoid false-alarm crash dumps from the expected OOM negative-control test child on Linux.
+- Update FIPS (`nvpn-fips-core`/`nvpn-fips-endpoint` `0.4.132`, `nvpn-fips-tcp-endpoint` `0.2.66`), Hashtree (`hashtree-core`/`hashtree-blossom` `0.3.5`, `hashtree-config` `0.2.86`, `hashtree-fips-transport` `0.5.6`, `hashtree-index` `0.3.7`, `hashtree-lmdb` `0.3.8`, `hashtree-network` `0.4.3`, `hashtree-resolver` `0.3.4`, `hashtree-updater` `0.3.6`), `nostr-pubsub` (`0.1.26`, `nostr-pubsub-fips` `0.7.3`, `nostr-pubsub-reconcile` `0.1.5`, `nostr-pubsub-relay` `0.1.17`, `nostr-pubsub-social-graph` `0.3.5`), and `nostr-social-graph` `0.2.5`.
+
+### Apple
+
+- More reliable nearby Wi-Fi and Bluetooth discovery on iPhone and Mac, keeping nearby people online through brief drops.
+- Lower battery, CPU, and memory use when idle or in the background on iPhone and Mac.
+- Improved Mac update verification and updated networking and storage libraries.
+
+### Zapstore
+
+- More reliable nearby Wi-Fi and Bluetooth discovery, keeping nearby people online through brief drops.
+- Lower battery, CPU, and memory use when Iris Chat is running in the background.
+- Updated networking and storage libraries.
+
 ## v2026.12.3
 
 ### GitHub
