@@ -61,15 +61,15 @@ nvpn-fips-core = { version = "=0.4.132", features = ["webrtc-transport", "host-b
 nvpn-fips-endpoint = { version = "=0.4.132" }
 nvpn-fips-tcp = { version = "=0.2.7" }
 nvpn-fips-tcp-endpoint = { version = "=0.2.66" }
-hashtree-blossom = { version = "=0.3.5", default-features = false, features = ["store"] }
+hashtree-blossom = { version = "=0.3.6", default-features = false, features = ["store"] }
 hashtree-config = "=0.2.86"
-hashtree-core = "=0.3.5"
-hashtree-fips-transport = "=0.5.6"
-hashtree-index = "=0.3.7"
-hashtree-lmdb = "=0.3.8"
-hashtree-network = "=0.4.3"
-hashtree-resolver = { version = "=0.3.4", features = ["nostr"] }
-hashtree-updater = { version = "=0.3.6", features = ["peer-storage"] }
+hashtree-core = "=0.3.6"
+hashtree-fips-transport = "=0.5.7"
+hashtree-index = "=0.3.8"
+hashtree-lmdb = "=0.3.9"
+hashtree-network = "=0.4.4"
+hashtree-resolver = { version = "=0.3.5", features = ["nostr"] }
+hashtree-updater = { version = "=0.3.7", features = ["peer-storage"] }
 hmac = "0.12"
 iris-chat-protocol = { version = "=0.3.22", path = "../chat-protocol" }
 nostr = { version = "0.44.7", default-features = false, features = ["std", "nip44"] }

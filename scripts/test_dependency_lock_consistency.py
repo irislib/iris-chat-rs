@@ -9,19 +9,19 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 PLATFORM_LOCKS = (ROOT / "core" / "Cargo.lock", ROOT / "linux" / "Cargo.lock")
 EXPECTED = {
-    "hashtree-blossom": "0.3.5",
-    "hashtree-resolver": "0.3.4",
-    "hashtree-updater": "0.3.6",
+    "hashtree-blossom": "0.3.6",
+    "hashtree-resolver": "0.3.5",
+    "hashtree-updater": "0.3.7",
     "nvpn-fips-core": "0.4.132",
     "nvpn-fips-endpoint": "0.4.132",
     "nvpn-fips-tcp": "0.2.7",
     "nvpn-fips-tcp-endpoint": "0.2.66",
     "hashtree-config": "0.2.86",
-    "hashtree-core": "0.3.5",
-    "hashtree-index": "0.3.7",
-    "hashtree-lmdb": "0.3.8",
-    "hashtree-fips-transport": "0.5.6",
-    "hashtree-network": "0.4.3",
+    "hashtree-core": "0.3.6",
+    "hashtree-index": "0.3.8",
+    "hashtree-lmdb": "0.3.9",
+    "hashtree-fips-transport": "0.5.7",
+    "hashtree-network": "0.4.4",
     "nostr-pubsub": "0.1.26",
     "nostr-pubsub-fips": "0.7.3",
     "nostr-pubsub-reconcile": "0.1.5",
@@ -154,9 +154,9 @@ class DependencyLockConsistencyTests(unittest.TestCase):
         self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp = \{ version = "=0\.2\.7" \}$', "fips-tcp must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp-endpoint = \{ version = "=0\.2\.66" \}$', "fips-tcp-endpoint must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^hashtree-config = "=0\.2\.86"$', "Hashtree config must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-core = "=0\.3\.5"$', "Hashtree core must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-fips-transport = "=0\.5\.6"$', "Hashtree/FIPS transport must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-network = "=0\.4\.3"$', "Hashtree network must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-core = "=0\.3\.6"$', "Hashtree core must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-fips-transport = "=0\.5\.7"$', "Hashtree/FIPS transport must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-network = "=0\.4\.4"$', "Hashtree network must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-identity = "=0\.6\.0"$', "nostr-identity must stay on the gated release")
         self.assertIn(f'nostr-pubsub = "={EXPECTED["nostr-pubsub"]}"', manifest.splitlines())
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-fips = "=0\.7\.3"$', "nostr-pubsub-fips must stay on the gated release")
