@@ -8,10 +8,16 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ISOLATED_BASE_IMAGE = "ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
+ISOLATED_APT_PROFILE = "ubuntu-noble"
+ISOLATED_RUNTIME_PACKAGES = ("libdbus-1-3",)
 
 
 def linux_ca_file(configured: Path | None) -> Path:
@@ -23,7 +29,62 @@ def linux_ca_file(configured: Path | None) -> Path:
     raise ValueError("isolated check needs a CA bundle; pass --ca-file")
 
 
-def isolated_check(cli: Path, ca_file: Path, app: bool, environment: dict) -> subprocess.CompletedProcess:
+def isolated_runtime_tag() -> str:
+    pinned_apt = ROOT / "linux/scripts/pinned-apt.sh"
+    snapshots = ROOT / "linux/build-inputs/apt-snapshots.tsv"
+    digest = hashlib.sha256()
+    digest.update(ISOLATED_BASE_IMAGE.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(ISOLATED_APT_PROFILE.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(" ".join(ISOLATED_RUNTIME_PACKAGES).encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(pinned_apt.read_bytes())
+    digest.update(b"\0")
+    digest.update(snapshots.read_bytes())
+    return f"iris-release-updater-ubuntu2404:{digest.hexdigest()[:16]}"
+
+
+def ensure_isolated_runtime_image(ca_file: Path, environment: dict) -> str:
+    tag = isolated_runtime_tag()
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", tag],
+        env=environment, capture_output=True, text=True, timeout=30,
+    )
+    if inspect.returncode == 0:
+        return tag
+    pinned_apt = ROOT / "linux/scripts/pinned-apt.sh"
+    snapshots = ROOT / "linux/build-inputs/apt-snapshots.tsv"
+    packages = " ".join(ISOLATED_RUNTIME_PACKAGES)
+    with tempfile.TemporaryDirectory(prefix="iris-release-updater-image-") as context_dir:
+        context = Path(context_dir)
+        shutil.copy2(pinned_apt, context / "pinned-apt.sh")
+        shutil.copy2(snapshots, context / "apt-snapshots.tsv")
+        shutil.copy2(ca_file, context / "ca.pem")
+        (context / "Dockerfile").write_text(
+            f"FROM {ISOLATED_BASE_IMAGE}\n"
+            "COPY pinned-apt.sh /opt/iris-build/scripts/pinned-apt.sh\n"
+            "COPY apt-snapshots.tsv /opt/iris-build/build-inputs/apt-snapshots.tsv\n"
+            "COPY ca.pem /etc/ssl/certs/ca-certificates.crt\n"
+            f"RUN bash /opt/iris-build/scripts/pinned-apt.sh {ISOLATED_APT_PROFILE} {packages} \\\n"
+            "  && rm -rf /opt/iris-build /etc/ssl/certs/ca-certificates.crt /var/lib/apt/lists/*\n"
+        )
+        build = subprocess.run(
+            ["docker", "build", "--platform", "linux/amd64", "--tag", tag, str(context)],
+            env=environment, capture_output=True, text=True, timeout=600,
+        )
+        if build.returncode != 0:
+            raise ValueError(f"failed to build isolated updater runtime image: {build.stdout}{build.stderr}")
+    return tag
+
+
+def isolated_check(
+    cli: Path,
+    ca_file: Path,
+    app: bool,
+    environment: dict,
+    runtime_image: str = ISOLATED_BASE_IMAGE,
+) -> subprocess.CompletedProcess:
     name = "iris-release-update-" + uuid.uuid4().hex
     arguments = [
         "docker", "run", "--rm", "--name", name, "--read-only",
@@ -32,7 +93,7 @@ def isolated_check(cli: Path, ca_file: Path, app: bool, environment: dict) -> su
         "--mount", f"type=bind,source={cli},target=/release/iris,readonly",
         "--mount", f"type=bind,source={ca_file},target=/release/ca.pem,readonly",
         "--env", "SSL_CERT_FILE=/release/ca.pem", "--entrypoint", "/release/iris",
-        "ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852",
+        runtime_image,
         "--data-dir", "/profile",
         "update", "check", "--source", "hashtree", "--json",
     ]
@@ -55,16 +116,18 @@ def verify(cli: Path, tag: str, *, isolated_linux: bool = False,
         name: value for name, value in os.environ.items()
         if not name.startswith(("IRIS_UPDATE_", "IRIS_FIPS_"))
     }
+    runtime_image = ISOLATED_BASE_IMAGE
     if isolated_linux:
         with cli.open("rb") as executable:
             header = executable.read(20)
         if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
             raise ValueError("isolated check requires the attested Linux x64 CLI executable")
         ca_file = linux_ca_file(ca_file)
+        runtime_image = ensure_isolated_runtime_image(ca_file, environment)
     checks = []
     for app in (False, True):
         if isolated_linux:
-            result = isolated_check(cli, ca_file, app, environment)
+            result = isolated_check(cli, ca_file, app, environment, runtime_image=runtime_image)
         else:
             with tempfile.TemporaryDirectory(prefix="iris-release-update-") as data_dir:
                 arguments = [str(cli), "--data-dir", data_dir,

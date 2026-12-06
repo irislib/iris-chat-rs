@@ -309,8 +309,18 @@ import os
 import sys
 from pathlib import Path
 
+args = sys.argv[1:]
+if args[:2] == ["image", "inspect"]:
+    if os.environ.get("CHECK_FIXTURE_IMAGE_PRESENT"):
+        sys.exit(0)
+    sys.exit(1)
+if args[:1] == ["build"]:
+    dockerfile = (Path(args[-1]) / "Dockerfile").read_text()
+    with Path(os.environ["CHECK_FIXTURE_RECEIPT"]).open("a") as output:
+        output.write(json.dumps({"arguments": args, "dockerfile": dockerfile}) + "\\n")
+    sys.exit(0)
 with Path(os.environ["CHECK_FIXTURE_RECEIPT"]).open("a") as output:
-    output.write(json.dumps({"arguments": sys.argv[1:]}) + "\\n")
+    output.write(json.dumps({"arguments": args}) + "\\n")
 if os.environ.get("CHECK_FIXTURE_DOCKER_FAIL"):
     print("no current peer observation", file=sys.stderr)
     sys.exit(1)
@@ -334,7 +344,16 @@ print(json.dumps({"tag": tag, "verified": True,
             env=env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        calls = [call["arguments"] for call in self.calls()]
+        records = self.calls()
+        self.assertEqual(len(records), 3)
+        build_call = records[0]
+        self.assertEqual(build_call["arguments"][:3], ["build", "--platform", "linux/amd64"])
+        built_tag = build_call["arguments"][build_call["arguments"].index("--tag") + 1]
+        self.assertRegex(built_tag, r"^iris-release-updater-ubuntu2404:[0-9a-f]{16}$")
+        self.assertRegex(build_call["dockerfile"], r"^FROM ubuntu:24\.04@sha256:[0-9a-f]{64}\n")
+        self.assertIn("pinned-apt.sh ubuntu-noble libdbus-1-3", build_call["dockerfile"])
+        self.assertIn("rm -rf /opt/iris-build /etc/ssl/certs/ca-certificates.crt", build_call["dockerfile"])
+        calls = [record["arguments"] for record in records[1:]]
         self.assertEqual(len(calls), 2)
         self.assertNotEqual(calls[0][calls[0].index("--name") + 1],
                             calls[1][calls[1].index("--name") + 1])
@@ -344,7 +363,7 @@ print(json.dumps({"tag": tag, "verified": True,
             self.assertEqual(arguments[arguments.index("--network") + 1], "bridge")
             self.assertEqual(arguments[arguments.index("--platform") + 1], "linux/amd64")
             runtime = arguments[arguments.index("--entrypoint") + 2]
-            self.assertRegex(runtime, r"^ubuntu:24\.04@sha256:[0-9a-f]{64}$")
+            self.assertEqual(runtime, built_tag)
             mounts = [arguments[i + 1] for i, arg in enumerate(arguments) if arg == "--mount"]
             self.assertEqual(mounts, [f"type=bind,source={linux.resolve()},target=/release/iris,readonly",
                                       f"type=bind,source={ca.resolve()},target=/release/ca.pem,readonly"])
@@ -365,7 +384,8 @@ print(json.dumps({"tag": tag, "verified": True,
         result = subprocess.run(
             [sys.executable, str(ROOT / "scripts/check-release-updater.py"),
              "--cli", str(linux), "--tag", "v2026.10.1.7", "--isolated-linux", "--ca-file", str(ca)],
-            env={**env, "CHECK_FIXTURE_DOCKER_FAIL": "1"}, capture_output=True, text=True, timeout=10,
+            env={**env, "CHECK_FIXTURE_DOCKER_FAIL": "1", "CHECK_FIXTURE_IMAGE_PRESENT": "1"},
+            capture_output=True, text=True, timeout=10,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no current peer observation", result.stderr)
