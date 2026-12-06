@@ -9,6 +9,7 @@ both public TestFlight and the App Store in one GitHub Actions dispatch.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +20,8 @@ import sys
 import time
 import zipfile
 
+import apple_connect_api
+import ios_adhoc_prepare
 import ios_runtime_acceptance as acceptance
 
 
@@ -27,6 +30,14 @@ DEFAULT_BUNDLE_ID = "fi.siriusbusiness.irischat"
 SETTINGS_BUNDLE_ID = "com.apple.Preferences"
 CRASH_PREFIXES = ("IrisChat", "NotificationService", "ShareExtension")
 ROLES = ("app", "notification-service", "share-extension")
+ROLE_BUNDLE_SUFFIXES = {
+    "app": "",
+    "notification-service": ".NotificationService",
+    "share-extension": ".ShareExtension",
+}
+DEFAULT_MINIMUM_FREE_BYTES = 512 * 1024 * 1024
+SECURITY_TOOL = Path("/usr/bin/security")
+CODESIGN_TOOL = Path("/usr/bin/codesign")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -207,31 +218,294 @@ def observe_phase(name: str, expected_state: str, min_seconds: float,
     }
 
 
+def _file_binding(path: Path) -> dict[str, str]:
+    resolved = path.resolve()
+    return {"path": str(resolved), "sha256": sha256_file(resolved)}
+
+
+def _write_bound_json(path: Path, payload: object) -> dict[str, str]:
+    sha = write_evidence(path, payload)
+    return {"path": str(path.resolve()), "sha256": sha}
+
+
+def _find_connected_device(inventory_payload: dict, selector: str) -> tuple[str, str]:
+    devices = inventory_payload.get("result", {}).get("devices", [])
+    matches = []
+    for row in devices:
+        identifier = str(row.get("identifier") or "")
+        udid = str(row.get("hardwareProperties", {}).get("udid") or "")
+        if selector in (identifier, udid) and identifier and udid:
+            matches.append((row, identifier, udid))
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected 1 device matching {selector!r} in devicectl inventory, found {len(matches)}")
+    row, coredevice_id, udid = matches[0]
+    if row.get("connectionProperties", {}).get("tunnelState") != "connected":
+        raise RuntimeError("Target physical device is not connected in devicectl inventory")
+    return coredevice_id, udid
+
+
+def _local_codesigning_sha1s(runner=run_cmd) -> set[str]:
+    proc = runner([str(SECURITY_TOOL), "find-identity", "-v", "-p", "codesigning"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"security find-identity failed: {proc.stderr.strip()}")
+    rows = re.findall(r'(?m)^[ \t]*[0-9]+\)[ \t]+([0-9A-Fa-f]{40})[ \t]+"[^\r\n]*"[ \t]*$', proc.stdout)
+    return {row.upper() for row in rows}
+
+
+def _select_adhoc_profiles_and_cert(
+    api_payload: dict,
+    *,
+    bundle_id: str,
+    udid: str,
+    certificate_path: Path | None,
+    runner=run_cmd,
+) -> tuple[dict[str, dict], bytes]:
+    included = {
+        (item.get("type"), item.get("id")): item
+        for item in api_payload.get("included", [])
+        if isinstance(item, dict)
+    }
+    expected_bundle_ids = {role: f"{bundle_id}{suffix}" for role, suffix in ROLE_BUNDLE_SUFFIXES.items()}
+    explicit_cert_der = certificate_path.read_bytes() if certificate_path is not None else None
+    explicit_cert_sha256 = sha256_bytes(explicit_cert_der) if explicit_cert_der is not None else None
+    local_sha1s = None if explicit_cert_der is not None else _local_codesigning_sha1s(runner=runner)
+
+    candidates: dict[str, list[tuple[str, dict, dict[str, bytes]]]] = {role: [] for role in ROLES}
+    for row in api_payload.get("data", []):
+        attrs = row.get("attributes") or {}
+        if attrs.get("profileType") != "IOS_APP_ADHOC" or attrs.get("profileState") != "ACTIVE":
+            continue
+        rels = row.get("relationships") or {}
+        bid_ref = (rels.get("bundleId") or {}).get("data") or {}
+        bid_item = included.get((bid_ref.get("type"), bid_ref.get("id"))) or {}
+        profile_bundle_id = (bid_item.get("attributes") or {}).get("identifier")
+        role = next((name for name, target in expected_bundle_ids.items() if target == profile_bundle_id), None)
+        if role is None:
+            continue
+        dev_refs = (rels.get("devices") or {}).get("data") or []
+        profile_udids = [
+            str((included.get((ref.get("type"), ref.get("id"))) or {}).get("attributes", {}).get("udid") or "")
+            for ref in dev_refs
+        ]
+        if profile_udids != [udid]:
+            continue
+        cert_map: dict[str, bytes] = {}
+        for ref in (rels.get("certificates") or {}).get("data") or []:
+            cert_item = included.get((ref.get("type"), ref.get("id"))) or {}
+            encoded = (cert_item.get("attributes") or {}).get("certificateContent")
+            if not isinstance(encoded, str) or not encoded:
+                continue
+            der = base64.b64decode(encoded, validate=True)
+            if explicit_cert_sha256 is not None:
+                if sha256_bytes(der) == explicit_cert_sha256:
+                    cert_map[explicit_cert_sha256] = der
+            elif local_sha1s is not None and hashlib.sha1(der).hexdigest().upper() in local_sha1s:
+                cert_map[sha256_bytes(der)] = der
+        if not cert_map:
+            continue
+        candidates[role].append((str(attrs.get("expirationDate") or ""), row, cert_map))
+
+    missing = [role for role in ROLES if not candidates[role]]
+    if missing:
+        raise RuntimeError(
+            "Missing active single-device IOS_APP_ADHOC provisioning profile(s) for roles: "
+            + ", ".join(missing)
+        )
+    if explicit_cert_der is not None:
+        cert_sha = explicit_cert_sha256
+        cert_der = explicit_cert_der
+    else:
+        shared_certs: set[str] | None = None
+        all_certs: dict[str, bytes] = {}
+        for role in ROLES:
+            role_certs: set[str] = set()
+            for _, _, cert_map in candidates[role]:
+                role_certs.update(cert_map)
+                all_certs.update(cert_map)
+            shared_certs = role_certs if shared_certs is None else shared_certs & role_certs
+        if not shared_certs or len(shared_certs) != 1:
+            raise RuntimeError(
+                f"Expected 1 local distribution certificate shared by all AdHoc profiles, found {len(shared_certs or ())}"
+            )
+        cert_sha = next(iter(shared_certs))
+        cert_der = all_certs[cert_sha]
+
+    selected: dict[str, dict] = {}
+    for role in ROLES:
+        matching = [(exp, row) for exp, row, cert_map in candidates[role] if cert_sha in cert_map]
+        matching.sort(key=lambda item: item[0], reverse=True)
+        selected[role] = matching[0][1]
+    return selected, cert_der
+
+
+def prepare_adhoc_artifacts(
+    args: argparse.Namespace,
+    candidate: dict,
+    ipa_path: Path,
+    manifest_path: Path,
+    work: Path,
+    *,
+    runner=run_cmd,
+    asc_request=apple_connect_api.request,
+    preparer=ios_adhoc_prepare.prepare,
+    wall_clock=time.time,
+) -> tuple[Path, Path, Path, str]:
+    prep_dir = work / "adhoc-prep"
+    prep_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.release_acceptance is not None:
+        acceptance_binding = _file_binding(args.release_acceptance)
+    else:
+        release_proc = runner([
+            "gh", "release", "view", args.tag, "--repo", args.repo,
+            "--json", "isDraft,isImmutable,isPrerelease,tagName",
+        ])
+        if release_proc.returncode != 0:
+            raise RuntimeError(f"gh release view failed: {release_proc.stderr.strip()}")
+        meta = json.loads(release_proc.stdout or "{}")
+        if (meta.get("tagName") != args.tag or meta.get("isDraft") is not False
+                or meta.get("isPrerelease") is not False or meta.get("isImmutable") is not True):
+            raise RuntimeError(f"GitHub Release {args.tag} is not a published immutable stable release")
+        acceptance_binding = _write_bound_json(prep_dir / "release-acceptance.json", {
+            "passed": True,
+            "release_immutable": True,
+            "tag": candidate["tag"],
+            "commit": candidate["source_commit"],
+            "ipa": {
+                "sha256": candidate["ipa_sha256"],
+                "exact_run_bound": True,
+                "release_attestation_verified": True,
+            },
+            "canonical_manifest": {"sha256": candidate["manifest_sha256"]},
+        })
+
+    inventory_path = prep_dir / "inventory.json"
+    inventory_payload = run_devicectl_json(["list", "devices"], inventory_path, runner=runner)
+    observed_utc = wall_clock()
+    coredevice_id, udid = _find_connected_device(inventory_payload, args.device)
+    reservation_binding = _write_bound_json(prep_dir / "reservation.json", {
+        "device": udid,
+        "coredevice_id": coredevice_id,
+        "started_utc": observed_utc - 5.0,
+        "expires_utc": observed_utc + 900.0,
+    })
+    authorization_path = prep_dir / "authorization.json"
+    authorization_binding = _write_bound_json(authorization_path, {
+        "route": acceptance.ADHOC_CHANNEL,
+        "direct_install_authorized": True,
+    })
+
+    profiles_api = asc_request(
+        "GET",
+        "profiles",
+        params={
+            "filter[profileType]": "IOS_APP_ADHOC",
+            "filter[profileState]": "ACTIVE",
+            "include": "bundleId,devices,certificates",
+            "limit": "200",
+        },
+    )
+    api_observed_utc = wall_clock()
+    selected_profiles, cert_der = _select_adhoc_profiles_and_cert(
+        profiles_api,
+        bundle_id=args.bundle_id,
+        udid=udid,
+        certificate_path=args.certificate,
+        runner=runner,
+    )
+    if args.certificate is not None:
+        certificate_binding = _file_binding(args.certificate)
+    else:
+        cert_out = prep_dir / "distribution-cert.der"
+        cert_out.write_bytes(cert_der)
+        certificate_binding = _file_binding(cert_out)
+
+    profile_inputs: dict[str, dict] = {}
+    for role in ROLES:
+        row = selected_profiles[role]
+        raw_profile = base64.b64decode(row["attributes"]["profileContent"], validate=True)
+        prof_path = prep_dir / f"{role}.mobileprovision"
+        prof_path.write_bytes(raw_profile)
+        api_path = prep_dir / f"{role}-profile-api.json"
+        profile_inputs[role] = {
+            "profile": _file_binding(prof_path),
+            "api": _write_bound_json(api_path, {"data": [row]}),
+            "api_observed_utc": api_observed_utc,
+        }
+
+    config = {
+        "schema": "iris-adhoc-preparation-input-v1",
+        "candidate": candidate,
+        "ipa": _file_binding(ipa_path),
+        "manifest": _file_binding(manifest_path),
+        "release_acceptance": acceptance_binding,
+        "authorization": authorization_binding,
+        "target": {
+            "device": udid,
+            "coredevice_id": coredevice_id,
+            "observed_utc": observed_utc,
+            "inventory": _file_binding(inventory_path),
+            "reservation": reservation_binding,
+        },
+        "certificate": certificate_binding,
+        "profiles": profile_inputs,
+        "tools": {
+            "security": _file_binding(SECURITY_TOOL),
+            "codesign": _file_binding(CODESIGN_TOOL),
+        },
+        "minimum_free_bytes": DEFAULT_MINIMUM_FREE_BYTES,
+    }
+    input_binding = _write_bound_json(prep_dir / "adhoc-input.json", config)
+    out_dir = work / "adhoc-output"
+    prep_receipt = preparer(input_binding, out_dir, execute=True)
+    if prep_receipt.get("passed") is not True:
+        raise RuntimeError("Automated AdHoc preparation did not pass")
+    return Path(prep_receipt["appPath"]), out_dir / "preparation.json", authorization_path, coredevice_id
+
+
 def verify_device(args: argparse.Namespace, *, runner=run_cmd,
-                  clock=time.monotonic, sleeper=time.sleep) -> dict:
+                  clock=time.monotonic, sleeper=time.sleep,
+                  asc_request=apple_connect_api.request,
+                  preparer=ios_adhoc_prepare.prepare,
+                  wall_clock=time.time) -> dict:
     if args.foreground_seconds < 10 or args.background_seconds < 15:
         raise RuntimeError("ios-release-upgrade-v4 requires foreground >= 10s and background >= 15s")
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    candidate, _, _ = load_candidate(
+    candidate, ipa_path, manifest_path = load_candidate(
         args.tag, args.repo, args.bundle_id, work, args.ipa, args.manifest, runner=runner
     )
+    device_target = args.device
+    adhoc_app = args.adhoc_app
+    adhoc_preparation = args.adhoc_preparation
+    adhoc_authorization = args.adhoc_authorization
+    if getattr(args, "prepare_adhoc", False):
+        if args.channel != acceptance.ADHOC_CHANNEL:
+            raise RuntimeError("--prepare-adhoc requires --channel authorized-production-adhoc")
+        if adhoc_app or adhoc_preparation or adhoc_authorization:
+            raise RuntimeError(
+                "--prepare-adhoc cannot be combined with --adhoc-app, --adhoc-preparation, or --adhoc-authorization"
+            )
+        adhoc_app, adhoc_preparation, adhoc_authorization, device_target = prepare_adhoc_artifacts(
+            args, candidate, ipa_path, manifest_path, work,
+            runner=runner, asc_request=asc_request, preparer=preparer, wall_clock=wall_clock,
+        )
     before_apps = run_devicectl_json(
-        ["device", "info", "apps", "--device", args.device, "--bundle-id", args.bundle_id],
+        ["device", "info", "apps", "--device", device_target, "--bundle-id", args.bundle_id],
         work / "apps-before.json", runner=runner,
     )
     previous_build = args.previous_build or str(find_installed_app(before_apps, args.bundle_id)["bundleVersion"])
     before_crashes = list_crash_names(run_devicectl_json(
-        ["device", "info", "files", "--device", args.device, "--domain-type", "systemCrashLogs"],
+        ["device", "info", "files", "--device", device_target, "--domain-type", "systemCrashLogs"],
         work / "crashes-before.json", runner=runner,
     ))
 
     installation_sha = None
     if args.channel == acceptance.ADHOC_CHANNEL:
-        if not (args.adhoc_app and args.adhoc_preparation and args.adhoc_authorization):
-            raise RuntimeError("authorized-production-adhoc requires --adhoc-app, --adhoc-preparation, and --adhoc-authorization")
+        if not (adhoc_app and adhoc_preparation and adhoc_authorization):
+            raise RuntimeError("authorized-production-adhoc requires --adhoc-app, --adhoc-preparation, and --adhoc-authorization (or --prepare-adhoc)")
         install_payload = run_devicectl_json(
-            ["device", "install", "app", "--device", args.device, str(args.adhoc_app)],
+            ["device", "install", "app", "--device", device_target, str(adhoc_app)],
             work / "install.json", runner=runner,
         )
         installation_sha = write_evidence(work / "installation-record.json", {
@@ -239,7 +513,7 @@ def verify_device(args: argparse.Namespace, *, runner=run_cmd,
         })
 
     after_apps = run_devicectl_json(
-        ["device", "info", "apps", "--device", args.device, "--bundle-id", args.bundle_id],
+        ["device", "info", "apps", "--device", device_target, "--bundle-id", args.bundle_id],
         work / "apps-after.json", runner=runner,
     )
     installed = find_installed_app(after_apps, args.bundle_id)
@@ -251,47 +525,47 @@ def verify_device(args: argparse.Namespace, *, runner=run_cmd,
     executable_hint = f"/{Path(str(installed['url'])).name}/"
 
     launch = run_devicectl_json(
-        ["device", "process", "launch", "--device", args.device, "--terminate-existing", args.bundle_id],
+        ["device", "process", "launch", "--device", device_target, "--terminate-existing", args.bundle_id],
         work / "launch-foreground.json", runner=runner,
     )
     pid = int(launch["result"]["process"]["processIdentifier"])
-    fg = observe_phase("foreground", "foreground", args.foreground_seconds, args.device,
+    fg = observe_phase("foreground", "foreground", args.foreground_seconds, device_target,
                        executable_hint, pid, args.sample_interval, work,
                        runner=runner, clock=clock, sleeper=sleeper)
 
     run_devicectl_json(
-        ["device", "process", "launch", "--device", args.device, SETTINGS_BUNDLE_ID],
+        ["device", "process", "launch", "--device", device_target, SETTINGS_BUNDLE_ID],
         work / "launch-settings.json", runner=runner,
     )
-    bg = observe_phase("background", "background-suspended", args.background_seconds, args.device,
+    bg = observe_phase("background", "background-suspended", args.background_seconds, device_target,
                        executable_hint, pid, args.sample_interval, work,
                        runner=runner, clock=clock, sleeper=sleeper)
 
     run_devicectl_json(
-        ["device", "process", "launch", "--device", args.device, args.bundle_id],
+        ["device", "process", "launch", "--device", device_target, args.bundle_id],
         work / "launch-resume.json", runner=runner,
     )
-    resumed = observe_phase("resume", "foreground", 1.5, args.device,
+    resumed = observe_phase("resume", "foreground", 1.5, device_target,
                             executable_hint, pid, min(args.sample_interval, 0.75), work,
                             runner=runner, clock=clock, sleeper=sleeper)
 
     run_devicectl_json(
-        ["device", "process", "terminate", "--device", args.device, "--pid", str(pid)],
+        ["device", "process", "terminate", "--device", device_target, "--pid", str(pid)],
         work / "terminate.json", runner=runner,
     )
     cold = run_devicectl_json(
-        ["device", "process", "launch", "--device", args.device, args.bundle_id],
+        ["device", "process", "launch", "--device", device_target, args.bundle_id],
         work / "launch-cold.json", runner=runner,
     )
     cold_pid = int(cold["result"]["process"]["processIdentifier"])
     if cold_pid == pid:
         raise RuntimeError("Cold relaunch reused the terminated PID")
-    cold_phase = observe_phase("cold_relaunch", "foreground", 1.5, args.device,
+    cold_phase = observe_phase("cold_relaunch", "foreground", 1.5, device_target,
                                executable_hint, cold_pid, min(args.sample_interval, 0.75), work,
                                runner=runner, clock=clock, sleeper=sleeper)
 
     after_crashes = list_crash_names(run_devicectl_json(
-        ["device", "info", "files", "--device", args.device, "--domain-type", "systemCrashLogs"],
+        ["device", "info", "files", "--device", device_target, "--domain-type", "systemCrashLogs"],
         work / "crashes-after.json", runner=runner,
     ))
     new_crashes = sorted(after_crashes - before_crashes)
@@ -314,8 +588,9 @@ def verify_device(args: argparse.Namespace, *, runner=run_cmd,
     }
     if args.channel == acceptance.ADHOC_CHANNEL:
         assert installation_sha is not None
+        assert adhoc_preparation is not None and adhoc_authorization is not None
         installation["production_adhoc"] = build_adhoc_proof(
-            args.adhoc_preparation, args.adhoc_authorization, installation_sha, candidate
+            adhoc_preparation, adhoc_authorization, installation_sha, candidate
         )
 
     raw_receipt = {
@@ -389,6 +664,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--adhoc-app", type=Path)
     parser.add_argument("--adhoc-preparation", type=Path)
     parser.add_argument("--adhoc-authorization", type=Path)
+    parser.add_argument(
+        "--prepare-adhoc",
+        action="store_true",
+        help="Fetch active App Store Connect AdHoc profiles and run ios_adhoc_prepare.py --execute before installing.",
+    )
+    parser.add_argument("--certificate", type=Path, help="Optional DER distribution certificate for --prepare-adhoc.")
+    parser.add_argument("--release-acceptance", type=Path, help="Optional prebuilt release-acceptance JSON for --prepare-adhoc.")
     parser.add_argument("--ipa", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID)

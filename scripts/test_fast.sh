@@ -35,9 +35,11 @@ run_step() {
 static_status=0
 lint_status=0
 
-parallel_step_start "palette parity" "${ROOT_DIR}/scripts/check-palettes"
-parallel_step_start "brand accent text guard" "${ROOT_DIR}/scripts/check-no-accent-text"
-parallel_step_start "source file size guard" "${ROOT_DIR}/scripts/check-source-file-sizes"
+if [[ "${IRIS_FAST_SKIP_STATIC_GUARDS:-0}" != "1" ]]; then
+  parallel_step_start "palette parity" "${ROOT_DIR}/scripts/check-palettes"
+  parallel_step_start "brand accent text guard" "${ROOT_DIR}/scripts/check-no-accent-text"
+  parallel_step_start "source file size guard" "${ROOT_DIR}/scripts/check-source-file-sizes"
+fi
 parallel_step_start "verification tier contract" "${ROOT_DIR}/scripts/check_verification_tiers.sh"
 parallel_step_start "parallel step harness" "${ROOT_DIR}/scripts/test-parallel-steps-harness.sh"
 parallel_step_start "reliability build reuse harness" \

@@ -121,6 +121,7 @@ jobs:
     environment: android-release
     env: &build_metadata
       CARGO_TARGET_DIR: ${{ github.workspace }}/cargo-target
+      CARGO_INCREMENTAL: "0"
       IRIS_APP_VERSION_NAME: ${{ needs.metadata.outputs.version_name }}
       IRIS_APP_VERSION_CODE: ${{ needs.metadata.outputs.version_code }}
       IRIS_BUILD_GIT_SHA: ${{ needs.metadata.outputs.short_sha }}

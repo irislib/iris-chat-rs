@@ -32,13 +32,18 @@ EOF
 }
 
 run_fast() {
+  # Fail in <1s on static/formatting violations before running clippy or tests.
+  ./scripts/check-palettes
+  ./scripts/check-no-accent-text
+  ./scripts/check-source-file-sizes
+  for crate in core chat-protocol protocol-ffi linux; do
+    cargo fmt --manifest-path "$crate/Cargo.toml" --check
+  done
   python3 scripts/test_native_lab.py
   for crate in core chat-protocol protocol-ffi; do
-    cargo fmt --manifest-path "$crate/Cargo.toml" --check
     cargo clippy --manifest-path "$crate/Cargo.toml" --locked --all-targets -- -D warnings
   done
-  cargo fmt --manifest-path linux/Cargo.toml --check
-  scripts/test_fast.sh --core-only
+  IRIS_FAST_SKIP_STATIC_GUARDS=1 scripts/test_fast.sh --core-only
 }
 
 build_health_args() {

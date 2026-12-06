@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iris_chat_core::{AppAction, AppReconciler, AppState, AppUpdate, FfiApp};
+use nostr::{Keys, ToBech32};
 use tempfile::TempDir;
 
 /// Cold start: create an account. The shell only calls `state()`
@@ -330,24 +331,6 @@ impl AppReconciler for StateCollector {
     }
 }
 
-fn ensure_account(temp: &TempDir, name: &str) -> String {
-    let app = FfiApp::new(
-        temp.path().to_string_lossy().to_string(),
-        String::new(),
-        "test".to_string(),
-    );
-    let inbox = ReconcilerInbox::install(&app);
-    app.dispatch(AppAction::CreateAccount {
-        name: name.to_string(),
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if Instant::now() > deadline {
-            panic!("account creation timeout for {name}");
-        }
-        if let Some(account) = inbox.state.lock().unwrap().account.clone() {
-            return account.npub;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+fn ensure_account(_temp: &TempDir, _name: &str) -> String {
+    Keys::generate().public_key().to_bech32().unwrap()
 }

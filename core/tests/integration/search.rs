@@ -6,7 +6,7 @@ use iris_chat_core::{
     classify_chat_input, AppAction, AppReconciler, AppState, AppUpdate, ChatInputShortcut,
     ChatKind, FfiApp,
 };
-use nostr::Keys;
+use nostr::{Keys, ToBech32};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -23,6 +23,9 @@ fn note_to_self_search_opens_one_real_conversation() {
         .search("note to self".into(), None, 20)
         .contacts
         .is_empty());
+    app.dispatch(AppAction::SetNostrRelays {
+        relay_urls: Vec::new(),
+    });
     app.dispatch(AppAction::CreateAccount {
         name: "Alice".into(),
     });
@@ -262,6 +265,9 @@ fn blocked_direct_chat_does_not_reappear_in_people() {
         "test".to_string(),
     );
     let inbox = ReconcilerInbox::install(&app);
+    app.dispatch(AppAction::SetNostrRelays {
+        relay_urls: Vec::new(),
+    });
     app.dispatch(AppAction::CreateAccount {
         name: "Alice".to_string(),
     });
@@ -386,6 +392,9 @@ fn ffi_search_returns_grouped_contacts_groups_and_messages() {
     );
     let inbox = ReconcilerInbox::install(&app);
 
+    app.dispatch(AppAction::SetNostrRelays {
+        relay_urls: Vec::new(),
+    });
     app.dispatch(AppAction::CreateAccount {
         name: "Alice".to_string(),
     });
@@ -616,29 +625,8 @@ impl AppReconciler for StateCollector {
     }
 }
 
-fn ensure_account(temp: &TempDir, name: &str) -> String {
-    let app = FfiApp::new(
-        temp.path().to_string_lossy().to_string(),
-        String::new(),
-        "test".to_string(),
-    );
-    let inbox = ReconcilerInbox::install(&app);
-    app.dispatch(AppAction::CreateAccount {
-        name: name.to_string(),
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if Instant::now() > deadline {
-            panic!("account creation timeout for {name}");
-        }
-        let snapshot = inbox.state.lock().unwrap().clone();
-        if let Some(account) = snapshot.account {
-            let npub = account.npub;
-            app.shutdown();
-            return npub;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+fn ensure_account(_temp: &TempDir, _name: &str) -> String {
+    Keys::generate().public_key().to_bech32().unwrap()
 }
 
 fn seed_messaging_support(conn: &Connection, owner: &str) {

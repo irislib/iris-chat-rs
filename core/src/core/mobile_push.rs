@@ -802,7 +802,11 @@ fn lookup_mobile_push_preview_after_short_wait(
     outer_event_id: &str,
     owner_pubkey_hex: &str,
 ) -> Option<MobilePushNotificationResolution> {
-    for delay_ms in [0_u64, 25, 75, 150, 300, 600, 1_200, 2_400] {
+    #[cfg(not(test))]
+    const WAIT_SCHEDULE_MS: &[u64] = &[0, 25, 75, 150, 300, 600, 1_200, 2_400];
+    #[cfg(test)]
+    const WAIT_SCHEDULE_MS: &[u64] = &[0, 5, 10, 20];
+    for &delay_ms in WAIT_SCHEDULE_MS {
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }

@@ -53,10 +53,13 @@ pub(super) async fn shutdown_shared_fips(
     if let Some(pubsub) = pubsub {
         pubsub.shutdown_shared().await;
     }
-    if let (Some(recent_peers), Ok(peers)) = (recent_peers, endpoint.peers().await) {
-        if let Ok(mut recent_peers) = recent_peers.write() {
-            if let Err(error) = recent_peers.observe_and_flush(&peers, crate::perflog::now_ms()) {
-                crate::perflog!("fips_recent_peers.shutdown error={error}");
+    if let Some(recent_peers) = recent_peers {
+        if let Ok(peers) = endpoint.peers().await {
+            if let Ok(mut recent_peers) = recent_peers.write() {
+                if let Err(error) = recent_peers.observe_and_flush(&peers, crate::perflog::now_ms())
+                {
+                    crate::perflog!("fips_recent_peers.shutdown error={error}");
+                }
             }
         }
     }

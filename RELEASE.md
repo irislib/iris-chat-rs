@@ -442,18 +442,21 @@ it. This review does not waive separate Apple distribution gates.
 Public release also requires the exact source commit and all ancestors to be
 available from the owned Hashtree source URL in `haps-release.json`. The
 maintainer publishes source with the existing signing identity; CI only reads
-it. Before attestation or public GitHub release creation, CI checks the tag,
-validated source and manifest agree, then uses the pinned Haps verifier and
-checksum-pinned helpers for a fresh fetch and complete-history traversal.
-Missing commits, shallow or incomplete history, and verification failures stop
-publication. No signing key is added to CI.
+it. After tag validation, CI runs a dedicated read-only `verify-public-source`
+job in parallel with the core gate, platform builds, and mesh resource checks,
+using the pinned Haps verifier and checksum-pinned helpers for a fresh fetch
+and complete-history traversal. Before attestation or public GitHub release
+creation, `release` requires that `verify-public-source` passed for the exact
+validated commit and confirms the tag, checkout, and immutable release manifest
+agree. Missing commits, shallow or incomplete history, and verification
+failures stop publication. No signing key is added to CI.
 
 The verifier explicitly reads from `https://cdn.iris.to` and
 `https://upload.iris.to`, starting with empty local clone and cache storage.
-The clone deadline is 2700 seconds, within a 60-minute publishing job.
-Complete ancestry traversal and every hash check remain required; timeouts
-still stop publication. These route and deadline settings do not establish
-faster cold verification.
+The clone deadline is 2700 seconds, within a 60-minute read-only verification
+job. Complete ancestry traversal and every hash check remain required; timeouts
+still stop publication. Running the cold check in parallel with builds avoids
+adding its wall-clock time sequentially after build completion.
 
 Bluetooth changes also require a physical iPhone/Android check before release.
 `--on-device` checks LAN visibility; it does not exercise Bluetooth, and the
@@ -707,7 +710,9 @@ If the host has no standard CA bundle, pass `--ca-file /path/to/ca.pem`.
 Preserve the JSON receipt with the release evidence. A failing isolated check
 blocks completion even when the native check succeeds.
 
-After the isolated check passes, publish the remaining local channels:
+After the isolated check passes, publish the remaining local channels (or use
+`./scripts/distribute all --tag "$release_tag"` to run `hashtree`, `homebrew`,
+and `zapstore` in order from one verified download of the canonical assets):
 
 ```bash
 ./scripts/distribute homebrew --tag "$release_tag" --check
@@ -751,7 +756,10 @@ In GitHub, open **Actions → iOS Distribution → Run workflow**.
   `testflight-public` and `app-store` in one Ubuntu workflow run.
 - For streamlined physical iPhone `ios-release-upgrade-v4` verification,
   acceptance recording, and `public-release` dispatch in one command, run
-  `python3 scripts/ios_release_verify.py --tag <tag> --device <id> --work <private-dir> [--record --submit]`.
+  `python3 scripts/ios_release_verify.py --tag <tag> --device <id> --work <private-dir> [--channel authorized-production-adhoc --prepare-adhoc] [--record --submit]`.
+  With `--prepare-adhoc`, the script fetches the active single-device AdHoc
+  profiles via App Store Connect API, binds fresh inventory and inputs, and runs
+  `scripts/ios_adhoc_prepare.py --execute` before installing and observing.
 - For App Store, choose automatic, manual, or phased release after approval.
   Automatic is the default.
 - Every iOS App Store release must advance the Apple-visible

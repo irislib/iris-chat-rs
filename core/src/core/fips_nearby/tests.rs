@@ -196,6 +196,47 @@ fn host_ble_attachment_is_single_owner_and_can_be_replaced_after_detach() {
         .is_ok());
 }
 
+fn spawn_test_ble_responder(
+    runtime: &tokio::runtime::Runtime,
+    adapter: fips_core::transport::ble::host::HostBleAdapter,
+) -> (
+    tokio::sync::oneshot::Receiver<fips_core::transport::ble::host::HostBleCommand>,
+    tokio::task::JoinHandle<()>,
+) {
+    use fips_core::transport::ble::host::{HostBleCommand, HostBleEvent};
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let handle = runtime.spawn(async move {
+        let mut first_tx = Some(first_tx);
+        while let Some(command) = adapter.next_command().await {
+            if let Some(tx) = first_tx.take() {
+                let _ = tx.send(command.clone());
+            }
+            let response = match command {
+                HostBleCommand::Listen { request_id, .. } => Some(HostBleEvent::Listening {
+                    request_id,
+                    psm: 0x81,
+                }),
+                HostBleCommand::StartAdvertising { request_id, .. } => {
+                    Some(HostBleEvent::AdvertisingStarted { request_id })
+                }
+                HostBleCommand::StopAdvertising { request_id } => {
+                    Some(HostBleEvent::AdvertisingStopped { request_id })
+                }
+                HostBleCommand::StartScanning { request_id } => {
+                    Some(HostBleEvent::ScanningStarted { request_id })
+                }
+                _ => None,
+            };
+            if let Some(event) = response {
+                if adapter.emit(event).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (first_rx, handle)
+}
+
 #[test]
 fn host_ble_starts_without_configured_relays() {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -212,16 +253,17 @@ fn host_ble_starts_without_configured_relays() {
         .runtime
         .block_on(async { HostBleIo::channel("mobile", "offline", 8) })
         .unwrap();
+    let (first_command_rx, responder) = spawn_test_ble_responder(&core.runtime, adapter);
     core.attach_host_ble(HostBleAttachment::new(io).with_background(true))
         .unwrap();
 
     core.reconcile_device_sync();
 
     let command = core.runtime.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(1), adapter.next_command())
+        tokio::time::timeout(std::time::Duration::from_secs(1), first_command_rx)
             .await
             .ok()
-            .flatten()
+            .and_then(Result::ok)
     });
     assert!(
         matches!(
@@ -253,6 +295,7 @@ fn host_ble_starts_without_configured_relays() {
         .unwrap()
         .clone();
     core.stop_device_sync_now();
+    responder.abort();
     assert_eq!(
         retained_pubsub.active_subscription_count().unwrap(),
         0,
@@ -266,7 +309,7 @@ fn host_ble_starts_without_configured_relays() {
 
 #[test]
 fn nearby_lan_changes_apply_when_host_ble_bridge_is_replaced() {
-    use fips_core::transport::ble::host::{HostBleCommand, HostBleEvent};
+    use fips_core::transport::ble::host::HostBleCommand;
 
     let directory = tempfile::TempDir::new().unwrap();
     let mut core = AppCore::new(
@@ -281,17 +324,20 @@ fn nearby_lan_changes_apply_when_host_ble_bridge_is_replaced() {
     core.preferences.nearby_enabled = true;
     core.preferences.nearby_lan_enabled = false;
 
-    let mut previous_adapter = None;
+    let mut previous_adapter: Option<tokio::task::JoinHandle<()>> = None;
     for (generation, enabled) in [false, true, false].into_iter().enumerate() {
         core.handle_action(AppAction::SetNearbyLanEnabled { enabled });
         // The native lifecycle closes the old bridge before constructing its
         // replacement. These are the same core operations used by that FFI path.
         core.detach_host_ble();
-        drop(previous_adapter.take());
+        if let Some(handle) = previous_adapter.take() {
+            handle.abort();
+        }
         let (io, adapter) = core
             .runtime
             .block_on(async { HostBleIo::channel("mobile", format!("settings-{generation}"), 32) })
             .unwrap();
+        let (first_command_rx, responder) = spawn_test_ble_responder(&core.runtime, adapter);
         core.attach_host_ble(HostBleAttachment::new(io)).unwrap();
         core.reconcile_device_sync();
 
@@ -306,27 +352,25 @@ fn nearby_lan_changes_apply_when_host_ble_bridge_is_replaced() {
             "LAN listener must match the requested setting after bridge replacement"
         );
         let command = core.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), adapter.next_command())
+            tokio::time::timeout(Duration::from_secs(2), first_command_rx)
                 .await
                 .expect("fresh BLE listener command")
                 .expect("live BLE command channel")
         });
-        let HostBleCommand::Listen { request_id, .. } = command else {
-            panic!("expected a fresh BLE listener, got {command:?}");
-        };
-        core.runtime
-            .block_on(adapter.emit(HostBleEvent::Listening {
-                request_id,
-                psm: 0x81,
-            }))
-            .unwrap();
+        assert!(
+            matches!(command, HostBleCommand::Listen { .. }),
+            "expected a fresh BLE listener, got {command:?}"
+        );
         assert!(
             core.host_ble_attached,
             "LAN changes must reattach Bluetooth"
         );
-        previous_adapter = Some(adapter);
+        previous_adapter = Some(responder);
     }
     core.stop_device_sync_now();
+    if let Some(handle) = previous_adapter.take() {
+        handle.abort();
+    }
 }
 
 #[test]

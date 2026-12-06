@@ -3,7 +3,10 @@ use futures_util::future::join_all;
 use nostr::RelayMessage;
 use nostr_double_ratchet::VerifiedAppKeysIndex;
 
+#[cfg(not(test))]
 const SIGNER_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const SIGNER_RELAY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_SIGNER_ROSTER_EVENTS: usize = 1024;
 
 struct RosterLookup {

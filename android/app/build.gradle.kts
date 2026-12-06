@@ -173,6 +173,45 @@ val hostLibraryFile =
             else -> "debug/libiris_chat_core.so"
         },
     )
+val androidArm64LibraryFile = generatedJniDir.get().asFile.resolve("arm64-v8a/libiris_chat_core.so")
+val rustBindingsLibrarySource =
+    providers.gradleProperty("iris.rustBindingsLibrary").orNull?.takeIf { it.isNotBlank() }
+        ?: run {
+            val requestedTasks = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }
+            val requestedJvmUnitTest = requestedTasks.any {
+                it.contains("UnitTest", ignoreCase = true) || it == "test" || it == "check"
+            }
+            if (requestedJvmUnitTest) {
+                "host"
+            } else {
+                val requestedRelease = requestedTasks.any {
+                    it.startsWith("assembleRelease") ||
+                        it.startsWith("bundleRelease") ||
+                        it.startsWith("assembleSelfHosted") ||
+                        it.startsWith("bundleSelfHosted") ||
+                        it == "buildRustAndroidRelease"
+                }
+                val requestedBeta = requestedTasks.any {
+                    it.startsWith("assembleBeta") ||
+                        it.startsWith("bundleBeta") ||
+                        it == "buildRustAndroidBeta"
+                }
+                val requestedDebugPackage = requestedTasks.any {
+                    it.startsWith("assembleDebug") ||
+                        it.startsWith("installDebug") ||
+                        it == "buildRustAndroidDebug"
+                }
+                val requestedAndroidSources =
+                    listOfNotNull(
+                        "android-release".takeIf { requestedRelease },
+                        "android-beta".takeIf { requestedBeta },
+                        "android-debug".takeIf { requestedDebugPackage },
+                    )
+                if (requestedAndroidSources.size == 1) requestedAndroidSources.single() else "host"
+            }
+        }
+val rustBindingsLibraryFile =
+    if (rustBindingsLibrarySource == "host") hostLibraryFile else androidArm64LibraryFile
 
 android {
     namespace = "to.iris.chat"
@@ -367,7 +406,6 @@ val buildRustHostDebug by tasks.registering(Exec::class) {
 val generateRustBindings by tasks.registering(Exec::class) {
     group = "rust"
     description = "Generate Kotlin bindings from the shared Rust UniFFI crate."
-    dependsOn(buildRustHostDebug)
     workingDir = rustAppDir
     environment("CARGO_TARGET_DIR", cargoTargetDir.absolutePath)
     doFirst {
@@ -384,7 +422,7 @@ val generateRustBindings by tasks.registering(Exec::class) {
         "--",
         "generate",
         "--library",
-        hostLibraryFile.absolutePath,
+        rustBindingsLibraryFile.absolutePath,
         "--language",
         "kotlin",
         "--no-format",
@@ -394,7 +432,8 @@ val generateRustBindings by tasks.registering(Exec::class) {
         rustAppDir.resolve("uniffi.toml").absolutePath,
     )
     inputs.file(rustAppDir.resolve("uniffi.toml"))
-    inputs.file(hostLibraryFile)
+    inputs.file(rustBindingsLibraryFile)
+    inputs.property("rustBindingsLibrarySource", rustBindingsLibrarySource)
     inputs.property("cargoTargetDir", cargoTargetDir.absolutePath)
     outputs.dir(generatedUniffiDir)
 }
@@ -507,9 +546,23 @@ val buildRustAndroidRelease =
         releaseMode = true,
     )
 
+val rustBindingsLibraryTask =
+    when (rustBindingsLibrarySource) {
+        "android-release" -> buildRustAndroidRelease
+        "android-beta" -> buildRustAndroidBeta
+        "android-debug" -> buildRustAndroidDebug
+        else -> buildRustHostDebug
+    }
+
+generateRustBindings.configure {
+    dependsOn(rustBindingsLibraryTask)
+}
+
 listOf(buildRustAndroidDebug, buildRustAndroidBeta, buildRustAndroidRelease).forEach { taskProvider ->
-    taskProvider.configure {
-        mustRunAfter(generateRustBindings)
+    if (taskProvider != rustBindingsLibraryTask) {
+        taskProvider.configure {
+            mustRunAfter(generateRustBindings)
+        }
     }
 }
 
@@ -519,6 +572,7 @@ tasks.withType<KotlinCompile>().configureEach {
 }
 
 tasks.withType<Test>().configureEach {
+    dependsOn(buildRustHostDebug)
     failOnNoDiscoveredTests = false
     systemProperty("jna.library.path", hostLibraryFile.parentFile.absolutePath)
 }

@@ -112,9 +112,11 @@ generate_swift_bindings_from_lib() {
   mkdir -p "$IOS_BINDINGS_DIR"
   if ! (
     cd "$CORE_DIR"
+    export CARGO_TARGET_DIR="${IRIS_MACOS_BINDGEN_TARGET_DIR:-$(macos_rust_target_root)}"
     cargo run -q --locked --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" -- generate \
       --library "$lib_path" \
       --language swift \
+      --no-format \
       --out-dir "$staging_dir" \
       --config "$CORE_DIR/uniffi.toml"
   ); then
@@ -402,6 +404,7 @@ PY
     cargo run --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" \
       --target-dir "$bindgen_target" --locked --offline -- generate \
       --library "$core_target/release/libiris_chat_core.dylib" --language swift \
+      --no-format \
       --out-dir "$generated" --config "$CORE_DIR/uniffi.toml"
   )
   mkdir -p "$IOS_BINDINGS_DIR"

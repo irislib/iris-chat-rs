@@ -87,6 +87,13 @@ jobs:
       - name: Check release dependency pins before builds
         run: python3 scripts/test_dependency_lock_consistency.py
 
+      - name: Run fast static checks before builds
+        run: |
+          set -Eeuo pipefail
+          ./scripts/check-palettes
+          ./scripts/check-no-accent-text
+          ./scripts/check-source-file-sizes
+
       - name: Install checksum-verified formatting compiler
         run: python3 scripts/release-build-inputs.py --install --work "$RUNNER_TEMP/iris-release-rust" --component rustfmt
 
@@ -205,16 +212,61 @@ jobs:
       sign_macos: true
     secrets: inherit
 
+  verify-public-source:
+    name: Verify complete public Hashtree source history
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      verified_commit: ${{ steps.public_source.outputs.verified_commit }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Checkout pinned public-source verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: mmalmi/haps
+          ref: 9a3753f78525aa36ec5086cff6f70d32edbffe52
+          path: .release-source-verifier
+          persist-credentials: false
+
+      - name: Require complete public Hashtree source history
+        id: public_source
+        env:
+          SOURCE_COMMIT: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$SOURCE_COMMIT"
+          python3 .release-source-verifier/scripts/bundle.py \
+            --target x86_64-unknown-linux-gnu \
+            --destination "$RUNNER_TEMP/source-tools" \
+            --cache "$RUNNER_TEMP/source-tools-cache"
+          python3 .release-source-verifier/scripts/verify-public-source.py \
+            --config "$GITHUB_WORKSPACE/haps-release.json" \
+            --commit "$SOURCE_COMMIT" \
+            --helpers "$RUNNER_TEMP/source-tools/libexec" \
+            --read-server https://cdn.iris.to \
+            --read-server https://upload.iris.to \
+            --clone-timeout 2700
+          echo "verified_commit=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
+
   release:
     name: Create GitHub release
     environment: release-publication
     needs:
       - validate
       - verify
+      - verify-public-source
       - build
       - mesh-resource
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       attestations: write
       contents: write
@@ -253,36 +305,19 @@ jobs:
             --notes RELEASE_NOTES.md \
             --out release-notes.md
 
-      - name: Checkout pinned public-source verifier
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: mmalmi/haps
-          ref: 9a3753f78525aa36ec5086cff6f70d32edbffe52
-          path: .release-source-verifier
-          persist-credentials: false
-
-      - name: Require complete public Hashtree source history
+      - name: Verify public source and manifest bindings
         env:
           SOURCE_COMMIT: ${{ needs.validate.outputs.sha }}
+          VERIFIED_PUBLIC_SOURCE_COMMIT: ${{ needs.verify-public-source.outputs.verified_commit }}
         run: |
           set -Eeuo pipefail
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$VERIFIED_PUBLIC_SOURCE_COMMIT" = "$SOURCE_COMMIT"
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$SOURCE_COMMIT"
           jq -e --arg tag "$RELEASE_TAG" --arg commit "$SOURCE_COMMIT" \
             '.tag == $tag and .commit == $commit' \
             "artifacts/iris-chat-${RELEASE_TAG}-manifest.json" >/dev/null
-          python3 .release-source-verifier/scripts/bundle.py \
-            --target x86_64-unknown-linux-gnu \
-            --destination "$RUNNER_TEMP/source-tools" \
-            --cache "$RUNNER_TEMP/source-tools-cache"
-          python3 .release-source-verifier/scripts/verify-public-source.py \
-            --config "$GITHUB_WORKSPACE/haps-release.json" \
-            --commit "$SOURCE_COMMIT" \
-            --helpers "$RUNNER_TEMP/source-tools/libexec" \
-            --read-server https://cdn.iris.to \
-            --read-server https://upload.iris.to \
-            --clone-timeout 2700
 
       - name: Attest release build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4

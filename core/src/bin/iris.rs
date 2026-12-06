@@ -634,6 +634,9 @@ impl CliApp {
             let state = self.app.state();
             fail_on_toast(&state)?;
             if self.network_runtime_ready(&state, require_protocol_idle) {
+                if state.preferences.nostr_relay_urls.is_empty() {
+                    return Ok(state);
+                }
                 let since = *ready_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= settle_for {
                     return Ok(state);
@@ -1976,7 +1979,9 @@ fn is_busy(state: &AppState) -> bool {
 }
 
 fn is_busy_or_syncing(state: &AppState) -> bool {
-    is_busy(state) || state.busy.syncing_network || has_pending_runtime_publishes(state)
+    is_busy(state)
+        || state.busy.syncing_network
+        || (!state.preferences.nostr_relay_urls.is_empty() && has_pending_runtime_publishes(state))
 }
 
 fn chat_kind(kind: &ChatKind) -> &'static str {

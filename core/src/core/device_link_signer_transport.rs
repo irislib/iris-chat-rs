@@ -81,6 +81,11 @@ async fn response(
     super::remote_signer_rpc::send_signer_event(client, &event).await
 }
 
+#[cfg(not(test))]
+const DEVICE_LINK_CONNECT_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const DEVICE_LINK_CONNECT_WAIT: Duration = Duration::from_millis(750);
+
 async fn serve(
     client: &Client,
     keys: &Keys,
@@ -97,7 +102,7 @@ async fn serve(
         client.add_relay(relay.clone()).await?;
     }
     client.connect().await;
-    client.wait_for_connection(Duration::from_secs(5)).await;
+    client.wait_for_connection(DEVICE_LINK_CONNECT_WAIT).await;
     anyhow::ensure!(
         !client
             .subscribe(

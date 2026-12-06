@@ -11,6 +11,8 @@ use tempfile::TempDir;
 fn run_iris(data_dir: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .arg("--json")
         .arg("--data-dir")
         .arg(data_dir)
@@ -33,6 +35,8 @@ fn run_iris(data_dir: &Path, args: &[&str]) -> Value {
 fn run_iris_error(data_dir: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .arg("--json")
         .arg("--data-dir")
         .arg(data_dir)
@@ -55,6 +59,8 @@ fn run_iris_error(data_dir: &Path, args: &[&str]) -> Value {
 fn start_iris(data_dir: &Path, args: &[&str]) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .arg("--json")
         .arg("--data-dir")
         .arg(data_dir)
@@ -121,6 +127,8 @@ fn whoami_does_not_emit_perf_logs_by_default() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .env_remove("IRIS_PERF_LOG")
         .arg("--data-dir")
         .arg(dir.path())
@@ -439,19 +447,22 @@ fn invite_create_group_create_relays_and_logout_are_scriptable() {
         .iter()
         .any(|member| member["user_id"] == bob_user_id));
 
+    let relay_one = iris_chat_core::local_relay::TestRelay::start();
+    let relay_two = iris_chat_core::local_relay::TestRelay::start();
     let relays = run_iris(
         dir.path(),
-        &[
-            "relay",
-            "set",
-            "wss://relay-one.example",
-            "wss://relay-two.example",
-        ],
+        &["relay", "set", relay_one.url(), relay_two.url()],
     );
     assert_eq!(
         relays["data"]["message_servers"].as_array().unwrap().len(),
         2
     );
+
+    let cleared_relays = run_iris(dir.path(), &["relay", "set"]);
+    assert!(cleared_relays["data"]["message_servers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     let deleted = run_iris(dir.path(), &["group", "delete", group_id]);
     assert_eq!(deleted["data"]["deleted"], true);
@@ -576,6 +587,7 @@ fn account_profile_preserves_omitted_fields_across_processes() {
         let output = Command::new(env!("CARGO_BIN_EXE_iris"))
             .env("HTREE_CONFIG_DIR", common::invite_server_config())
             .env("IRIS_DEMO_RELAYS", "")
+            .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
             .arg("--json")
             .arg("--data-dir")
             .arg(dir.path())

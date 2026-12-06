@@ -491,11 +491,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
                                workflow.split("\njobs:\n", 1)[1]))
-        self.assertEqual(set(jobs), {"validate", "verify", "mesh-resource", "build", "release"})
+        self.assertEqual(set(jobs), {"validate", "verify", "mesh-resource", "build", "verify-public-source", "release"})
         self.assertNotIn("    needs:", jobs["validate"])
         self.assertIn('echo "sha=$(git rev-parse HEAD)"', jobs["validate"])
         self.assertIn("git merge-base --is-ancestor HEAD origin/main", jobs["validate"])
-        for name in ("verify", "mesh-resource", "build"):
+        for check in ("./scripts/check-palettes", "./scripts/check-no-accent-text", "./scripts/check-source-file-sizes"):
+            self.assertIn(check, jobs["validate"])
+        for name in ("verify", "mesh-resource", "build", "verify-public-source"):
             with self.subTest(job=name):
                 self.assertEqual(re.findall(r"^    needs: (.+)$", jobs[name], re.MULTILINE), ["validate"])
                 self.assertNotIn("continue-on-error:", jobs[name])
@@ -507,10 +509,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         publish = jobs["release"].split("    runs-on:", 1)[0]
         self.assertEqual(re.findall(r"^    environment: (.+)$", publish, re.MULTILINE),
                          ["release-publication"])
-        for name in ("validate", "verify", "mesh-resource", "build"):
+        for name in ("validate", "verify", "mesh-resource", "build", "verify-public-source"):
             self.assertNotIn("release-publication", jobs[name])
         self.assertEqual(re.findall(r"^      - (.+)$", publish, re.MULTILINE),
-                         ["validate", "verify", "build", "mesh-resource"])
+                         ["validate", "verify", "verify-public-source", "build", "mesh-resource"])
         self.assertNotIn("    if:", publish)
         self.assertNotIn("continue-on-error:", jobs["release"])
 

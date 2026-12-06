@@ -56,6 +56,8 @@ fn dispatch_and_wait_state(
 fn run_iris(data_dir: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .arg("--json")
         .arg("--data-dir")
         .arg(data_dir)
@@ -80,6 +82,8 @@ fn run_iris(data_dir: &Path, args: &[&str]) -> Value {
 fn run_iris_capture(data_dir: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .arg("--json")
         .arg("--data-dir")
         .arg(data_dir)
@@ -156,6 +160,8 @@ fn state_contains_group(value: &Value, group_id: &str) -> bool {
 fn start_iris(data_dir: &Path, args: &[&str]) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_iris"))
         .env("HTREE_CONFIG_DIR", common::invite_server_config())
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .arg("--json")
         .arg("--data-dir")
         .arg(data_dir)

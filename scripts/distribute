@@ -15,14 +15,17 @@ CHECK_ONLY=0
 DOWNLOAD_DIR=""
 ASSET_DIR=""
 LOCAL_ASSETS=0
+VERIFIED_ALL_ASSETS=0
 RELEASE_URL=""
 PUBLISHED_AT=""
 
 usage() {
   cat <<'EOF'
-usage: ./scripts/distribute <hashtree|homebrew|zapstore> --tag <vYYYY.M.D[.N]> [--check] [--asset-dir <directory>]
+usage: ./scripts/distribute <hashtree|homebrew|zapstore|all> --tag <vYYYY.M.D[.N]> [--check] [--asset-dir <directory>]
 
 Promote exact, attested assets from an existing stable GitHub Release.
+Use 'all' to promote hashtree, homebrew, and zapstore in order using one
+verified download of the canonical release assets.
 The command never builds artifacts and never chooses a tag implicitly.
 
 Options:
@@ -75,7 +78,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$CHANNEL" in
-  hashtree|homebrew|zapstore) ;;
+  hashtree|homebrew|zapstore|all) ;;
   -h|--help|help|"")
     usage
     exit 0
@@ -92,7 +95,7 @@ if [[ ! "$TAG" =~ ^v[0-9]{4}\.[1-9][0-9]?\.[1-9][0-9]?(\.[1-9][0-9]?)?$ ]]; then
   exit 2
 fi
 
-if [[ "$CHANNEL" == "hashtree" && "$CHECK_ONLY" -eq 0 && -z "${IRIS_HASHTREE_EXPECTED_ROOT:-}" ]]; then
+if [[ ("$CHANNEL" == "hashtree" || "$CHANNEL" == "all") && "$CHECK_ONLY" -eq 0 && -z "${IRIS_HASHTREE_EXPECTED_ROOT:-}" ]]; then
   echo "Set IRIS_HASHTREE_EXPECTED_ROOT to the independently verified current release-tree CID before publishing." >&2
   exit 2
 fi
@@ -334,6 +337,7 @@ publish_hashtree() {
   done < <(all_asset_names)
   prepare_assets_parallel "${assets[@]}"
   verify_downloads "${assets[@]}"
+  VERIFIED_ALL_ASSETS=1
   require_command curl
   require_command tar
   case "$(uname -s)-$(uname -m)" in
@@ -411,17 +415,21 @@ publish_homebrew() {
   require_hashtree_identity
   require_command curl
   release_json="$DOWNLOAD_DIR/hashtree-release.json"
-  curl -fsSL "$(hashtree_gateway_base_url "$TAG")/release.json" -o "$release_json"
-  if [[ "$(jq -r '.tag' "$release_json")" != "$TAG" ]]; then
-    echo "Hashtree $TAG must be published before Homebrew." >&2
-    exit 1
+  if [[ "$CHANNEL" != "all" || "$CHECK_ONLY" -eq 0 ]]; then
+    curl -fsSL "$(hashtree_gateway_base_url "$TAG")/release.json" -o "$release_json"
+    if [[ "$(jq -r '.tag' "$release_json")" != "$TAG" ]]; then
+      echo "Hashtree $TAG must be published before Homebrew." >&2
+      exit 1
+    fi
   fi
   inventory="$(all_asset_names)"
   while IFS= read -r name; do
     [[ "$name" == "iris-${TAG}-"*.tar.gz ]] || continue
     assets+=("$name")
   done <<<"$inventory"
-  prepare_assets_parallel "${assets[@]}"
+  if [[ "$VERIFIED_ALL_ASSETS" -eq 0 ]]; then
+    prepare_assets_parallel "${assets[@]}"
+  fi
   verify_downloads "${assets[@]}"
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     echo "Homebrew preflight passed for $TAG ($IRIS_HASHTREE_PUBLISHER_NPUB)."
@@ -441,7 +449,9 @@ publish_zapstore() {
   local config icon_path notes nsec
   require_command base64
   require_zapstore_identity
-  prepare_asset "$apk_name"
+  if [[ "$VERIFIED_ALL_ASSETS" -eq 0 ]]; then
+    prepare_asset "$apk_name"
+  fi
   verify_downloads "$apk_name"
 
   icon_path="$ROOT/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
@@ -497,11 +507,11 @@ PY
   echo "Published $TAG to Zapstore."
 }
 
-if [[ "$CHANNEL" == "hashtree" ]]; then
+if [[ "$CHANNEL" == "hashtree" || "$CHANNEL" == "all" ]]; then
   require_hashtree_release_publisher
 fi
 release_preflight
-if [[ "$CHANNEL" == "hashtree" || "$CHANNEL" == "zapstore" ]]; then
+if [[ "$CHANNEL" == "hashtree" || "$CHANNEL" == "zapstore" || "$CHANNEL" == "all" ]]; then
   if [[ -z "${IRIS_ANDROID_UPGRADE_RECEIPT:-}" ]]; then
     echo "Set IRIS_ANDROID_UPGRADE_RECEIPT to the passing upgrade evidence for this exact Android release." >&2
     exit 1
@@ -514,6 +524,11 @@ case "$CHANNEL" in
   hashtree) publish_hashtree ;;
   homebrew) publish_homebrew ;;
   zapstore) publish_zapstore ;;
+  all)
+    publish_hashtree
+    publish_homebrew
+    publish_zapstore
+    ;;
 esac
 
 echo "Source GitHub Release: $RELEASE_URL"

@@ -19,7 +19,12 @@ impl Drop for Service {
 }
 fn cmd(path: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_iris"));
-    c.arg("--json").arg("--data-dir").arg(path).args(args);
+    c.env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(path)
+        .args(args);
     c
 }
 fn run(path: &Path, args: &[&str]) -> Value {
@@ -112,6 +117,8 @@ fn service_keeps_profile_owned_and_serves_commands_while_listening() {
     let who = run(dir.path(), &["whoami"]);
     assert_eq!(who["data"]["npub"], account["data"]["npub"]);
     let relative = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .current_dir(dir.path().parent().unwrap())
         .args(["--json", "--data-dir"])
         .arg(dir.path().file_name().unwrap())
@@ -124,6 +131,8 @@ fn service_keeps_profile_owned_and_serves_commands_while_listening() {
         String::from_utf8_lossy(&relative.stdout)
     );
     let from_env = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .env("IRIS_DEMO_RELAYS", "")
+        .env("IRIS_FIPS_WEBSOCKET_SEED_URLS", "")
         .env("IRIS_DATA_DIR", dir.path())
         .args(["--json", "whoami"])
         .output()

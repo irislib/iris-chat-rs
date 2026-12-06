@@ -961,10 +961,15 @@ impl AppCore {
             task.abort();
         }
         Some(async move {
-            if let Some(blobs) = blobs {
-                blobs.shutdown_reads().await;
-            }
-            shutdown_shared_fips(endpoint, pubsub, recent_peers).await;
+            let close_blobs = async {
+                if let Some(blobs) = blobs {
+                    blobs.shutdown_reads().await;
+                }
+            };
+            tokio::join!(
+                close_blobs,
+                shutdown_shared_fips(endpoint, pubsub, recent_peers),
+            );
         })
     }
 }

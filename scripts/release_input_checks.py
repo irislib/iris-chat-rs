@@ -310,6 +310,9 @@ class ReleaseInputPinTests(unittest.TestCase):
             if filename != "scripts/linux-release":
                 generator = next(command for command in commands if "uniffi-bindgen/Cargo.toml" in command)
                 self.assertIn("--locked", generator.split())
+                self.assertIn("--no-format", script)
+        ios_xcfw = (ROOT / "scripts/ios-build").read_text().split("run_ios_xcframework() {\n", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(ios_xcfw.index("run_ios_rust"), ios_xcfw.index("generate_swift_bindings_from_lib"))
         android = (ROOT / "android/app/build.gradle.kts").read_text()
         for start, end in (("val buildRustHostDebug", "val generateRustBindings"),
                            ("val generateRustBindings", "fun registerRustAndroidTask"),
@@ -319,22 +322,28 @@ class ReleaseInputPinTests(unittest.TestCase):
             self.assertTrue(argvs, start)
             for argv in argvs:
                 self.assertIn('"--locked"', argv, start)
-        # Release uses debug host bindings too: locking only --release is insufficient.
+        # Bindings reuse the cross-compiled Android library for APK/AAB builds and
+        # buildRustHostDebug for host JVM unit tests; both paths remain locked.
+        self.assertIn("dependsOn(rustBindingsLibraryTask)", android)
         self.assertIn("dependsOn(buildRustHostDebug)", android)
         self.assertIn("dependsOn(generateRustBindings)", android)
 
 
     def test_release_requires_pinned_read_only_source_verifier_before_attestation(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        source_job = workflow.split("\n  verify-public-source:\n", 1)[1].split("\n  release:\n", 1)[0]
         release = workflow.split("\n  release:\n", 1)[1]
-        self.assertIn("    timeout-minutes: 60\n", release)
-        checkout = release.split("      - name: Checkout pinned public-source verifier\n", 1)[1]
+        self.assertIn("    needs: validate\n", source_job)
+        self.assertIn("    timeout-minutes: 60\n", source_job)
+        self.assertNotIn("release-publication", source_job)
+        self.assertIn("verified_commit: ${{ steps.public_source.outputs.verified_commit }}", source_job)
+        checkout = source_job.split("      - name: Checkout pinned public-source verifier\n", 1)[1]
         checkout = checkout.split("\n      - name:", 1)[0]
         self.assertIn("repository: mmalmi/haps", checkout)
         self.assertIn("ref: 9a3753f78525aa36ec5086cff6f70d32edbffe52", checkout)
         self.assertIn("path: .release-source-verifier", checkout)
         self.assertIn("persist-credentials: false", checkout)
-        gate = release.split("      - name: Require complete public Hashtree source history\n", 1)[1]
+        gate = source_job.split("      - name: Require complete public Hashtree source history\n", 1)[1]
         gate = gate.split("\n      - name:", 1)[0]
         self.assertIn("SOURCE_COMMIT: ${{ needs.validate.outputs.sha }}", gate)
         self.assertIn("--read-server https://cdn.iris.to", gate)
@@ -346,9 +355,16 @@ class ReleaseInputPinTests(unittest.TestCase):
         self.assertNotIn("secrets.", gate)
         self.assertNotIn("--publish", gate)
         self.assertNotIn("--key-file", gate)
+        self.assertIn("      - verify-public-source\n", release.split("    runs-on:", 1)[0])
+        binding = release.split("      - name: Verify public source and manifest bindings\n", 1)[1]
+        binding = binding.split("\n      - name:", 1)[0]
+        self.assertIn("SOURCE_COMMIT: ${{ needs.validate.outputs.sha }}", binding)
+        self.assertIn("VERIFIED_PUBLIC_SOURCE_COMMIT: ${{ needs.verify-public-source.outputs.verified_commit }}", binding)
+        self.assertNotIn("if:", binding)
+        self.assertNotIn("continue-on-error", binding)
         self.assertLess(release.index("Create immutable release manifest"),
-                        release.index("Require complete public Hashtree source history"))
-        self.assertLess(release.index("Require complete public Hashtree source history"),
+                        release.index("Verify public source and manifest bindings"))
+        self.assertLess(release.index("Verify public source and manifest bindings"),
                         release.index("Attest release build provenance"))
         self.assertLess(release.index("Attest release build provenance"),
                         release.index("uses: softprops/action-gh-release@"))
@@ -356,8 +372,10 @@ class ReleaseInputPinTests(unittest.TestCase):
 
     def test_public_source_workflow_stops_on_wrong_bindings_or_incomplete_remote_history(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        step = workflow.split("      - name: Require complete public Hashtree source history\n", 1)[1]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+        source_step = workflow.split("      - name: Require complete public Hashtree source history\n", 1)[1]
+        source_script = textwrap.dedent(source_step.split("        run: |\n", 1)[1].split("\n  release:\n", 1)[0])
+        binding_step = workflow.split("      - name: Verify public source and manifest bindings\n", 1)[1]
+        binding_script = textwrap.dedent(binding_step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tools = root / ".release-source-verifier/scripts"
@@ -400,28 +418,46 @@ class ReleaseInputPinTests(unittest.TestCase):
             git.chmod(0o755)
             revision = "a" * 40
             tag = "v2026.10.27"
-            cases = ("success", "checkout", "tag", "manifest-commit", "manifest-tag",
-                     "helper-checksum", "missing-commit", "shallow-history", "missing-parent", "clone-timeout")
-            for index, case in enumerate(cases):
-                with self.subTest(case=case):
+            source_cases = ("success", "checkout", "tag", "helper-checksum",
+                            "missing-commit", "shallow-history", "missing-parent", "clone-timeout")
+            for index, case in enumerate(source_cases):
+                with self.subTest(phase="verify-public-source", case=case):
                     calls = root / f"calls-{index}"
                     temporary = root / f"runner-{index}"
+                    output = root / f"output-{index}"
                     env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
                                SOURCE_CALLS=str(calls), SOURCE_COMMIT=revision, RELEASE_TAG=tag,
                                CHECKOUT_COMMIT="b" * 40 if case == "checkout" else revision,
                                TAG_COMMIT="b" * 40 if case == "tag" else revision,
-                               GITHUB_WORKSPACE=str(root), RUNNER_TEMP=str(temporary),
-                               SOURCE_FAILURE=case if case in cases[5:] else "")
-                    manifest = {"tag": "v2026.10.26" if case == "manifest-tag" else tag,
-                                "commit": "b" * 40 if case == "manifest-commit" else revision}
-                    (root / f"artifacts/iris-chat-{tag}-manifest.json").write_text(json.dumps(manifest))
-                    result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                               GITHUB_WORKSPACE=str(root), GITHUB_OUTPUT=str(output),
+                               RUNNER_TEMP=str(temporary),
+                               SOURCE_FAILURE=case if case in source_cases[3:] else "")
+                    result = subprocess.run(["bash", "-c", source_script], cwd=root, env=env,
                                             capture_output=True, text=True, timeout=10)
                     commands = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                     if case == "success":
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual([command[0] for command in commands], ["bundle", "verify"])
+                        self.assertEqual(output.read_text().strip(), f"verified_commit={revision}")
                     else:
                         self.assertNotEqual(result.returncode, 0, case)
-                        expected = [] if case in cases[1:5] else ["bundle"] if case == "helper-checksum" else ["bundle", "verify"]
+                        expected = [] if case in source_cases[1:3] else ["bundle"] if case == "helper-checksum" else ["bundle", "verify"]
                         self.assertEqual([command[0] for command in commands], expected)
+                        self.assertFalse(output.exists())
+            binding_cases = ("success", "verified-output", "checkout", "tag", "manifest-commit", "manifest-tag")
+            for case in binding_cases:
+                with self.subTest(phase="release-binding", case=case):
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                               SOURCE_COMMIT=revision, RELEASE_TAG=tag,
+                               VERIFIED_PUBLIC_SOURCE_COMMIT="b" * 40 if case == "verified-output" else revision,
+                               CHECKOUT_COMMIT="b" * 40 if case == "checkout" else revision,
+                               TAG_COMMIT="b" * 40 if case == "tag" else revision)
+                    manifest = {"tag": "v2026.10.26" if case == "manifest-tag" else tag,
+                                "commit": "b" * 40 if case == "manifest-commit" else revision}
+                    (root / f"artifacts/iris-chat-{tag}-manifest.json").write_text(json.dumps(manifest))
+                    result = subprocess.run(["bash", "-c", binding_script], cwd=root, env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    if case == "success":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, case)

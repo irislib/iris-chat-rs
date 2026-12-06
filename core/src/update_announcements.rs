@@ -26,7 +26,10 @@ const DEFAULT_BLOSSOM_READ_SERVERS: &[&str] = &[
     "https://upload.iris.to",
     "https://blossom.primal.net",
 ];
+#[cfg(not(test))]
 const UPDATE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const UPDATE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(2);
 type UpdateProvider = Arc<dyn NostrEventSubscriber>;
 pub type SecureUpdateUpdater = HashtreeUpdater<AvailableUpdateResolver, UpdateStore>;
 struct RegisteredUpdateProviders {

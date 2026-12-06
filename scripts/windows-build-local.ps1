@@ -291,8 +291,22 @@ switch ($Command) {
         Import-VisualStudioEnvironment
         Add-ToolPaths
         Push-Location $Core
-        try { Invoke-Checked { cargo test --locked --release --features desktop-media --target $Target --lib desktop_call -- --nocapture } 'desktop media tests' }
-        finally { Pop-Location }
+        $previousLto = $env:CARGO_PROFILE_RELEASE_LTO
+        $previousCodegenUnits = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+        $previousStrip = $env:CARGO_PROFILE_RELEASE_STRIP
+        try {
+            # Avoid a second 9m+ single-threaded fat-LTO link for the unit-test binary
+            # while keeping optimized desktop_call codec checks (Build-Rust retains full LTO).
+            $env:CARGO_PROFILE_RELEASE_LTO = 'off'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+            $env:CARGO_PROFILE_RELEASE_STRIP = 'none'
+            Invoke-Checked { cargo test --locked --release --features desktop-media --target $Target --lib desktop_call -- --nocapture } 'desktop media tests'
+        } finally {
+            if ($null -eq $previousLto) { Remove-Item Env:CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue } else { $env:CARGO_PROFILE_RELEASE_LTO = $previousLto }
+            if ($null -eq $previousCodegenUnits) { Remove-Item Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -ErrorAction SilentlyContinue } else { $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $previousCodegenUnits }
+            if ($null -eq $previousStrip) { Remove-Item Env:CARGO_PROFILE_RELEASE_STRIP -ErrorAction SilentlyContinue } else { $env:CARGO_PROFILE_RELEASE_STRIP = $previousStrip }
+            Pop-Location
+        }
         Invoke-Checked { dotnet run --project (Join-Path $Root 'windows\CallTests\CallTests.csproj') -c Release -- (Join-Path $Root 'work\call-ui') } 'Windows call UI tests'
     }
     'build' { Build-All }

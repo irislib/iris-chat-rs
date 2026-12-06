@@ -688,6 +688,7 @@ fn restored_account_bundle_publishes_existing_device_app_keys_on_startup() {
             temp_dir.path().to_string_lossy().to_string(),
             Arc::new(RwLock::new(AppState::empty())),
         );
+        core.preferences.nostr_relay_urls.clear();
         core.start_session(
             owner.public_key(),
             Some(owner.clone()),
@@ -706,6 +707,7 @@ fn restored_account_bundle_publishes_existing_device_app_keys_on_startup() {
         temp_dir.path().to_string_lossy().to_string(),
         Arc::new(RwLock::new(AppState::empty())),
     );
+    core.preferences.nostr_relay_urls.clear();
 
     core.restore_account_bundle(Some(owner_nsec), &owner.public_key().to_hex(), &device_nsec);
     assert_eq!(core.state.toast, None);
@@ -747,6 +749,7 @@ fn restored_account_bundle_defers_app_keys_when_roster_was_not_backfilled() {
         temp_dir.path().to_string_lossy().to_string(),
         Arc::new(RwLock::new(AppState::empty())),
     );
+    core.preferences.nostr_relay_urls.clear();
 
     core.restore_account_bundle(Some(owner_nsec), &owner.public_key().to_hex(), &device_nsec);
     assert_eq!(core.state.toast, None);

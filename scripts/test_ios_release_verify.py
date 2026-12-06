@@ -2,6 +2,7 @@
 """Offline contract tests for scripts/ios_release_verify.py."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -64,6 +65,10 @@ class FakeHarness:
         self.current_pid = 1000
 
         self.list_calls = 0
+        self.coredevice_id = "DEADBEEF-1111-2222-3333-444455556666"
+        self.device_udid = "00008140-0011223344556677"
+        self.tunnel_state = "connected"
+        self.local_cert_sha1 = hashlib.sha1(b"fake-dist-cert-der").hexdigest().upper()
 
     def __call__(self, argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
         self.commands.append(argv)
@@ -76,11 +81,24 @@ class FakeHarness:
                     rows.insert(0, {"databaseId": 987654, "displayTitle": f"Record iOS runtime acceptance {TAG}",
                                     "status": "completed", "conclusion": "success"})
                 return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+            if argv[1:3] == ["release", "view"]:
+                meta = {"tagName": TAG, "isDraft": False, "isImmutable": True, "isPrerelease": False}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(meta), "")
             return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[0].endswith("security") and argv[1:4] == ["find-identity", "-v", "-p"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f'  1) {self.local_cert_sha1} "Apple Distribution: Test (TEAM123456)"\n', ""
+            )
         assert argv[:2] == ["xcrun", "devicectl"]
         out = Path(argv[argv.index("--json-output") + 1])
         sub = argv[2:5]
-        if sub == ["device", "info", "apps"]:
+        if argv[2:4] == ["list", "devices"]:
+            payload = {"result": {"devices": [{
+                "identifier": self.coredevice_id,
+                "hardwareProperties": {"udid": self.device_udid},
+                "connectionProperties": {"tunnelState": self.tunnel_state},
+            }]}}
+        elif sub == ["device", "info", "apps"]:
             build = self.installed_build if self.installed else PREVIOUS_BUILD
             payload = {"result": {"apps": [{"bundleIdentifier": BUNDLE_ID, "bundleVersion": build,
                                             "url": "file:///private/var/containers/Bundle/Application/UUID/IrisChat.app/"}]}}
@@ -201,6 +219,114 @@ class IosReleaseVerifyTests(unittest.TestCase):
                 bad_exit.installed = True
                 exit_clock = FakeClock()
                 verifier.verify_device(args, runner=bad_exit, clock=exit_clock, sleeper=exit_clock.sleep)
+
+    def _profiles_api_payload(self, udid: str, cert_der: bytes, *, extra_device_for_app: bool = False) -> dict:
+        cert_b64 = base64.b64encode(cert_der).decode("ascii")
+        included = [
+            {"type": "devices", "id": "dev-1", "attributes": {"udid": udid}},
+            {"type": "devices", "id": "dev-extra", "attributes": {"udid": "OTHER-UDID"}},
+            {"type": "certificates", "id": "cert-1", "attributes": {"certificateContent": cert_b64}},
+        ]
+        data = []
+        for idx, (role, suffix) in enumerate(verifier.ROLE_BUNDLE_SUFFIXES.items(), 1):
+            bid_id = f"bid-{idx}"
+            included.append({"type": "bundleIds", "id": bid_id, "attributes": {"identifier": f"{BUNDLE_ID}{suffix}"}})
+            devices_rel = [{"type": "devices", "id": "dev-1"}]
+            if extra_device_for_app and role == "app":
+                devices_rel.append({"type": "devices", "id": "dev-extra"})
+            data.append({
+                "type": "profiles",
+                "id": f"prof-{idx}",
+                "attributes": {
+                    "profileType": "IOS_APP_ADHOC",
+                    "profileState": "ACTIVE",
+                    "expirationDate": "2027-01-01T00:00:00Z",
+                    "profileContent": base64.b64encode(f"profile-bytes-{role}".encode()).decode("ascii"),
+                },
+                "relationships": {
+                    "bundleId": {"data": {"type": "bundleIds", "id": bid_id}},
+                    "devices": {"data": devices_rel},
+                    "certificates": {"data": [{"type": "certificates", "id": "cert-1"}]},
+                },
+            })
+        return {"data": data, "included": included}
+
+    def test_prepare_adhoc_automates_profile_fetch_prep_and_v4_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ipa, manifest, app, prep_template, _ = self._fixture(root)
+            work = root / "private-auto-adhoc"
+            harness = FakeHarness()
+            clock = FakeClock()
+            cert_der = b"fake-dist-cert-der"
+            captured_configs: list[dict] = []
+
+            def fake_asc(method, resource, params=None, body=None):
+                self.assertEqual((method, resource), ("GET", "profiles"))
+                self.assertEqual(params["filter[profileType]"], "IOS_APP_ADHOC")
+                return self._profiles_api_payload(harness.device_udid, cert_der)
+
+            def fake_prepare(input_binding, output_dir, *, execute=False):
+                self.assertTrue(execute)
+                cfg = json.loads(Path(input_binding["path"]).read_text(encoding="utf-8"))
+                self.assertEqual(verifier.sha256_file(Path(input_binding["path"])), input_binding["sha256"])
+                captured_configs.append(cfg)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                receipt = json.loads(prep_template.read_text(encoding="utf-8"))
+                receipt["appPath"] = str(app)
+                (output_dir / "preparation.json").write_text(json.dumps(receipt), encoding="utf-8")
+                return receipt
+
+            args = verifier.parse_args([
+                "--tag", TAG, "--device", harness.coredevice_id, "--work", str(work),
+                "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
+                "--ipa", str(ipa), "--manifest", str(manifest),
+            ])
+            receipt = verifier.verify_device(
+                args, runner=harness, clock=clock, sleeper=clock.sleep,
+                asc_request=fake_asc, preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
+            )
+            self.assertEqual(receipt["schema_version"], 4)
+            self.assertEqual(receipt["installation"]["channel"], acceptance.ADHOC_CHANNEL)
+            self.assertEqual(len(captured_configs), 1)
+            cfg = captured_configs[0]
+            self.assertEqual(cfg["schema"], "iris-adhoc-preparation-input-v1")
+            self.assertEqual(set(cfg["profiles"]), set(verifier.ROLES))
+            self.assertEqual(cfg["target"]["device"], harness.device_udid)
+            self.assertEqual(cfg["target"]["coredevice_id"], harness.coredevice_id)
+            encoded = (work / "ios-runtime-acceptance.json").read_text(encoding="utf-8")
+            self.assertNotIn(harness.device_udid, encoded)
+            self.assertNotIn(harness.coredevice_id, encoded)
+            self.assertNotIn(str(root), encoded)
+
+            # Fail closed when a profile provisions more than the single target device.
+            with self.assertRaisesRegex(RuntimeError, "Missing active single-device IOS_APP_ADHOC"):
+                bad_args = verifier.parse_args([
+                    "--tag", TAG, "--device", harness.coredevice_id, "--work", str(root / "bad-prof"),
+                    "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
+                    "--ipa", str(ipa), "--manifest", str(manifest),
+                ])
+                verifier.verify_device(
+                    bad_args, runner=FakeHarness(), clock=FakeClock(), sleeper=lambda _: None,
+                    asc_request=lambda *a, **k: self._profiles_api_payload(
+                        harness.device_udid, cert_der, extra_device_for_app=True
+                    ),
+                    preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
+                )
+
+            # Fail closed when the physical device tunnel is not connected.
+            disconnected = FakeHarness()
+            disconnected.tunnel_state = "disconnected"
+            with self.assertRaisesRegex(RuntimeError, "not connected"):
+                bad_dev_args = verifier.parse_args([
+                    "--tag", TAG, "--device", disconnected.coredevice_id, "--work", str(root / "bad-dev"),
+                    "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
+                    "--ipa", str(ipa), "--manifest", str(manifest),
+                ])
+                verifier.verify_device(
+                    bad_dev_args, runner=disconnected, clock=FakeClock(), sleeper=lambda _: None,
+                    asc_request=fake_asc, preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
+                )
 
 
 if __name__ == "__main__":

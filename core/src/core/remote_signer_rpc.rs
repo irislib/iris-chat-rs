@@ -5,6 +5,21 @@ use nostr::nips::nip44;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+#[cfg(not(test))]
+const SIGNER_CONNECT_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SIGNER_CONNECT_WAIT: Duration = Duration::from_millis(750);
+
+#[cfg(not(test))]
+const SIGNER_SWITCH_RELAYS_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const SIGNER_SWITCH_RELAYS_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(not(test))]
+const SIGNER_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const SIGNER_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub(super) struct SignerRpc {
     pub(super) client: Client,
     pub(super) keys: Keys,
@@ -21,9 +36,7 @@ impl SignerRpc {
             self.client.add_relay(relay.clone()).await?;
         }
         self.client.connect().await;
-        self.client
-            .wait_for_connection(Duration::from_secs(5))
-            .await;
+        self.client.wait_for_connection(SIGNER_CONNECT_WAIT).await;
         let filter = Filter::new()
             .kind(Kind::NostrConnect)
             .pubkey(self.keys.public_key())
@@ -142,7 +155,7 @@ impl SignerRpc {
     pub(super) async fn switch_relays(&mut self) -> anyhow::Result<()> {
         // Older deployed signers may reject or ignore this recently added method.
         let result = tokio::time::timeout(
-            Duration::from_secs(3),
+            SIGNER_SWITCH_RELAYS_TIMEOUT,
             self.request("switch_relays", Vec::new()),
         )
         .await;
@@ -184,7 +197,7 @@ pub(super) async fn send_signer_event(client: &Client, event: &Event) -> anyhow:
         .await
         .into_values()
         .map(|relay| async move {
-            tokio::time::timeout(Duration::from_secs(10), relay.send_event(event)).await
+            tokio::time::timeout(SIGNER_SEND_TIMEOUT, relay.send_event(event)).await
         })
         .collect();
     while let Some(result) = sends.next().await {

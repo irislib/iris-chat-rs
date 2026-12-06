@@ -65,11 +65,9 @@ build_host() {
   )
 }
 
-run_ios_gen_swift() {
-  local lib_path
+generate_swift_bindings_from_lib() {
+  local lib_path="$1"
   local staging_dir
-  build_host
-  lib_path="$(host_dynamic_lib)"
   staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/iris-ios-bindings.XXXXXX")"
   mkdir -p "$IOS_BINDINGS_DIR"
   if ! (
@@ -77,6 +75,7 @@ run_ios_gen_swift() {
     cargo run -q --locked --manifest-path "$CORE_DIR/uniffi-bindgen/Cargo.toml" -- generate \
       --library "$lib_path" \
       --language swift \
+      --no-format \
       --out-dir "$staging_dir" \
       --config "$CORE_DIR/uniffi.toml"
   ); then
@@ -101,6 +100,11 @@ run_ios_gen_swift() {
     fi
   done
   rm -rf "$staging_dir"
+}
+
+run_ios_gen_swift() {
+  build_host
+  generate_swift_bindings_from_lib "$(host_dynamic_lib)"
 }
 
 run_ios_rust() {
@@ -193,11 +197,21 @@ run_ios_xcframework() {
   local output="$IOS_FRAMEWORKS_DIR/IrisChatCore.xcframework"
   local header_path
   local modulemap_path
+  local first_target
+  local built_static
   local target
   local -a cmd
 
-  run_ios_gen_swift
   run_ios_rust
+  # Reuse the already-compiled iOS static library for UniFFI metadata instead
+  # of compiling the Rust core a second time in build_host.
+  first_target="$(printf '%s\n' $TARGETS | head -n 1)"
+  built_static="$(target_static_lib "$first_target")"
+  if [[ -f "$built_static" ]]; then
+    generate_swift_bindings_from_lib "$built_static"
+  else
+    run_ios_gen_swift
+  fi
 
   header_path="$(find "$IOS_BINDINGS_DIR" -maxdepth 1 -name '*.h' | head -n 1)"
   modulemap_path="$(find "$IOS_BINDINGS_DIR" -maxdepth 1 -name '*.modulemap' | head -n 1)"

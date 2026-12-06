@@ -953,6 +953,34 @@ class DistributeTests(unittest.TestCase):
         self.assertIn(failing, result.stderr)
         self.assertNotIn("htree add", self.log.read_text())
 
+    def test_all_channel_publishes_all_targets_from_one_verified_download(self) -> None:
+        check = self.run_distribution("all", "--check")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("Hashtree and Haps preflight passed", check.stdout)
+        self.assertIn("Homebrew preflight passed", check.stdout)
+        self.assertIn("Zapstore preflight passed", check.stdout)
+        check_log = self.log.read_text()
+        self.assertEqual(check_log.count(f"--pattern iris-chat-{TAG}-android-arm64.apk"), 1)
+        self.assertEqual(check_log.count("gh attestation verify"), len(names(TAG)) + 1)
+        self.log.write_text("", encoding="utf-8")
+
+        env = self.environment()
+        env["TMPDIR"] = str(self.root)
+        result = self.run_distribution("all", env=env)
+        log = self.log.read_text()
+        self.assertIn(f"Published {TAG} to Hashtree:", result.stdout)
+        self.assertEqual(log.count("htree add"), 2)
+        self.assertIn("zsp publish", log)
+        self.assertEqual(log.count(f"--pattern iris-chat-{TAG}-android-arm64.apk"), 1)
+        self.assertEqual(log.count("gh attestation verify"), len(names(TAG)) + 1)
+
+        conflict = self.environment()
+        conflict["FAKE_HTREE_ROOT_CONFLICT"] = "1"
+        self.log.write_text("", encoding="utf-8")
+        failed = self.run_distribution("all", env=conflict)
+        self.assertEqual(failed.returncode, 29)
+        self.assertNotIn("zsp publish", self.log.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
