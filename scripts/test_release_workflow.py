@@ -192,7 +192,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('source/scripts/release-manifest.py require-platform', apple)
         self.assertIn('--tag "$RELEASE_TAG" --platform ios', apple)
         self.assertEqual((ROOT / ".github/workflows/release-contract.yml").read_text().count(
-            '      - "release-platforms.json"'), 2)
+            '      - "release-platforms.json"'), 1)
         script = textwrap.dedent(metadata.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             for index, (ref, expected) in enumerate([
@@ -343,14 +343,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     break
                 lines.append(line)
             self.assertEqual(lines, expected)
-        self.assertEqual(ci.count("    paths-ignore:\n"), 2)
+        self.assertEqual(ci.count("    paths-ignore:\n"), 1)
         self.assertFalse((ROOT / ".github/workflows/release-checks.yml").exists())
         contract = (ROOT / ".github/workflows/release-contract.yml").read_text()
         for path in (".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/release-contract.yml",
                      "haps.toml", "haps-release.json", "scripts/validate-haps-manifest.py", "scripts/test_haps_manifest.py",
                      "scripts/test_release_*.py", "scripts/apple_connect_api.py", "scripts/test_apple_connect_api.py",
                      "scripts/run_public_link_phone.py", "scripts/test_ios_harness_retry_contract.py"):
-            self.assertEqual(contract.count(f'      - "{path}"'), 2)
+            self.assertEqual(contract.count(f'      - "{path}"'), 1)
         self.assertIn("scripts/test_release_publish_guard", contract)
         self.assertIn("scripts/test_homebrew_tap", contract)
         self.assertIn('"scripts/render-release-notes.py"', contract)
@@ -381,7 +381,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             block = re.search(rf"^    {key}:\n((?:      - .+\n)+)", body, re.M).group(1)
             return [json.loads(line.removeprefix("      - ")) for line in block.splitlines()]
 
-        for event in ("push", "pull_request"):
+        for event in ("pull_request",):
             ignored, included = patterns(native, event, "paths-ignore"), patterns(contract, event, "paths")
             for path in standalone:
                 with self.subTest(event=event, helper=path):
@@ -432,7 +432,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             (["scripts/linux-release"], True, True),
             ([".github/workflows/ci.yml"], True, True),
         ]
-        for event in ("push", "pull_request"):
+        for event in ("pull_request",):
             ignored = paths(ci, event, "paths-ignore")
             included = paths(contract, event, "paths")
             for changed, native, metadata in cases:

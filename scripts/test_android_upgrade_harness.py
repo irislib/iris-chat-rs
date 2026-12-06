@@ -329,7 +329,7 @@ class HostedSelection(unittest.TestCase):
                           'scripts/test_android_upgrade_harness.py', 'test-fixtures/android-upgrade/releases.json',
                           'scripts/android_runtime_smoke.py', 'scripts/test_android_runtime_smoke.py',
                           'scripts/test_native_contract.sh']
-        for event in ('push', 'pull_request'):
+        for event in ('pull_request',):
             body = re.search(r'^  ' + event + r':\n(.*?)(?=^  \S|\Z)', workflow, re.M | re.S).group(1)
             block = re.search(r'^    paths:\n((?:      - .+\n)+)', body, re.M).group(1)
             paths = [json.loads(line.removeprefix('      - ')) for line in block.splitlines()]
@@ -352,7 +352,7 @@ class HostedSelection(unittest.TestCase):
                       'scripts/android_upgrade_ui.py', 'scripts/check_android_upgrade_receipt.py',
                       'scripts/test_android_release_upgrade.py', 'scripts/test_android_upgrade_harness.py',
                       'test-fixtures/android-upgrade/releases.json']
-        for event in ('push', 'pull_request'):
+        for event in ('pull_request',):
             def patterns(workflow, key):
                 body = re.search(r'^  ' + event + r':\n(.*?)(?=^  \S|\Z)', workflow, re.M | re.S).group(1)
                 block = re.search(r'^    ' + key + r':\n((?:      - .+\n)+)', body, re.M).group(1)

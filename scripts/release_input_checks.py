@@ -104,15 +104,15 @@ class ReleaseInputPinTests(unittest.TestCase):
 
     def test_release_contract_runs_when_reviewed_build_inputs_change(self) -> None:
         contract = (ROOT / ".github/workflows/release-contract.yml").read_text()
-        # Both PR and default-branch pushes must validate changes to these pins
-        # and the installers consuming them, even without another source edit.
+        # PRs must validate changes to these pins and the installers consuming
+        # them, even without another source edit.
         for path in (".github/workflows/release-contract.yml", "scripts/release-build-inputs.*",
                      "global.json", "linux/Dockerfile", "linux/build-inputs/**",
                      "linux/scripts/**", "scripts/docker_stage_common.sh", "scripts/cli-release",
                      "scripts/linux-release", "scripts/test_cli_install_docker",
                      "scripts/windows-build-local.ps1", "scripts/ios-build", "scripts/macos-build"):
             with self.subTest(path=path):
-                self.assertEqual(contract.count(f'      - "{path}"'), 2)
+                self.assertEqual(contract.count(f'      - "{path}"'), 1)
 
     def test_core_release_gate_uses_verified_snapshot_and_selected_native_tools(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text()

@@ -1,36 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-      - dev
-    paths-ignore:
-      - "**/*.md"
-      - "haps.toml"
-      - ".github/workflows/mesh-cache.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/release-contract.yml"
-      - "scripts/test_release_workflow.py"
-      - "scripts/apple_release_workflow_checks.py"
-      - "scripts/apple_connect_api.py"
-      - "scripts/test_apple_connect_api.py"
-      - "scripts/run_public_link_phone.py"
-      - "scripts/test_ios_harness_retry_contract.py"
-      - "scripts/android_upgrade_release.py"
-      - "scripts/android_upgrade_state.py"
-      - "scripts/android_upgrade_ui.py"
-      - "scripts/check_android_upgrade_receipt.py"
-      - "scripts/test_android_release_upgrade.py"
-      - "scripts/test_android_upgrade_harness.py"
-      - "test-fixtures/android-upgrade/releases.json"
-      - "scripts/ios_adhoc_prepare.py"
-      - "scripts/test_ios_adhoc_prepare.py"
-      - "scripts/ios_release_verify.py"
-      - "scripts/test_ios_release_verify.py"
-      - "scripts/ios_runtime_acceptance.py"
-      - "scripts/test_ios_runtime_acceptance.py"
-      - "scripts/test_ios_runtime_workflow.py"
   pull_request:
     paths-ignore:
       - "**/*.md"
