@@ -48,7 +48,7 @@ impl AttachmentDrafts {
         self.stage(
             chat,
             OutgoingAttachment {
-                filename: "Pasted image.png".into(),
+                filename: "Image.png".into(),
                 file_path: path.clone(),
             },
         );

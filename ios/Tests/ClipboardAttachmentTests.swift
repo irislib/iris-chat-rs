@@ -76,6 +76,7 @@ final class ClipboardAttachmentTests: XCTestCase {
             try? FileManager.default.removeItem(at: source)
             XCTAssertEqual(urls.count, 1)
             XCTAssertNotEqual(urls.first, source)
+            XCTAssertEqual(urls.first?.lastPathComponent, "ephemeral.pdf")
             XCTAssertEqual(urls.first.flatMap { try? Data(contentsOf: $0) }, Data("%PDF data".utf8))
         }
     }
@@ -118,7 +119,7 @@ final class ClipboardAttachmentTests: XCTestCase {
         await clipboard.withURLs { load in
             let urls = await load()
             XCTAssertEqual(urls.count, 1)
-            XCTAssertEqual(urls.first?.pathExtension, "png")
+            XCTAssertEqual(urls.first?.lastPathComponent, "Image.png")
             XCTAssertEqual(urls.first.flatMap { try? Data(contentsOf: $0) }, png)
         }
     }
@@ -129,7 +130,7 @@ final class ClipboardAttachmentTests: XCTestCase {
         await clipboard.withURLs { load in
             let urls = await load()
             XCTAssertEqual(urls.count, 1)
-            XCTAssertEqual(urls.first?.pathExtension, "png")
+            XCTAssertEqual(urls.first?.lastPathComponent, "Image.png")
             guard let url = urls.first, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                 return XCTFail("Missing converted PNG")
             }
@@ -148,7 +149,7 @@ final class ClipboardAttachmentTests: XCTestCase {
         await clipboard.withURLs { load in
             let urls = await load()
             XCTAssertEqual(urls.count, 1)
-            XCTAssertEqual(urls.first?.pathExtension, "png")
+            XCTAssertEqual(urls.first?.lastPathComponent, "Image.png")
             guard let url = urls.first, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                 return XCTFail("Missing converted PNG")
             }
@@ -238,10 +239,86 @@ final class ClipboardAttachmentTests: XCTestCase {
         let abstract = try XCTUnwrap(IrisClipboardAttachments(providers: [provider(.image, data: png)]))
         await abstract.withURLs { load in
             let urls = await load()
-            XCTAssertEqual(urls.first?.pathExtension, "png")
+            XCTAssertEqual(urls.first?.lastPathComponent, "Image.png")
             XCTAssertEqual(urls.first.flatMap { try? Data(contentsOf: $0) }, png)
         }
     }
+
+    func testUnnamedClipboardAttachmentsUseDescriptiveTypeNamesInsteadOfPastedFile() async throws {
+        let png = try encodedImage(.png)
+        let clipboard = try XCTUnwrap(IrisClipboardAttachments(providers: [
+            provider(.pdf, data: Data("%PDF".utf8)),
+            provider(.png, data: png),
+            provider(.mpeg4Movie, data: Data([0, 1, 2])),
+            provider(.mp3, data: Data([3, 4, 5])),
+            provider(.zip, data: Data([6, 7, 8])),
+            provider(.quickTimeMovie, data: Data([9, 10])),
+        ]))
+        await clipboard.withURLs { load in
+            let urls = await load()
+            XCTAssertEqual(urls.map(\.lastPathComponent), [
+                "PDF document.pdf",
+                "Image.png",
+                "Video.mp4",
+                "Audio.mp3",
+                "Archive.zip",
+                "Video.mov",
+            ])
+        }
+        XCTAssertEqual(IrisClipboardAttachments.fallbackBaseName(for: UTType.vCard.identifier), "Contact")
+        XCTAssertEqual(IrisClipboardAttachments.fallbackBaseName(for: UTType.spreadsheet.identifier), "Spreadsheet")
+        XCTAssertEqual(IrisClipboardAttachments.fallbackBaseName(for: UTType.presentation.identifier), "Presentation")
+        XCTAssertEqual(IrisClipboardAttachments.fallbackBaseName(for: UTType.data.identifier), "File")
+        XCTAssertFalse(IrisClipboardAttachments.fallbackBaseName(for: UTType.data.identifier).localizedCaseInsensitiveContains("pasted"))
+    }
+
+    func testUUIDTemporaryFileRepresentationUsesDescriptiveFallbackName() async throws {
+        let root = try temporaryDirectory()
+        let temp = root.appendingPathComponent("\(UUID().uuidString).pdf")
+        try Data("%PDF".utf8).write(to: temp)
+        let provider = NSItemProvider()
+        provider.registerFileRepresentation(forTypeIdentifier: UTType.pdf.identifier, fileOptions: [], visibility: .all) { completion in
+            completion(temp, false, nil)
+            return nil
+        }
+        let clipboard = try XCTUnwrap(IrisClipboardAttachments(providers: [provider]))
+        await clipboard.withURLs { load in
+            let urls = await load()
+            XCTAssertEqual(urls.map(\.lastPathComponent), ["PDF document.pdf"])
+        }
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testMacPasteboardRecoversPromisedAndMatchingURLFilenames() async throws {
+        let png = try encodedImage(.png)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let promised = NSPasteboardItem()
+        promised.setData(Data("%PDF".utf8), forType: .pdf)
+        promised.setString("quarterly-report.pdf", forType: NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-name"))
+
+        let webImage = NSPasteboardItem()
+        webImage.setData(png, forType: .png)
+        webImage.setString("https://example.com/assets/architecture.png", forType: .URL)
+
+        let unrelatedURLImage = NSPasteboardItem()
+        unrelatedURLImage.setData(png, forType: .png)
+        unrelatedURLImage.setString("https://example.com/posts/release-notes.html", forType: .URL)
+
+        pasteboard.writeObjects([promised, webImage, unrelatedURLImage])
+        let clipboard = try XCTUnwrap(IrisClipboardAttachments(pasteboard: pasteboard))
+        await clipboard.withURLs { load in
+            let urls = await load()
+            XCTAssertEqual(urls.map(\.lastPathComponent), [
+                "quarterly-report.pdf",
+                "architecture.png",
+                "Image.png",
+            ])
+        }
+    }
+    #endif
 
     #if os(iOS)
     @MainActor

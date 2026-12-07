@@ -296,4 +296,17 @@ final class AppleBleBootstrapDiscoveryTests: XCTestCase {
         // Removing the restriction makes the deferred peer eligible again.
         XCTAssertEqual(discovery.dueRetries(now: 20), [ambiguousPeer])
     }
+
+    func testUnknownPeripheralCannotScheduleZeroDelayWakeupLoop() {
+        var discovery = AppleBleBootstrapDiscovery()
+        let incomingCentral = UUID()
+        let knownPeripherals: Set<UUID> = [peer]
+        discovery.scheduleRediscovery(incomingCentral, after: 2, now: 10)
+        // Without a known CBPeripheral handle, rediscovery must never wake up
+        // repeatedly at retryAt <= now and starve the main queue.
+        XCTAssertNil(discovery.nextWakeupAt(allowing: { knownPeripherals.contains($0) }))
+        XCTAssertTrue(discovery.dueRetries(now: 12, allowing: { knownPeripherals.contains($0) }).isEmpty)
+        discovery.disconnected(incomingCentral)
+        XCTAssertNil(discovery.nextWakeupAt())
+    }
 }

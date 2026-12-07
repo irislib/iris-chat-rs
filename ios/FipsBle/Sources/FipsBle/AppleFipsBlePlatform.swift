@@ -319,7 +319,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
                         cancelRetiredPeripheralIfIdle(peripheral)
                     }
                 }
-                if !wasLocallyClosed, scanRequest != nil, !isClosed {
+                if isOutgoing, !wasLocallyClosed, scanRequest != nil, !isClosed, peripherals[peerIdentifier] != nil {
                     bootstrapDiscovery.scheduleRediscovery(peerIdentifier, after: 2)
                     scheduleBootstrapRetry()
                 }
@@ -394,6 +394,8 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
             ) {
                 if let peripheral = self.peripherals[identifier] {
                     self.discoverBootstrap(peripheral)
+                } else {
+                    self.bootstrapDiscovery.disconnected(identifier)
                 }
             }
             self.scheduleBootstrapRetry()
@@ -405,7 +407,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
     }
 
     private func canDiscoverBootstrap(_ identifier: UUID) -> Bool {
-        !bluetoothAudioActive && outgoingConnections.canConnect(identifier)
+        peripherals[identifier] != nil && !bluetoothAudioActive && outgoingConnections.canConnect(identifier)
     }
 
     private var bluetoothAudioActive: Bool {

@@ -4,11 +4,6 @@ import to.iris.chat.core.AccountImageSession
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -83,10 +78,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -116,16 +109,6 @@ import kotlin.math.roundToInt
 private val CardShape = RoundedCornerShape(8.dp)
 private val PillShape = RoundedCornerShape(100.dp)
 
-@Immutable
-data class IrisOfflineBannerState(
-    val text: String,
-)
-
-val LocalIrisOfflineBannerState =
-    staticCompositionLocalOf<IrisOfflineBannerState?> {
-        null
-    }
-
 @Composable
 fun IrisTopBar(
     title: String,
@@ -143,7 +126,6 @@ fun IrisTopBar(
 ) {
     val presentedTitle = personName(title, personIdentity, explicitName)
     val palette = IrisTheme.palette
-    val offlineBanner = LocalIrisOfflineBannerState.current
     val haptics = rememberIrisHapticFeedback()
     val titleInteractionSource = remember { MutableInteractionSource() }
     Column(
@@ -291,37 +273,6 @@ fun IrisTopBar(
                 )
             }
         }
-
-        AnimatedVisibility(
-            visible = offlineBanner != null,
-            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
-        ) {
-            Surface(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .testTag("offlineStatusBanner"),
-                color = palette.accentAlt,
-                contentColor = Color.White,
-                tonalElevation = 0.dp,
-                shadowElevation = 0.dp,
-            ) {
-                Text(
-                    text = offlineBanner?.text.orEmpty(),
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
     }
 }
 
@@ -455,7 +406,7 @@ private fun IrisAvatarImage(
         socialConnection?.let { connection ->
             IrisSocialBadge(connection, Modifier.align(Alignment.TopEnd))
         }
-        if (showsNearbyBadge && ownerPubkeyHex != null && ownerPubkeyHex in LocalNearbyAvatarOwners.current) {
+        if (showsNearbyBadge && ownerPubkeyHex?.trim()?.lowercase()?.let { it in LocalNearbyAvatarOwners.current } == true) {
             IrisNearbyBadge((size * 0.36f).coerceIn(14.dp, 22.dp), Modifier.align(Alignment.BottomEnd))
         }
     }

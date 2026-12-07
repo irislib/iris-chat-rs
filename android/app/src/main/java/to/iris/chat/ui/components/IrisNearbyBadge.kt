@@ -20,8 +20,11 @@ val LocalNearbyAvatarOwners = compositionLocalOf<Set<String>> { emptySet() }
 val NearbyActiveBlue = Color(0xFF2267F5)
 
 fun nearbyAvatarOwners(snapshot: IrisNearbyService.Snapshot, enabled: Boolean, localOwner: String?): Set<String> {
-    if (!enabled || localOwner.isNullOrBlank() || (!snapshot.visible && !snapshot.localNetworkVisible)) return emptySet()
-    return snapshot.peers.mapNotNull { it.ownerPubkeyHex?.takeIf { owner -> owner.isNotBlank() && owner != localOwner } }.toSet()
+    val normalizedLocal = localOwner?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return emptySet()
+    if (!enabled || (!snapshot.visible && !snapshot.localNetworkVisible)) return emptySet()
+    return snapshot.peers.mapNotNull { peer ->
+        peer.ownerPubkeyHex?.trim()?.lowercase()?.takeIf { owner -> owner.isNotEmpty() && owner != normalizedLocal }
+    }.toSet()
 }
 
 @Composable

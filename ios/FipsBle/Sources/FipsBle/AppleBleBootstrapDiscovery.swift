@@ -25,13 +25,13 @@ struct AppleBleBootstrapDiscovery {
 
     func nextRetryAt(allowing canRead: (UUID) -> Bool = { _ in true }) -> TimeInterval? {
         guard pending.count < 64 else { return nil }
-        return failures.filter { pending[$0.key] == nil && canRead($0.key) }.values.map(\.retryAt).min()
+        return failures.filter { pending[$0.key] == nil && !resolved.contains($0.key) && canRead($0.key) }.values.map(\.retryAt).min()
     }
 
     func dueRetries(now: TimeInterval, allowing canRead: (UUID) -> Bool = { _ in true }) -> [UUID] {
         guard pending.count < 64 else { return [] }
         return failures.filter {
-            pending[$0.key] == nil && $0.value.retryAt <= now && canRead($0.key)
+            pending[$0.key] == nil && !resolved.contains($0.key) && $0.value.retryAt <= now && canRead($0.key)
         }.map(\.key)
     }
 

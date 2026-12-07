@@ -398,13 +398,6 @@ struct RootView: View {
 #if os(iOS)
         AnyView(
             VStack(spacing: 0) {
-                OfflineStatusBanner(
-                    networkStatus: manager.state.networkStatus,
-                    isLoggedIn: !manager.bootstrapInFlight && manager.state.account != nil,
-                    appSceneIsActive: manager.appSceneIsActive,
-                    foregroundedAt: manager.lastForegroundedAt,
-                    onTap: { openSettings(focusedSection: .messageServers) }
-                )
                 AppStoreUpdateBanner(updates: manager.appStoreUpdates)
             }
         )

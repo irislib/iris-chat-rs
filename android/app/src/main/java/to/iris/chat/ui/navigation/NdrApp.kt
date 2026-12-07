@@ -69,7 +69,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.abs
-import kotlinx.coroutines.delay
 import to.iris.chat.account.AccountBootstrapState
 import to.iris.chat.core.AppContainer
 import to.iris.chat.core.AppManager
@@ -87,8 +86,6 @@ import to.iris.chat.ui.components.nearbyAvatarOwners
 import to.iris.chat.ui.components.LocalImagePreferences
 import to.iris.chat.ui.components.IrisAvatar
 import to.iris.chat.ui.components.IrisIcons
-import to.iris.chat.ui.components.IrisOfflineBannerState
-import to.iris.chat.ui.components.LocalIrisOfflineBannerState
 import to.iris.chat.ui.components.rememberIrisHapticFeedback
 import to.iris.chat.ui.theme.IrisTheme
 import to.iris.chat.ui.screens.ChatListScreen
@@ -134,13 +131,10 @@ fun NdrApp(
     val profileRevision by appManager.userDiscoveryRevision.collectAsStateWithLifecycle()
     val preferences by appManager.preferences.collectAsStateWithLifecycle()
     val messageFontSize by appManager.messageFontSize.size.collectAsStateWithLifecycle()
-    val networkStatus by appManager.networkStatus.collectAsStateWithLifecycle()
     val toast by appManager.toast.collectAsStateWithLifecycle()
-    val foregroundedAtSecs by appManager.foregroundedAtSecs.collectAsStateWithLifecycle()
     val pendingShare by appManager.pendingShare.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showingNearbyIris by remember { mutableStateOf(false) }
-    var offlineNowSecs by remember { mutableStateOf(System.currentTimeMillis() / 1_000L) }
     val shareNearbySnapshot by rememberNearbySnapshotState(container.nearbyIrisService)
     val openNearbyIris = {
         showingNearbyIris = true
@@ -154,20 +148,6 @@ fun NdrApp(
         val message = toast ?: return@LaunchedEffect
         Toast.makeText(context, message, Toast.LENGTH_LONG).show()
     }
-
-    val isLoggedIn = bootstrapState is AccountBootstrapState.LoggedIn
-    val offlineDeadlineSecs = offlineBannerDeadlineSecs(networkStatus, isLoggedIn, foregroundedAtSecs)
-    LaunchedEffect(offlineDeadlineSecs) {
-        val current = currentTimeSeconds()
-        offlineNowSecs = current
-        if (offlineDeadlineSecs != null && current < offlineDeadlineSecs) {
-            delay((offlineDeadlineSecs - current) * 1_000L)
-            offlineNowSecs = currentTimeSeconds()
-        }
-    }
-    val offlineBannerState =
-        offlineStatusBannerText(networkStatus, isLoggedIn, foregroundedAtSecs, offlineNowSecs)
-            ?.let { IrisOfflineBannerState(it) }
 
     val activeScreen = router.screenStack.lastOrNull() ?: router.defaultScreen
     val activeRoute =
@@ -186,7 +166,6 @@ fun NdrApp(
     }
 
     CompositionLocalProvider(
-        LocalIrisOfflineBannerState provides offlineBannerState,
         LocalImagePreferences provides preferences,
         to.iris.chat.ui.components.LocalUserProfiles provides
             to.iris.chat.ui.components.UserProfiles(appManager, profileRevision,
@@ -1154,5 +1133,3 @@ private fun nearbyPeerResolvedName(
     }
     return peer.name.trim().ifEmpty { "Nearby" }
 }
-
-private fun currentTimeSeconds(): Long = System.currentTimeMillis() / 1_000L

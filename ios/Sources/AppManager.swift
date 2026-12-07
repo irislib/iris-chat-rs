@@ -876,7 +876,6 @@ final class AppManager: ObservableObject {
     var interactionTiming: IrisInteractionTiming? { interactionTimingController.timing }
     @Published private(set) var bootstrapInFlight = true
     @Published private(set) var pendingShare: PendingShare?
-    @Published private(set) var lastForegroundedAt = Date()
     @Published private(set) var appSceneIsActive = true
     private var appIsBackgrounded = false
     @Published private(set) var lastUserActivityAt = Date()
@@ -2299,7 +2298,6 @@ final class AppManager: ObservableObject {
 #endif
 
     func appForegrounded() {
-        lastForegroundedAt = Date()
         appSceneIsActive = true
         appIsBackgrounded = false
         recordUserActivity()

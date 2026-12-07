@@ -49,7 +49,6 @@ func irisDisappearingLabel(seconds: UInt64) -> String {
     if seconds < 2_592_000 { return "\(seconds / 604_800) wk" }
     return "\(seconds / 2_592_000) mo"
 }
-let offlineBannerGraceInterval: TimeInterval = 30
 
 func hasHttpPicture(_ url: String?) -> Bool {
     guard let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
