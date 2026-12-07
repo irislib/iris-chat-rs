@@ -368,7 +368,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         scheduleBootstrapRetry()
     }
 
-    private func scheduleBootstrapRetry() {
+    private func scheduleBootstrapRetry(drainedAt: TimeInterval? = nil) {
         bootstrapRetry?.cancel()
         bootstrapRetry = nil
 #if os(iOS)
@@ -377,7 +377,11 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         guard !backgrounded else { return }
 #endif
         guard scanRequest != nil, central.state == .poweredOn,
-              let retryAt = bootstrapDiscovery.nextWakeupAt(allowing: canDiscoverBootstrap) else { return }
+              let delay = bootstrapDiscovery.wakeupDelay(
+                  now: ProcessInfo.processInfo.systemUptime,
+                  drainedAt: drainedAt,
+                  allowing: canDiscoverBootstrap
+              ) else { return }
         // CoreBluetooth can coalesce unchanged advertisements. Retry transient
         // discovery failures even when no further advertisement callback arrives.
         let retry = DispatchWorkItem { [weak self] in
@@ -393,17 +397,15 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
                 now: now, allowing: self.canDiscoverBootstrap
             ) {
                 if let peripheral = self.peripherals[identifier] {
-                    self.discoverBootstrap(peripheral)
+                    self.discoverBootstrap(peripheral, scheduleRetry: false)
                 } else {
                     self.bootstrapDiscovery.disconnected(identifier)
                 }
             }
-            self.scheduleBootstrapRetry()
+            self.scheduleBootstrapRetry(drainedAt: now)
         }
         bootstrapRetry = retry
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + max(0, retryAt - ProcessInfo.processInfo.systemUptime), execute: retry
-        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
     }
 
     private func canDiscoverBootstrap(_ identifier: UUID) -> Bool {
@@ -448,7 +450,12 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         }
     }
 
-    private func discoverBootstrap(_ peripheral: CBPeripheral, refresh: Bool = false, connectLocally: Bool = false) {
+    private func discoverBootstrap(
+        _ peripheral: CBPeripheral,
+        refresh: Bool = false,
+        connectLocally: Bool = false,
+        scheduleRetry: Bool = true
+    ) {
         guard scanRequest != nil, central.state == .poweredOn else { return }
         let identifier = peripheral.identifier
         peripherals[identifier] = peripheral
@@ -456,7 +463,9 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         guard bootstrapDiscovery.begin(
             identifier, refresh: refresh, canRead: canDiscoverBootstrap(identifier)
         ) else { return }
-        scheduleBootstrapRetry()
+        if scheduleRetry {
+            scheduleBootstrapRetry()
+        }
         if peripheral.state == .connected && !connectLocally {
             peripheral.discoverServices([fipsServiceUuid])
         } else {
@@ -733,7 +742,12 @@ extension AppleFipsBlePlatform: CBCentralManagerDelegate {
         error: Error?
     ) {
         bootstrapReads.removeValue(forKey: peripheral.identifier)
-        if error != nil, scanRequest != nil, !isClosed {
+        let wasCancelling = outgoingConnections.isCancelling(peripheral.identifier)
+        if error != nil,
+           !wasCancelling,
+           scanRequest != nil,
+           !isClosed,
+           peripherals[peripheral.identifier] != nil {
             bootstrapDiscovery.scheduleRediscovery(peripheral.identifier, after: 2)
         } else {
             bootstrapDiscovery.fail(peripheral.identifier)

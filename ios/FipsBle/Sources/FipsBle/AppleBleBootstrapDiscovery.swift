@@ -17,6 +17,21 @@ struct AppleBleBootstrapDiscovery {
         [pending.values.min(), nextRetryAt(allowing: canRead)].compactMap { $0 }.min()
     }
 
+    func wakeupDelay(
+        now: TimeInterval,
+        drainedAt: TimeInterval? = nil,
+        allowing canRead: (UUID) -> Bool = { _ in true }
+    ) -> TimeInterval? {
+        guard let wakeupAt = nextWakeupAt(allowing: canRead) else { return nil }
+        let delay = max(0, wakeupAt - now)
+        if let drainedAt, wakeupAt <= drainedAt {
+            // Never re-arm a zero-delay main-queue wakeup for an entry that was
+            // already due at `drainedAt` and remained unconsumed.
+            return max(delay, 1)
+        }
+        return delay
+    }
+
     mutating func expirePending(now: TimeInterval) -> [UUID] {
         let expired = pending.filter { $0.value <= now }.map(\.key)
         for identifier in expired { fail(identifier, now: now) }
@@ -25,14 +40,32 @@ struct AppleBleBootstrapDiscovery {
 
     func nextRetryAt(allowing canRead: (UUID) -> Bool = { _ in true }) -> TimeInterval? {
         guard pending.count < 64 else { return nil }
-        return failures.filter { pending[$0.key] == nil && !resolved.contains($0.key) && canRead($0.key) }.values.map(\.retryAt).min()
+        var earliest: TimeInterval?
+        for (identifier, failure) in failures {
+            guard pending[identifier] == nil, !resolved.contains(identifier), canRead(identifier) else {
+                continue
+            }
+            if let current = earliest {
+                if failure.retryAt < current { earliest = failure.retryAt }
+            } else {
+                earliest = failure.retryAt
+            }
+        }
+        return earliest
     }
 
     func dueRetries(now: TimeInterval, allowing canRead: (UUID) -> Bool = { _ in true }) -> [UUID] {
         guard pending.count < 64 else { return [] }
-        return failures.filter {
-            pending[$0.key] == nil && !resolved.contains($0.key) && $0.value.retryAt <= now && canRead($0.key)
-        }.map(\.key)
+        var due: [UUID] = []
+        for (identifier, failure) in failures {
+            if pending[identifier] == nil,
+               !resolved.contains(identifier),
+               failure.retryAt <= now,
+               canRead(identifier) {
+                due.append(identifier)
+            }
+        }
+        return due
     }
 
     func isPending(_ identifier: UUID) -> Bool {

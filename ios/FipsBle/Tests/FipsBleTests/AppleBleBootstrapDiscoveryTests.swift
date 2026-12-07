@@ -309,4 +309,31 @@ final class AppleBleBootstrapDiscoveryTests: XCTestCase {
         discovery.disconnected(incomingCentral)
         XCTAssertNil(discovery.nextWakeupAt())
     }
+
+    func testWakeupDelayClampsUnconsumedDueEntriesAfterDrain() {
+        var discovery = AppleBleBootstrapDiscovery()
+        discovery.scheduleRediscovery(peer, after: 2, now: 10)
+        // Before drain, an already-due entry can fire immediately.
+        XCTAssertEqual(discovery.wakeupDelay(now: 12), 0)
+        // Future entries keep their exact positive delay.
+        XCTAssertEqual(discovery.wakeupDelay(now: 11, drainedAt: 11), 1)
+        // If an entry due at or before `drainedAt` somehow survives a drain pass,
+        // clamp to a bounded floor instead of spinning the main queue at delay 0.
+        XCTAssertEqual(discovery.wakeupDelay(now: 12, drainedAt: 12), 1)
+    }
+
+    func testLocalCancellationAfterTimeoutPreservesExponentialBackoff() {
+        var discovery = AppleBleBootstrapDiscovery()
+        XCTAssertTrue(discovery.begin(peer, now: 10))
+        XCTAssertEqual(discovery.expirePending(now: 25), [peer])
+        XCTAssertEqual(discovery.nextRetryAt(), 30)
+        // A terminal disconnect callback from our own cancelPeripheralConnection
+        // calls `fail`, which is a no-op once `expirePending` already failed it,
+        // preserving the exponential backoff instead of resetting to 2 seconds.
+        discovery.fail(peer, now: 25.5)
+        XCTAssertEqual(discovery.nextRetryAt(), 30)
+        XCTAssertTrue(discovery.begin(peer, now: 30))
+        XCTAssertEqual(discovery.expirePending(now: 45), [peer])
+        XCTAssertEqual(discovery.nextRetryAt(), 55)
+    }
 }
