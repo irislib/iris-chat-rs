@@ -27,6 +27,7 @@ mod mentions;
 pub use mentions::*;
 pub mod mobile_push_c_ffi;
 use mobile_push_c_ffi::suppressed_mobile_push_resolution;
+pub mod share_send_c_ffi;
 mod payments;
 pub use payments::*;
 mod fips_ble_ffi;

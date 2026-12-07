@@ -75,10 +75,16 @@ impl AppCore {
             if generation <= self.ble_background.generation {
                 return false;
             }
+            if self.suspended && !self.acquire_active_core_lock_if_needed() {
+                return false;
+            }
             self.ble_background.generation = generation;
             // A missed native completion must never leave the storage gate open.
             self.ble_background.active =
                 Some((generation, Instant::now() + Duration::from_secs(8)));
+            if self.suspended {
+                let _ = self.reload_if_externally_modified();
+            }
             self.resume_background_ble_events();
         } else {
             if self.ble_background.active.map(|(id, _)| id) != Some(generation) {
@@ -90,6 +96,7 @@ impl AppCore {
                 if let Err(error) = self.app_store.prepare_for_suspend() {
                     self.push_debug_log("storage.ble_suspend.error", error.to_string());
                 }
+                self.release_active_core_lock();
             }
         }
         true

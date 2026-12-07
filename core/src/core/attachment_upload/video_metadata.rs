@@ -15,7 +15,7 @@ use std::path::Path;
 #[path = "video_metadata/tracks.rs"]
 mod tracks;
 
-pub(super) const ERROR: &str = "Could not remove video details. Try a standard MP4 copy.";
+pub(in crate::core) const ERROR: &str = "Could not remove video details. Try a standard MP4 copy.";
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_CHUNKS: usize = 100_000;
 

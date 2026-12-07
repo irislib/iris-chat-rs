@@ -121,8 +121,11 @@ targets:
     platform: iOS
     sources:
       - path: ShareExtension/ShareViewController.swift
+      - path: ShareExtension/ShareExtensionCoreBridge.swift
+      - path: ShareExtension/ShareExtensionUIHelpers.swift
       - path: ShareExtension/ShareURLText.swift
       - path: Sources/IrisAvatarContent.swift
+      - path: Sources/IrisPhotoPreparation.swift
       - path: Sources/ShareSuggestionEntry.swift
     settings:
       base:
@@ -141,6 +144,9 @@ targets:
           STRIP_STYLE: all
           SEPARATE_STRIP: YES
           SWIFT_OPTIMIZATION_LEVEL: -Osize
+    dependencies:
+      - framework: Frameworks/IrisChatCore.xcframework
+        embed: false
 
   IrisChatTests:
     type: bundle.unit-test

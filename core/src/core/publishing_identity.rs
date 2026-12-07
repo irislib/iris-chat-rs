@@ -245,7 +245,7 @@ impl AppCore {
     }
 }
 
-fn roster_membership(app_keys: &AppKeys) -> BTreeMap<PublicKey, u64> {
+pub(in crate::core) fn roster_membership(app_keys: &AppKeys) -> BTreeMap<PublicKey, u64> {
     app_keys
         .get_all_devices()
         .into_iter()

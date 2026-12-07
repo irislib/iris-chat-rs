@@ -81,6 +81,14 @@ final class PendingShareResponsivenessTests: XCTestCase {
         gate.signal()
         let sent = await waitUntil { manager.pendingShare == nil }
         XCTAssertTrue(sent)
+        let resultURL = directory
+            .appendingPathComponent("pending-share-results", isDirectory: true)
+            .appendingPathComponent("share-test.json")
+        let resultWritten = await waitUntil { FileManager.default.fileExists(atPath: resultURL.path) }
+        XCTAssertTrue(resultWritten)
+        let resultData = try Data(contentsOf: resultURL)
+        let decoded = try JSONDecoder().decode([String: Bool].self, from: resultData)
+        XCTAssertEqual(decoded["ok"], true)
         let sends = rust.dispatchedActions.filter {
             if case .sendAttachments = $0 { return true }
             return false

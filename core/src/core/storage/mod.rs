@@ -13,7 +13,7 @@ mod store;
 mod store_pending_relay;
 
 pub use account::validate_account_storage;
-pub(crate) use connection::{open_database, DataDirLock, CORE_DB_FILENAME};
+pub(crate) use connection::{open_database, ActiveCoreLock, DataDirLock, CORE_DB_FILENAME};
 pub(crate) use iris_chat_protocol::{SharedConnection, SqliteStorageAdapter};
 pub(crate) use store::{
     load_messages_around_with_visibility, load_messages_before_with_visibility,

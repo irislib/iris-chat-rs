@@ -39,6 +39,8 @@ mod store_chat_pins;
 
 #[path = "store_outgoing_events.rs"]
 mod store_outgoing_events;
+#[path = "store_share_send.rs"]
+mod store_share_send;
 
 #[cfg(test)]
 #[path = "store_cache_review_tests.rs"]

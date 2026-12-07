@@ -10,6 +10,7 @@ import UserNotifications
 
 #if os(iOS)
 private let appManagerPendingShareNotificationName = "fi.siriusbusiness.irischat.pending-share"
+private let appManagerStorageUpdatedNotificationName = "fi.siriusbusiness.irischat.storage-updated"
 #endif
 
 struct StoredAccountBundle: Codable, Equatable {
@@ -1081,6 +1082,17 @@ final class AppManager: ObservableObject {
 #endif
         try? fileManager.createDirectory(at: resolvedDataDir, withIntermediateDirectories: true)
         AppPaths.prepareDataDirForBackgroundNotificationReads(resolvedDataDir, fileManager: fileManager)
+#if os(iOS) && targetEnvironment(simulator)
+        if let runId = environment["IRIS_UI_TEST_RUN_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !runId.isEmpty,
+           environment["IRIS_UI_TEST_DATA_DIR"] == nil,
+           let shared = fileManager.containerURL(forSecurityApplicationGroupIdentifier: AppPaths.appGroupIdentifier) {
+            try? Data(runId.utf8).write(
+                to: shared.appendingPathComponent("ui-test-active-run-id.txt"),
+                options: .atomic
+            )
+        }
+#endif
 
         LaunchRecoveryDefaults.clear(userDefaults: .standard)
         let resolvedRustFactory: () -> RustAppClient
@@ -1783,7 +1795,7 @@ final class AppManager: ObservableObject {
                 }
                 self.pendingShareSendTask = nil
 #if os(iOS)
-                if share.shouldAutoSend && !self.appSceneIsActive {
+                if share.shouldAutoSend && !self.canProcessPendingShareNow {
                     await Task.detached(priority: .utility) { staging.discard(attachments) }.value
                     return
                 }
@@ -1794,6 +1806,12 @@ final class AppManager: ObservableObject {
                       self.pendingShare?.id == share.id else { return }
                 self.pendingShareSendTask = nil
                 self.showToast("Attachment could not be opened")
+#if os(iOS)
+                if !share.isForwarding {
+                    let inbox = self.pendingShares
+                    Task { await inbox.writeResult(id: share.id, ok: false, error: "Attachment could not be opened.") }
+                }
+#endif
             }
         }
     }
@@ -1821,9 +1839,19 @@ final class AppManager: ObservableObject {
         }
         dispatch(.openChat(chatId: targets[0]))
         guard dispatchedAll else {
+#if os(iOS)
+            if !share.isForwarding {
+                let inbox = pendingShares
+                Task { await inbox.writeResult(id: share.id, ok: false, error: "Couldn’t send right now.") }
+            }
+#endif
             return
         }
 #if os(iOS)
+        if !share.isForwarding {
+            let inbox = pendingShares
+            Task { await inbox.writeResult(id: share.id, ok: true, error: nil) }
+        }
         shareSuggestionDonor.donateSelectedChats(resolvedShareSuggestionChats(
             sharingChats.filter { targets.contains($0.chatId) }, ownChatId: state.account?.publicKeyHex
         ) { profiles[$0] })
@@ -1895,11 +1923,19 @@ final class AppManager: ObservableObject {
         }
     }
 
+#if os(iOS)
+    private var canProcessPendingShareNow: Bool {
+        if appSceneIsActive { return true }
+        if let call = calls.call ?? state.call, call.phase != "ended" { return true }
+        return false
+    }
+#endif
+
     private func processPendingShareIfReady() {
 #if os(iOS)
         // The share extension can notify a suspended app. Foregrounding opens
         // attachment storage before retrying this same inbox entry.
-        guard appSceneIsActive else { return }
+        guard canProcessPendingShareNow else { return }
 #endif
         guard let share = pendingShare,
               share.shouldAutoSend,
@@ -2267,10 +2303,18 @@ final class AppManager: ObservableObject {
 
     deinit {
 #if os(iOS)
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
         CFNotificationCenterRemoveObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            Unmanaged.passUnretained(self).toOpaque(),
+            center,
+            observer,
             CFNotificationName(appManagerPendingShareNotificationName as CFString),
+            nil
+        )
+        CFNotificationCenterRemoveObserver(
+            center,
+            observer,
+            CFNotificationName(appManagerStorageUpdatedNotificationName as CFString),
             nil
         )
 #endif
@@ -2278,9 +2322,11 @@ final class AppManager: ObservableObject {
 
 #if os(iOS)
     private func registerPendingShareObserver() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
         CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            Unmanaged.passUnretained(self).toOpaque(),
+            center,
+            observer,
             { _, observer, _, _, _ in
                 guard let observer else { return }
                 let manager = Unmanaged<AppManager>
@@ -2291,6 +2337,24 @@ final class AppManager: ObservableObject {
                 }
             },
             appManagerPendingShareNotificationName as CFString,
+            nil,
+            .deliverImmediately
+        )
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let manager = Unmanaged<AppManager>
+                    .fromOpaque(observer)
+                    .takeUnretainedValue()
+                Task { @MainActor in
+                    if manager.canProcessPendingShareNow {
+                        manager.dispatchToRust(.appForegrounded)
+                    }
+                }
+            },
+            appManagerStorageUpdatedNotificationName as CFString,
             nil,
             .deliverImmediately
         )

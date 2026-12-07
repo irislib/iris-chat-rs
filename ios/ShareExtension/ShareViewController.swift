@@ -1,25 +1,13 @@
 import Intents
 import UIKit
-import SwiftUI
 import UniformTypeIdentifiers
 
-private let appGroupIdentifier = "group.fi.siriusbusiness.irischat"
-private let pendingShareNotificationName = "fi.siriusbusiness.irischat.pending-share"
-
-private struct StoredShareAttachment: Codable {
-    let path: String
-    let filename: String
+private struct ShareSendAttempt {
+    let payload: StoredSharePayload
+    let targetChatIds: [String]
+    let donatedEntries: [ShareSuggestionEntry]
+    var retryEventIds: [String]
 }
-
-private struct StoredSharePayload: Codable {
-    let id: String
-    let text: String
-    let attachments: [StoredShareAttachment]
-    let suggestedChatId: String?
-    let suggestedChatIds: [String]?
-    let autoSend: Bool?
-}
-
 
 final class ShareViewController: UIViewController {
     private let titleBar = UIView()
@@ -27,9 +15,11 @@ final class ShareViewController: UIViewController {
     private let searchBar = UISearchBar(frame: .zero)
     private let statusLabel = UILabel()
     private let activityIndicator = UIActivityIndicatorView(style: .medium)
+    private let progressView = UIProgressView(progressViewStyle: .default)
     private let chatTable = UITableView(frame: .zero, style: .plain)
     private let sendButton = UIButton(type: .system)
-    private let continueButton = UIButton(type: .system)
+    private let retryButton = UIButton(type: .system)
+    private let doneButton = UIButton(type: .system)
     private let cancelButton = UIButton(type: .system)
     private let footerView = UIView()
     private let footerHairline = UIView()
@@ -43,7 +33,10 @@ final class ShareViewController: UIViewController {
     private var stagedPayload: StoredSharePayload?
     private var draftFiles: URL?
     private var preparation: Task<Void, Never>?
-    private var didQueue = false
+    private var sendTask: Task<Void, Never>?
+    private var activeSendHandle: ShareExtensionSendHandle?
+    private var lastAttempt: ShareSendAttempt?
+    private var isSending = false
 
     private var filteredSuggestions: [ShareSuggestionEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -103,6 +96,11 @@ final class ShareViewController: UIViewController {
         activityIndicator.startAnimating()
         activityIndicator.translatesAutoresizingMaskIntoConstraints = false
 
+        progressView.progressTintColor = ShareColors.action
+        progressView.trackTintColor = ShareColors.disabledControl
+        progressView.isHidden = true
+        progressView.translatesAutoresizingMaskIntoConstraints = false
+
         chatTable.dataSource = self
         chatTable.delegate = self
         chatTable.register(ShareChatCell.self, forCellReuseIdentifier: ShareChatCell.reuseId)
@@ -122,11 +120,22 @@ final class ShareViewController: UIViewController {
         sendButton.translatesAutoresizingMaskIntoConstraints = false
         sendButton.accessibilityLabel = "Send"
 
-        continueButton.setTitle("Continue", for: .normal)
-        continueButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
-        continueButton.addTarget(self, action: #selector(continueInIris), for: .touchUpInside)
-        continueButton.isHidden = true
-        continueButton.translatesAutoresizingMaskIntoConstraints = false
+        var retryConfig = UIButton.Configuration.filled()
+        retryConfig.title = "Try Again"
+        retryConfig.cornerStyle = .capsule
+        retryConfig.baseBackgroundColor = ShareColors.action
+        retryConfig.baseForegroundColor = .white
+        retryConfig.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 22, bottom: 10, trailing: 22)
+        retryButton.configuration = retryConfig
+        retryButton.addTarget(self, action: #selector(retrySend), for: .touchUpInside)
+        retryButton.isHidden = true
+        retryButton.translatesAutoresizingMaskIntoConstraints = false
+
+        doneButton.setTitle("Done", for: .normal)
+        doneButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        doneButton.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
+        doneButton.isHidden = true
+        doneButton.translatesAutoresizingMaskIntoConstraints = false
 
         footerView.backgroundColor = ShareColors.footerBackground
         footerView.isHidden = true
@@ -159,8 +168,10 @@ final class ShareViewController: UIViewController {
         titleBar.addSubview(cancelButton)
         view.addSubview(searchBar)
         view.addSubview(activityIndicator)
+        view.addSubview(progressView)
         view.addSubview(statusLabel)
-        view.addSubview(continueButton)
+        view.addSubview(retryButton)
+        view.addSubview(doneButton)
         view.addSubview(chatTable)
         view.addSubview(footerView)
         footerView.addSubview(footerHairline)
@@ -190,12 +201,19 @@ final class ShareViewController: UIViewController {
             activityIndicator.topAnchor.constraint(equalTo: searchBar.bottomAnchor, constant: 18),
             activityIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
-            statusLabel.topAnchor.constraint(equalTo: activityIndicator.bottomAnchor, constant: 10),
+            progressView.topAnchor.constraint(equalTo: activityIndicator.bottomAnchor, constant: 16),
+            progressView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 36),
+            progressView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -36),
+
+            statusLabel.topAnchor.constraint(equalTo: progressView.bottomAnchor, constant: 12),
             statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
             statusLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
 
-            continueButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
-            continueButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            retryButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 18),
+            retryButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+
+            doneButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
+            doneButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
             chatTable.topAnchor.constraint(equalTo: searchBar.bottomAnchor, constant: 8),
             chatTable.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -232,12 +250,7 @@ final class ShareViewController: UIViewController {
         let intentChatId = suggestedChatIdFromIntent
         guard let payload = await stageShareToDisk(suggestedChatId: intentChatId) else {
             await MainActor.run {
-                activityIndicator.stopAnimating()
-                activityIndicator.isHidden = true
-                titleLabel.text = "Couldn’t read this share"
-                statusLabel.isHidden = false
-                statusLabel.text = nil
-                continueButton.isHidden = true
+                showTerminalNotice(title: "Couldn’t read this share", message: nil)
             }
             return
         }
@@ -245,59 +258,87 @@ final class ShareViewController: UIViewController {
         stagedPayload = payload
         donateSuggestedInteraction()
 
-        if intentChatId != nil {
-            // The user picked a specific contact suggestion in iOS's share sheet.
-            // Send it straight through.
-            queueShare(payload)
+        guard loadShareExtensionSession() != nil else {
+            await MainActor.run {
+                showTerminalNotice(
+                    title: "Sign in to Iris Chat",
+                    message: "Open Iris Chat to sign in first."
+                )
+            }
             return
         }
 
-        let loaded = readSuggestions()
+        if let intentChatId {
+            // The user picked a specific contact suggestion in iOS's share sheet.
+            // Upload, encrypt, and publish directly without asking to open Iris Chat.
+            await MainActor.run {
+                startDirectSend(
+                    payload: payload,
+                    targetChatIds: [intentChatId],
+                    donatedEntries: [],
+                    retryEventIds: []
+                )
+            }
+            return
+        }
+
+        var loaded = readSuggestions()
+        if loaded.isEmpty {
+            loaded = [
+                ShareSuggestionEntry(
+                    chatId: shareExtensionNoteToSelfTarget,
+                    displayName: "Note to self",
+                    subtitle: nil,
+                    pictureUrl: nil,
+                    isGroup: false,
+                    lastMessageAtSecs: nil,
+                    avatarData: nil
+                )
+            ]
+        }
         await MainActor.run {
             activityIndicator.stopAnimating()
             activityIndicator.isHidden = true
+            progressView.isHidden = true
+            retryButton.isHidden = true
+            doneButton.isHidden = true
             suggestions = loaded
             searchText = ""
             searchBar.text = nil
             selectedChatIds.removeAll()
-            if loaded.isEmpty {
-                titleLabel.text = "Choose recipients"
-                statusLabel.isHidden = false
-                statusLabel.text = "Open Iris Chat to choose a chat."
-                chatTable.isHidden = true
-                searchBar.isHidden = true
-                footerView.isHidden = true
-                continueButton.isHidden = false
-            } else {
-                titleLabel.text = "Choose recipients"
-                statusLabel.text = nil
-                statusLabel.isHidden = true
-                searchBar.isHidden = false
-                chatTable.isHidden = false
-                footerView.isHidden = false
-                continueButton.isHidden = true
-                chatTable.reloadData()
-            }
+            titleLabel.text = "Choose recipients"
+            statusLabel.text = nil
+            statusLabel.isHidden = true
+            searchBar.isHidden = false
+            chatTable.isHidden = false
+            footerView.isHidden = false
+            chatTable.reloadData()
             updateActionButtons()
         }
     }
 
-    @objc private func continueInIris() {
-        guard let payload = stagedPayload else { return }
-        queueShare(payload)
+    @objc private func retrySend() {
+        guard !isSending, let attempt = lastAttempt else { return }
+        startDirectSend(
+            payload: attempt.payload,
+            targetChatIds: attempt.targetChatIds,
+            donatedEntries: attempt.donatedEntries,
+            retryEventIds: attempt.retryEventIds
+        )
     }
 
     @objc private func cancelShare() {
         preparation?.cancel()
-        if !didQueue, let draftFiles { try? FileManager.default.removeItem(at: draftFiles) }
+        activeSendHandle?.cancel()
+        sendTask?.cancel()
+        cleanupDraftFiles()
         complete()
     }
 
     @objc private func sendSelectedChats() {
-        guard let payload = stagedPayload else { return }
-        let selectedIds = suggestions
-            .map(\.chatId)
-            .filter { selectedChatIds.contains($0) }
+        guard !isSending, let payload = stagedPayload else { return }
+        let selectedEntries = suggestions.filter { selectedChatIds.contains($0.chatId) }
+        let selectedIds = selectedEntries.map(\.chatId)
         guard !selectedIds.isEmpty else { return }
 
         let updated = StoredSharePayload(
@@ -308,74 +349,256 @@ final class ShareViewController: UIViewController {
             suggestedChatIds: selectedIds,
             autoSend: true
         )
-        if queueShare(updated) {
-            suggestions
-                .filter { selectedChatIds.contains($0.chatId) }
-                .forEach(donateChatInteraction)
+        startDirectSend(
+            payload: updated,
+            targetChatIds: selectedIds,
+            donatedEntries: selectedEntries,
+            retryEventIds: []
+        )
+    }
+
+    @MainActor
+    private func startDirectSend(
+        payload: StoredSharePayload,
+        targetChatIds: [String],
+        donatedEntries: [ShareSuggestionEntry],
+        retryEventIds: [String]
+    ) {
+        guard !isSending else { return }
+        isSending = true
+        lastAttempt = ShareSendAttempt(
+            payload: payload,
+            targetChatIds: targetChatIds,
+            donatedEntries: donatedEntries,
+            retryEventIds: retryEventIds
+        )
+        showSendingProgress(hasAttachments: !payload.attachments.isEmpty && retryEventIds.isEmpty)
+
+        let handle = ShareExtensionSendHandle { [weak self] phase, bytesDone, bytesTotal in
+            Task { @MainActor [weak self] in
+                self?.updateSendProgress(phase: phase, bytesDone: bytesDone, bytesTotal: bytesTotal)
+            }
+        }
+        activeSendHandle = handle
+        let draftDirectory = draftFiles
+
+        sendTask = Task { [weak self] in
+            guard let self else { return }
+            guard let session = loadShareExtensionSession() else {
+                await MainActor.run {
+                    self.finishAttempt()
+                    self.showTerminalNotice(
+                        title: "Sign in to Iris Chat",
+                        message: "Open Iris Chat to sign in first."
+                    )
+                }
+                return
+            }
+
+            let resolvedChatIds = resolveShareTargetChatIds(
+                targetChatIds,
+                ownerPubkeyHex: session.account.ownerPubkeyHex
+            )
+            guard !resolvedChatIds.isEmpty else {
+                await MainActor.run {
+                    self.finishAttempt()
+                    self.showFailure(message: "Choose at least one chat.", retryEventIds: [])
+                }
+                return
+            }
+
+            var prepared: PreparedShareAttachments?
+            defer { prepared?.cleanup() }
+
+            if retryEventIds.isEmpty && !payload.attachments.isEmpty {
+                do {
+                    prepared = try await Task.detached(priority: .userInitiated) {
+                        try prepareShareAttachmentsForDirectSend(payload.attachments)
+                    }.value
+                } catch {
+                    await MainActor.run {
+                        self.finishAttempt()
+                        self.showFailure(message: "Attachment could not be opened.", retryEventIds: [])
+                    }
+                    return
+                }
+            }
+
+            guard !handle.isCancelled && !Task.isCancelled else {
+                await MainActor.run {
+                    self.finishAttempt()
+                    self.cleanupDraftFiles()
+                }
+                return
+            }
+
+            let request = ShareSendRequestPayload(
+                dataDir: session.dataDir.path,
+                ownerNsec: session.account.ownerNsec,
+                ownerPubkeyHex: session.account.ownerPubkeyHex,
+                deviceNsec: session.account.deviceNsec,
+                chatIds: resolvedChatIds,
+                text: payload.text,
+                attachments: prepared?.inputs ?? [],
+                retryEventIds: retryEventIds
+            )
+            let result = await handle.send(request)
+
+            guard !handle.isCancelled && !Task.isCancelled else {
+                await MainActor.run {
+                    self.finishAttempt()
+                    self.cleanupDraftFiles()
+                }
+                return
+            }
+
+            switch result.status {
+            case .sent:
+                await MainActor.run {
+                    donatedEntries.forEach(self.donateChatInteraction)
+                    postShareExtensionDarwinNotification(shareExtensionStorageUpdatedNotificationName)
+                    self.finishAttempt()
+                    self.cleanupDraftFiles()
+                    self.complete()
+                }
+            case .appActive:
+                await MainActor.run {
+                    self.titleLabel.text = "Sending..."
+                    self.statusLabel.text = "Sending..."
+                    self.progressView.isHidden = true
+                }
+                let handoff = await handOffShareToActiveApp(
+                    payload: payload,
+                    draftFiles: draftDirectory,
+                    isCancelled: { handle.isCancelled }
+                )
+                guard !handle.isCancelled && !Task.isCancelled else {
+                    await MainActor.run {
+                        self.finishAttempt()
+                        self.cleanupDraftFiles()
+                    }
+                    return
+                }
+                await MainActor.run {
+                    self.finishAttempt()
+                    if handoff?.ok == true {
+                        donatedEntries.forEach(self.donateChatInteraction)
+                        self.cleanupDraftFiles()
+                        self.complete()
+                    } else {
+                        self.showFailure(
+                            message: handoff?.error ?? "Couldn’t send right now.",
+                            retryEventIds: []
+                        )
+                    }
+                }
+            case .cancelled:
+                await MainActor.run {
+                    self.finishAttempt()
+                    self.cleanupDraftFiles()
+                    self.complete()
+                }
+            case .failed:
+                await MainActor.run {
+                    self.finishAttempt()
+                    self.showFailure(
+                        message: result.error ?? "Couldn’t send right now.",
+                        retryEventIds: result.retryEventIds
+                    )
+                }
+            }
         }
     }
 
-    // Only a confirmed share belongs in the inbox. The app may scan it at
-    // any time, including while the recipient picker is still on screen.
-    @discardableResult
-    private func queueShare(_ payload: StoredSharePayload) -> Bool {
-        guard !didQueue, let draftFiles else { return false }
-        do {
-            let fm = FileManager.default
-            guard let container = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-            let inbox = container.appendingPathComponent("pending-shares", isDirectory: true)
-            try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
-            let files = inbox.appendingPathComponent(draftFiles.lastPathComponent, isDirectory: true)
-            if draftFiles != files {
-                try fm.moveItem(at: draftFiles, to: files)
-                self.draftFiles = files
-            }
-            let ready = StoredSharePayload(
-                id: payload.id, text: payload.text, attachments: payload.attachments.map {
-                    StoredShareAttachment(path: files.appendingPathComponent($0.filename).path, filename: $0.filename)
-                },
-                suggestedChatId: payload.suggestedChatId, suggestedChatIds: payload.suggestedChatIds, autoSend: payload.autoSend
-            )
-            let url = inbox.appendingPathComponent(payload.id).appendingPathExtension("json")
-            try JSONEncoder().encode(ready).write(to: url, options: .atomic)
-        } catch {
-            let alert = UIAlertController(title: "Couldn’t save share", message: nil, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "Retry", style: .default) { [weak self] _ in
-                self?.queueShare(payload)
-            })
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
-                self?.cancelShare()
-            })
-            present(alert, animated: true)
-            return false
-        }
+    @MainActor
+    private func finishAttempt() {
+        isSending = false
+        activeSendHandle = nil
+        sendTask = nil
+    }
 
-        didQueue = true
-        notifyMainAppAboutPendingShare()
-        activityIndicator.stopAnimating()
-        activityIndicator.isHidden = true
+    @MainActor
+    private func showSendingProgress(hasAttachments: Bool) {
         chatTable.isHidden = true
         searchBar.isHidden = true
         footerView.isHidden = true
-        cancelButton.isHidden = true
-        titleLabel.text = "Queued for Iris Chat"
-        statusLabel.text = payload.autoSend == true
-            ? "Open Iris Chat to finish sending."
-            : "Open Iris Chat to choose a chat."
+        retryButton.isHidden = true
+        doneButton.isHidden = true
+        cancelButton.isHidden = false
+        cancelButton.isEnabled = true
+        titleLabel.text = hasAttachments ? "Uploading..." : "Sending..."
+        statusLabel.text = hasAttachments ? "Preparing..." : "Sending..."
         statusLabel.isHidden = false
-        continueButton.setTitle("Done", for: .normal)
-        continueButton.removeTarget(self, action: #selector(continueInIris), for: .touchUpInside)
-        continueButton.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
-        continueButton.isEnabled = true
-        continueButton.isHidden = false
-        // Some hosts decline to open the app. Keep the queued share and the
-        // next step visible until the user dismisses the extension.
-        if let url = URL(string: "irischat://share/\(payload.id)") {
-            Task { if await extensionContext?.open(url) == true { complete() } }
+        progressView.progress = 0
+        progressView.isHidden = true
+        activityIndicator.isHidden = false
+        activityIndicator.startAnimating()
+        updateActionButtons()
+    }
+
+    @MainActor
+    private func updateSendProgress(phase: String, bytesDone: UInt64, bytesTotal: UInt64) {
+        guard isSending else { return }
+        let isUploading = phase == "uploading"
+        titleLabel.text = isUploading ? "Uploading..." : "Sending..."
+        if bytesTotal > 0 {
+            let clamped = min(bytesDone, bytesTotal)
+            progressView.isHidden = false
+            progressView.setProgress(Float(clamped) / Float(bytesTotal), animated: true)
+            if isUploading && clamped > 0 && clamped < bytesTotal {
+                let doneText = ByteCountFormatter.string(fromByteCount: Int64(clamped), countStyle: .file)
+                let totalText = ByteCountFormatter.string(fromByteCount: Int64(bytesTotal), countStyle: .file)
+                statusLabel.text = "Uploading \(doneText) of \(totalText)"
+            } else {
+                statusLabel.text = isUploading ? "Uploading..." : "Sending..."
+            }
+        } else {
+            progressView.isHidden = true
+            statusLabel.text = isUploading ? "Uploading..." : "Sending..."
         }
-        return true
+    }
+
+    @MainActor
+    private func showFailure(message: String, retryEventIds: [String]) {
+        lastAttempt?.retryEventIds = retryEventIds
+        activityIndicator.stopAnimating()
+        activityIndicator.isHidden = true
+        progressView.isHidden = true
+        chatTable.isHidden = true
+        searchBar.isHidden = true
+        footerView.isHidden = true
+        doneButton.isHidden = true
+        cancelButton.isHidden = false
+        cancelButton.isEnabled = true
+        titleLabel.text = "Couldn’t send"
+        statusLabel.text = message
+        statusLabel.isHidden = false
+        retryButton.isHidden = false
+        updateActionButtons()
+    }
+
+    @MainActor
+    private func showTerminalNotice(title: String, message: String?) {
+        activityIndicator.stopAnimating()
+        activityIndicator.isHidden = true
+        progressView.isHidden = true
+        chatTable.isHidden = true
+        searchBar.isHidden = true
+        footerView.isHidden = true
+        retryButton.isHidden = true
+        cancelButton.isHidden = false
+        titleLabel.text = title
+        statusLabel.text = message
+        statusLabel.isHidden = (message == nil)
+        doneButton.isHidden = false
+        updateActionButtons()
+    }
+
+    private func cleanupDraftFiles() {
+        if let draftFiles {
+            try? FileManager.default.removeItem(at: draftFiles)
+            self.draftFiles = nil
+        }
     }
 
     private func toggleChatSelection(_ entry: ShareSuggestionEntry, at indexPath: IndexPath) {
@@ -390,7 +613,7 @@ final class ShareViewController: UIViewController {
 
     private func updateActionButtons() {
         let count = selectedChatIds.count
-        let enabled = !didQueue && count > 0 && stagedPayload != nil
+        let enabled = !isSending && count > 0 && stagedPayload != nil
         var sendConfig = sendButton.configuration ?? UIButton.Configuration.filled()
         sendConfig.title = nil
         sendConfig.image = UIImage(systemName: "arrow.up")
@@ -411,23 +634,11 @@ final class ShareViewController: UIViewController {
         selectedNamesLabel.textColor = names.isEmpty ? .secondaryLabel : .label
         selectedNamesScrollView.isAccessibilityElement = !names.isEmpty
         selectedNamesScrollView.accessibilityLabel = names
-
-        continueButton.isEnabled = !didQueue && stagedPayload != nil
-    }
-
-    private func notifyMainAppAboutPendingShare() {
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            CFNotificationName(pendingShareNotificationName as CFString),
-            nil,
-            nil,
-            true
-        )
     }
 
     private func readSuggestions() -> [ShareSuggestionEntry] {
         guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
+            forSecurityApplicationGroupIdentifier: shareExtensionAppGroupIdentifier
         ) else {
             return []
         }
@@ -677,167 +888,5 @@ extension ShareViewController: UISearchBarDelegate {
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
         searchBar.resignFirstResponder()
-    }
-}
-
-private final class ShareChatCell: UITableViewCell {
-    static let reuseId = "ShareChatCell"
-
-    func configure(with entry: ShareSuggestionEntry, selected: Bool) {
-        let display = shareDisplayName(for: entry)
-        let image = entry.avatarData.flatMap(UIImage.init(data:))
-        selectionStyle = .none
-        backgroundColor = ShareColors.cellBackground
-        contentConfiguration = UIHostingConfiguration {
-            HStack(spacing: 12) {
-                IrisAvatarContent(
-                    image: image.map { Image(uiImage: $0) }, label: display, size: 40,
-                    background: Color(uiColor: .secondarySystemFill),
-                    foreground: Color(uiColor: .label), border: Color(uiColor: .separator)
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(display).font(.system(size: 17)).foregroundStyle(Color(uiColor: .label)).lineLimit(1)
-                    if let subtitle = entry.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty {
-                        Text(subtitle).font(.system(size: 13)).foregroundStyle(Color(uiColor: .secondaryLabel)).lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(Color(uiColor: selected ? ShareColors.action : .tertiaryLabel))
-                    .frame(width: 32, height: 40)
-            }
-        }.margins(.horizontal, 16).margins(.vertical, 9)
-        accessibilityLabel = "\(display), \(selected ? "selected" : "not selected")"
-    }
-
-}
-
-private final class ShareSectionHeaderView: UITableViewHeaderFooterView {
-    static let reuseId = "ShareSectionHeaderView"
-
-    private let titleLabel = UILabel()
-
-    override init(reuseIdentifier: String?) {
-        super.init(reuseIdentifier: reuseIdentifier)
-
-        contentView.backgroundColor = ShareColors.presentedBackground
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = .secondaryLabel
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(titleLabel)
-
-        NSLayoutConstraint.activate([
-            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
-            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            titleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -7),
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(title: String) {
-        titleLabel.text = title
-    }
-}
-
-private enum ShareColors {
-    static let presentedBackground = UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 1)
-            : UIColor(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 240.0 / 255.0, alpha: 1)
-    }
-
-    static let cellBackground = UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 1)
-            : .white
-    }
-
-    static let footerBackground = UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor(red: 27.0 / 255.0, green: 27.0 / 255.0, blue: 27.0 / 255.0, alpha: 1)
-            : UIColor(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 246.0 / 255.0, alpha: 1)
-    }
-
-    static let action = UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor(red: 45.0 / 255.0, green: 112.0 / 255.0, blue: 250.0 / 255.0, alpha: 1)
-            : UIColor(red: 34.0 / 255.0, green: 103.0 / 255.0, blue: 245.0 / 255.0, alpha: 1)
-    }
-
-    static let disabledControl = UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.18)
-            : UIColor(white: 0, alpha: 0.12)
-    }
-
-    static let separator = UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.12)
-            : UIColor(white: 0, alpha: 0.08)
-    }
-}
-
-private func shareDisplayName(for entry: ShareSuggestionEntry) -> String {
-    let trimmed = entry.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? "Chat" : trimmed
-}
-
-private func safeFilename(_ suggestedName: String?, fallbackExtension: String?) -> String {
-    var basename = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    basename = basename
-        .components(separatedBy: CharacterSet(charactersIn: "/\\:"))
-        .filter { !$0.isEmpty }
-        .last ?? ""
-    if basename.isEmpty {
-        basename = "attachment"
-    }
-    if !basename.contains("."), let fallbackExtension, !fallbackExtension.isEmpty {
-        basename += ".\(fallbackExtension)"
-    }
-    return basename
-}
-
-private func uniqueDestination(in dir: URL, filename: String) -> URL {
-    let base = (filename as NSString).deletingPathExtension
-    let ext = (filename as NSString).pathExtension
-    var candidate = dir.appendingPathComponent(filename)
-    var index = 2
-    while FileManager.default.fileExists(atPath: candidate.path) {
-        let suffix = ext.isEmpty ? "-\(index)" : "-\(index).\(ext)"
-        candidate = dir.appendingPathComponent("\(base)\(suffix)")
-        index += 1
-    }
-    return candidate
-}
-
-private func copySharedAttachment(
-    from sourceURL: URL,
-    to filesDir: URL,
-    suggestedName: String?,
-    fallbackExtension: String?
-) -> StoredShareAttachment? {
-    let filename = safeFilename(
-        suggestedName ?? sourceURL.lastPathComponent,
-        fallbackExtension: fallbackExtension
-    )
-    let destination = uniqueDestination(in: filesDir, filename: filename)
-    let accessed = sourceURL.startAccessingSecurityScopedResource()
-    defer {
-        if accessed {
-            sourceURL.stopAccessingSecurityScopedResource()
-        }
-    }
-    do {
-        try FileManager.default.copyItem(at: sourceURL, to: destination)
-        return StoredShareAttachment(
-            path: destination.path,
-            filename: destination.lastPathComponent
-        )
-    } catch {
-        return nil
     }
 }

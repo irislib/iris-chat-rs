@@ -70,6 +70,7 @@ impl AppCore {
         };
         self.rebuild_state();
         self.emit_state();
+        self.release_active_core_lock();
         storage_idle
     }
 }

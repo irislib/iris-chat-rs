@@ -46,7 +46,12 @@ final class ShareFromPhotosUITests: IrisChatUITestCase {
             let current = photos.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Current")).firstMatch
             XCTAssertTrue(current.waitForExistence(timeout: 5), photos.debugDescription)
             current.tap()
-            photos.buttons["Done"].firstMatch.tap()
+            let optionsDismiss = photos.navigationBars["Options"].buttons.firstMatch
+            if optionsDismiss.waitForExistence(timeout: 2) {
+                optionsDismiss.tap()
+            } else {
+                photos.buttons["Done"].firstMatch.tap()
+            }
         }
         let iris = photos.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Iris Chat")).firstMatch
         if !iris.waitForExistence(timeout: 2) || !iris.isHittable {
@@ -60,9 +65,19 @@ final class ShareFromPhotosUITests: IrisChatUITestCase {
         XCTAssertTrue(recipient.waitForExistence(timeout: 10), photos.debugDescription)
         recipient.tap()
         photos.buttons["Send"].tap()
-        XCTAssertTrue(photos.staticTexts["Queued for Iris Chat"].waitForExistence(timeout: 5))
-        capture(photos, "Photos share queued")
-        photos.buttons["Done"].tap()
+        // Sending completes inside the Share Extension and dismisses back to
+        // Photos without asking the user to open Iris Chat to finish sending.
+        let dismissed = waitUntil(timeout: 30) {
+            !photos.staticTexts["Choose recipients"].exists
+                && !photos.buttons["Send"].exists
+                && !photos.staticTexts["Uploading..."].exists
+                && !photos.staticTexts["Sending..."].exists
+        }
+        XCTAssertTrue(dismissed, photos.debugDescription)
+        XCTAssertFalse(photos.staticTexts["Queued for Iris Chat"].exists, photos.debugDescription)
+        XCTAssertFalse(photos.staticTexts["Open Iris Chat to finish sending."].exists, photos.debugDescription)
+        XCTAssertFalse(photos.staticTexts["Couldn’t send"].exists, photos.debugDescription)
+        capture(photos, "Photos share dismissed cleanly")
 
         let chat: XCUIApplication
         if useCurrentFormat {

@@ -64,7 +64,9 @@ impl AppCore {
 
         let data_dir = PathBuf::from(data_dir);
         let data_dir_lock = DataDirLock::acquire(&data_dir)?;
+        let active_core_lock = ActiveCoreLock::try_acquire(&data_dir).ok().flatten();
         let mut app_store = AppStore::new(open_database(&data_dir)?);
+        let observed_external_write_version = app_store.external_write_version().unwrap_or(0);
         direct_files::interrupt_stored(&app_store.shared());
 
         let mut state = AppState::empty();
@@ -187,6 +189,8 @@ impl AppCore {
             has_emitted_state: false,
             app_store,
             _data_dir_lock: data_dir_lock,
+            active_core_lock,
+            observed_external_write_version,
             cached_mobile_push: MobilePushSyncSnapshot::default(),
             // First rebuild populates the cache.
             mobile_push_dirty: true,
@@ -506,6 +510,7 @@ impl AppCore {
         self.debug_snapshot.write_inflight = false;
         self.debug_snapshot.write_dirty = false;
         self.protocol_engine = None;
+        self.active_core_lock = None;
         if let Some(existing) = self.logged_in.take() {
             self.runtime.block_on(async move {
                 existing.client.unsubscribe_all().await;

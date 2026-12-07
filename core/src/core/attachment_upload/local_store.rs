@@ -5,7 +5,7 @@ use hashtree_lmdb::LmdbBlobStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Mutex, MutexGuard};
 
-pub(super) const DEFAULT_BUDGET: u64 = 1024 * 1024 * 1024;
+pub(in crate::core) const DEFAULT_BUDGET: u64 = 1024 * 1024 * 1024;
 const MAX_BLOCKS: usize = 8192;
 const MAX_TREES: usize = 256;
 pub(super) const MAX_TREE_BLOCKS: usize = 128;
@@ -134,7 +134,7 @@ impl AttachmentChunkStore {
             .is_ok_and(|state| !state.closed && state.blobs.is_none())
     }
 
-    pub(super) fn open(directory: &Path, budget: u64) -> anyhow::Result<Arc<Self>> {
+    pub(in crate::core) fn open(directory: &Path, budget: u64) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(budget >= 1024 * 1024, "attachment budget is too small");
         std::fs::create_dir_all(directory)?;
         #[cfg(unix)]
@@ -467,7 +467,7 @@ impl AttachmentChunkStore {
             .collect()
     }
 
-    pub(super) fn bind_owner(&self, owner: &str) -> anyhow::Result<()> {
+    pub(in crate::core) fn bind_owner(&self, owner: &str) -> anyhow::Result<()> {
         nostr::PublicKey::from_hex(owner)?;
         let mut state = self.lock()?;
         let tx = state.db.transaction()?;
@@ -506,7 +506,7 @@ impl AttachmentChunkStore {
         Ok(())
     }
 
-    pub(super) fn close(&self) {
+    pub(in crate::core) fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
             state.blobs.take();
@@ -526,7 +526,7 @@ impl AttachmentChunkStore {
         Ok(())
     }
 
-    pub(super) fn configure_pending(&self, servers: &[String]) -> anyhow::Result<()> {
+    pub(in crate::core) fn configure_pending(&self, servers: &[String]) -> anyhow::Result<()> {
         let servers = super::replication::bounded_servers(servers);
         let mut state = self.lock()?;
         let tx = state.db.transaction()?;

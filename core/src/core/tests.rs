@@ -120,6 +120,7 @@ mod request_acceptance_sync;
 mod retry_publish_ordering;
 mod security_audit_regressions;
 mod send_display;
+mod share_send;
 mod signer_login;
 mod signer_login_lookup;
 mod startup_restore;

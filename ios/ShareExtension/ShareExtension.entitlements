@@ -6,5 +6,9 @@
   <array>
     <string>group.fi.siriusbusiness.irischat</string>
   </array>
+  <key>keychain-access-groups</key>
+  <array>
+    <string>$(AppIdentifierPrefix)fi.siriusbusiness.irischat</string>
+  </array>
 </dict>
 </plist>

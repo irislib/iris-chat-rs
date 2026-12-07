@@ -29,9 +29,14 @@ mod provider_route;
 mod readiness;
 mod replication;
 mod video_metadata;
-use local_store::AttachmentChunkStore;
+pub(in crate::core) use local_store::{
+    AttachmentChunkStore, DEFAULT_BUDGET as ATTACHMENT_DEFAULT_BUDGET,
+};
+pub(in crate::core) use photo_metadata::ERROR as PHOTO_METADATA_ERROR;
 pub(in crate::core) use provider_reads::ProviderReadOptions;
+pub(in crate::core) use replication::{bounded_servers, replicate_tree_with_hooks};
 pub(super) use replication::AttachmentService;
+pub(in crate::core) use video_metadata::ERROR as VIDEO_METADATA_ERROR;
 
 fn active_local_store() -> &'static RwLock<Option<Weak<AttachmentChunkStore>>> {
     static STORE: OnceLock<RwLock<Option<Weak<AttachmentChunkStore>>>> = OnceLock::new();
@@ -410,13 +415,13 @@ pub fn download_hashtree_attachment_with_limit(
 }
 
 #[derive(Clone, Debug)]
-struct PreparedOutgoingAttachment {
-    file_path: PathBuf,
-    filename: String,
-    size_bytes: u64,
+pub(in crate::core) struct PreparedOutgoingAttachment {
+    pub(in crate::core) file_path: PathBuf,
+    pub(in crate::core) filename: String,
+    pub(in crate::core) size_bytes: u64,
 }
 
-fn prepare_outgoing_attachments(
+pub(in crate::core) fn prepare_outgoing_attachments(
     attachments: &[OutgoingAttachment],
 ) -> Result<Vec<PreparedOutgoingAttachment>, &'static str> {
     if attachments.len() > local_store::MAX_UPLOADS {
@@ -462,12 +467,22 @@ pub(super) fn display_filename(filename: &str, file_path: &Path) -> String {
         .to_string()
 }
 
-async fn upload_files_locally(
+pub(in crate::core) async fn upload_files_locally(
     store: Arc<AttachmentChunkStore>,
     attachments: &[PreparedOutgoingAttachment],
     progress: Option<Arc<AtomicU64>>,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let servers = replication::bounded_servers(&blossom_servers_from_config().1);
+    upload_files_locally_with_servers(store, attachments, &servers, progress).await
+}
+
+pub(in crate::core) async fn upload_files_locally_with_servers(
+    store: Arc<AttachmentChunkStore>,
+    attachments: &[PreparedOutgoingAttachment],
+    servers: &[String],
+    progress: Option<Arc<AtomicU64>>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let servers = replication::bounded_servers(servers);
     let mut staged = Vec::with_capacity(attachments.len());
     let mut uploaded = Vec::with_capacity(attachments.len());
     for attachment in attachments {

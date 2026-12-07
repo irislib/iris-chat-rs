@@ -10,7 +10,7 @@
 use super::clean_stream::{Plan, Source};
 use std::path::Path;
 
-pub(super) const ERROR: &str = "Could not remove photo details. Try a JPEG or PNG copy.";
+pub(in crate::core) const ERROR: &str = "Could not remove photo details. Try a JPEG or PNG copy.";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy)]

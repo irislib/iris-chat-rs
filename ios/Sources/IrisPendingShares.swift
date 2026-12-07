@@ -52,4 +52,20 @@ actor IrisPendingShares {
             try? fileManager.removeItem(at: files)
         }
     }
+
+    func writeResult(id: String, ok: Bool, error: String?) {
+        guard let container = containerOverride
+            ?? fileManager.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) else {
+            return
+        }
+        let resultsDir = container.appendingPathComponent("pending-share-results", isDirectory: true)
+        try? fileManager.createDirectory(at: resultsDir, withIntermediateDirectories: true)
+        struct ResultPayload: Encodable {
+            let ok: Bool
+            let error: String?
+        }
+        guard let data = try? JSONEncoder().encode(ResultPayload(ok: ok, error: error)) else { return }
+        let url = resultsDir.appendingPathComponent(id).appendingPathExtension("json")
+        try? data.write(to: url, options: .atomic)
+    }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use nostr::{EventBuilder, JsonUtil, Kind, Tag, TagKind};
 
-pub(super) fn bounded_servers(servers: &[String]) -> Vec<String> {
+pub(in crate::core) fn bounded_servers(servers: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     for server in servers {
         if server.len() > 512 {
@@ -114,9 +114,24 @@ pub(super) async fn replicate_tree(
     root: Hash,
     server: &str,
 ) -> anyhow::Result<()> {
+    replicate_tree_with_hooks(store, client, keys, root, server, None, None).await
+}
+
+pub(in crate::core) async fn replicate_tree_with_hooks(
+    store: &Arc<AttachmentChunkStore>,
+    client: &reqwest::Client,
+    keys: &nostr::Keys,
+    root: Hash,
+    server: &str,
+    on_block_uploaded: Option<&(dyn Fn(u64) + Send + Sync)>,
+    is_cancelled: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> anyhow::Result<()> {
     let lease = store.lease(&root)?;
     let recovery = store.confirmed_servers(&root)?;
     for hash in &lease.hashes {
+        if is_cancelled.is_some_and(|check| check()) {
+            anyhow::bail!("attachment upload cancelled");
+        }
         let mut data = store.get(hash).await.ok().flatten();
         if data.is_none() {
             for previous in &recovery {
@@ -138,7 +153,14 @@ pub(super) async fn replicate_tree(
             }
         }
         let data = data.ok_or_else(|| anyhow::anyhow!("attachment block is unavailable"))?;
+        let block_len = data.len() as u64;
         upload_block(client, keys, server, hash, &data).await?;
+        if let Some(callback) = on_block_uploaded {
+            callback(block_len);
+        }
+    }
+    if is_cancelled.is_some_and(|check| check()) {
+        anyhow::bail!("attachment upload cancelled");
     }
     // This is the actual download route used by the app, not a response URL
     // that could contain credentials or a key, or point at another origin.

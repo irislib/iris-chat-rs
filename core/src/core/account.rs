@@ -42,11 +42,15 @@ impl AppCore {
         // Lift the suspend gate even when not logged in so a re-foregrounded
         // unauthenticated app can process events again.
         self.suspended = false;
+        self.acquire_active_core_lock_with_wait(Duration::from_secs(3));
         // The FFI grants a new epoch when foreground is enqueued. Do not clear
         // cancellation here: a newer allowance may already have expired while
         // this action waited behind the previous restore.
         if let Some(action) = self.deferred_startup_restore.take() {
             self.handle_action(action);
+            return;
+        }
+        if self.reload_if_externally_modified() {
             return;
         }
         #[cfg(any(target_os = "ios", test))]
@@ -563,6 +567,7 @@ impl AppCore {
         self.stop_remote_signer();
         self.pending_signer_login = None;
         self.app_store.bind_account(owner_pubkey)?;
+        self.sync_observed_external_write_version();
         self.push_debug_log(
             "session.start",
             format!(

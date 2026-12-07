@@ -11,6 +11,75 @@ use std::time::Duration;
 pub(crate) const CORE_DB_FILENAME: &str = "core.sqlite3";
 #[cfg(not(target_os = "ios"))]
 pub(crate) const CORE_LOCK_DB_FILENAME: &str = "core.lock.sqlite3";
+#[cfg(unix)]
+pub(crate) const ACTIVE_CORE_LOCK_FILENAME: &str = "active-core.lock";
+
+/// Non-suspended writer lease shared between the main app and short-lived
+/// extensions (such as the iOS Share Extension). The main app releases this
+/// lease inside `prepare_for_suspend` before iOS suspends the process, so no
+/// file lock is ever held while suspended (`0xdead10cc`-safe).
+#[cfg(unix)]
+pub(crate) struct ActiveCoreLock {
+    _file: std::fs::File,
+}
+
+#[cfg(not(unix))]
+pub(crate) struct ActiveCoreLock;
+
+impl ActiveCoreLock {
+    #[cfg(unix)]
+    pub(crate) fn try_acquire(data_dir: &Path) -> anyhow::Result<Option<Self>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        ensure_private_data_dir(data_dir)?;
+        let path = data_dir.join(ACTIVE_CORE_LOCK_FILENAME);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(err.into())
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn try_acquire(data_dir: &Path) -> anyhow::Result<Option<Self>> {
+        ensure_private_data_dir(data_dir)?;
+        Ok(Some(Self))
+    }
+
+    pub(crate) fn acquire_with_timeout(
+        data_dir: &Path,
+        timeout: std::time::Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if is_cancelled() {
+                return Ok(None);
+            }
+            if let Some(lock) = Self::try_acquire(data_dir)? {
+                return Ok(Some(lock));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
+        }
+    }
+}
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) struct DataDirLock {

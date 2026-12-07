@@ -66,6 +66,7 @@ use rand::rngs::OsRng;
 mod account;
 mod account_app_keys;
 mod account_authorization;
+mod account_external_reload;
 mod account_logout;
 mod account_pending_link;
 mod account_signer;
@@ -201,8 +202,9 @@ pub(crate) use profile_search::prewarm_default_social_graph;
 pub(crate) use profile_search::search_people;
 use protocol_filters::*;
 use publish_helpers::*;
+pub(crate) mod share_send;
 pub use storage::validate_account_storage;
-use storage::{open_database, AppStore, DataDirLock, SqliteStorageAdapter};
+use storage::{open_database, ActiveCoreLock, AppStore, DataDirLock, SqliteStorageAdapter};
 pub(crate) use storage::{search_messages_fts, PersistedMessageSearchHit, SharedConnection};
 
 /// Copy only the data needed by a direct chat read while holding shared state.
@@ -788,6 +790,11 @@ pub struct AppCore {
     /// Read-only helpers deliberately skip it so notification previews
     /// can inspect SQLite without racing the ratchet state.
     _data_dir_lock: DataDirLock,
+    /// Active (non-suspended) lease shared with short-lived extensions.
+    /// Released inside `prepare_for_suspend` before iOS suspends the process.
+    active_core_lock: Option<ActiveCoreLock>,
+    /// Last `external_write_version` observed from `app_meta`.
+    observed_external_write_version: u64,
     /// Cached `MobilePushSyncSnapshot`. Computing it walks every NDR
     /// session state and runs `serde_json::to_string` on each — that
     /// was ~440 ms per `rebuild_state`, dominating tap-to-render. The
