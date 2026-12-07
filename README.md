@@ -7,7 +7,7 @@ account: create a local identity and exchange an invite. Native apps and the
 [Chat with your agent](docs/agents.md) · [Agent plugins](plugins/iris-chat/README.md)
 
 Primary development is on hashtree:
-https://git.iris.to/#/npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap/iris-chat-rs
+https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-chat-rs
 
 ## Features
 
@@ -176,7 +176,7 @@ distribution channel. See the [release and distribution playbook](RELEASE.md).
 Use Haps to install the macOS or Linux CLI from the official Iris publisher.
 
 ```bash
-haps install npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap/iris
+haps install npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris
 ```
 
 The CLI supports x86-64 and ARM64. Linux needs glibc 2.36 or newer and the
@@ -187,7 +187,7 @@ Haps checks the release against your trusted audits before installing.
 Or use the standalone installer:
 
 ```bash
-curl -fsSL https://upload.iris.to/npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap/releases%2Firis-chat-rs/latest/install.sh | sh
+curl -fsSL https://upload.iris.to/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Firis-chat-rs/latest/install.sh | sh
 ```
 
 Use `iris --help` for commands and `--json` for scripts. The

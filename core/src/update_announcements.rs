@@ -20,7 +20,7 @@ use nostr::{Keys, ToBech32};
 use nostr_pubsub_fips::{FipsPubsubClient, FipsPubsubClientOptions};
 
 pub const HTREE_UPDATE_REF: &str =
-    "htree://npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap/releases%2Firis-chat-rs/latest";
+    "htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Firis-chat-rs/latest";
 const DEFAULT_BLOSSOM_READ_SERVERS: &[&str] = &[
     "https://cdn.iris.to",
     "https://upload.iris.to",

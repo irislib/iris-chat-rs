@@ -18,8 +18,8 @@ from test_android_upgrade_harness import receipt_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 DISTRIBUTE = ROOT / "scripts" / "distribute"
-HASHTREE_NPUB = "npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap"
-ZAPSTORE_NPUB = "npub1wyvg2agqh7sq0y6pga3rayr45uhr0fg5ucz4yjg36rmv4t8yrvrsslkwpm"
+HASHTREE_NPUB = "npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm"
+ZAPSTORE_NPUB = "npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm"
 
 
 class DistributeTests(unittest.TestCase):
@@ -727,7 +727,7 @@ class DistributeTests(unittest.TestCase):
 
     def test_rejects_hashtree_active_identity_mismatch(self) -> None:
         env = self.environment()
-        env["FAKE_ACTIVE_HTREE_NPUB"] = ZAPSTORE_NPUB
+        env["FAKE_ACTIVE_HTREE_NPUB"] = "npub1wrong0000000000000000000000000000000000000000000000000000"
         result = self.run_distribution("hashtree", "--check", env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Active Hashtree identity mismatch", result.stderr)

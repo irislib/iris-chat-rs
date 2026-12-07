@@ -14,7 +14,7 @@ import tempfile
 import time
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-AUTHOR = "7118857500bfa007934147623e9075a72e37a514e605524911d0f6caace41b07"
+AUTHOR = "336f319763657d6b0e65a5b5876719e8c8dcdcf9396852be71ee26b73368b29b"
 PACKAGE = "to.iris.chat"
 RELAY = "wss://relay.zapstore.dev"
 CDN = "https://cdn.zapstore.dev"

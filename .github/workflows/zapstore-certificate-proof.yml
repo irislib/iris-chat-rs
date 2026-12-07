@@ -1,0 +1,76 @@
+name: Zapstore certificate proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zapstore-certificate-proof
+  cancel-in-progress: false
+
+jobs:
+  public-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: android-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Verify exact accepted immutable APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: irislib/iris-chat-rs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          stage="$RUNNER_TEMP/iris-c1-apk"
+          mkdir -m 700 "$stage"
+          gh api repos/irislib/iris-chat-rs/releases/tags/v2026.12.6.1 > "$stage/release.json"
+          python3 - "$stage/release.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          assert r['tag_name']=='v2026.12.6.1' and r['immutable'] and not r['draft'] and not r['prerelease']
+          a,=[a for a in r['assets'] if a['name']=='iris-chat-v2026.12.6.1-android-arm64.apk']
+          assert a['id']==838824491 and a['size']==26273415
+          assert a['digest']=='sha256:4d81685eb49ed79b916d1b800d72b7ea62bbaf070e96698f0268fa0407ed4da5'
+          PY
+          gh release download v2026.12.6.1 --pattern iris-chat-v2026.12.6.1-android-arm64.apk --dir "$stage"
+          apk="$stage/iris-chat-v2026.12.6.1-android-arm64.apk"
+          test "$(stat -c %s "$apk")" = 26273415
+          printf '%s  %s\n' 4d81685eb49ed79b916d1b800d72b7ea62bbaf070e96698f0268fa0407ed4da5 "$apk" | sha256sum --check
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          apksigner="$sdk_root/build-tools/36.0.0/apksigner"
+          if [[ ! -x "$apksigner" ]]; then
+            "$sdk_root/cmdline-tools/latest/bin/sdkmanager" 'build-tools;36.0.0'
+          fi
+          "$apksigner" verify --print-certs "$apk" > "$stage/apk-certificate.txt"
+          python3 - "$stage/apk-certificate.txt" <<'PY'
+          import re,sys
+          text=open(sys.argv[1]).read()
+          hashes=re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)$',text,re.M)
+          assert hashes==['502a25f79314fa12feb2a517b02d897c58514650cb8cd38c80efc07ee69d1326']
+          PY
+      - name: Create only public certificate ownership proof
+        env:
+          IRIS_RELEASE_KEYSTORE_BASE64: ${{ secrets.IRIS_RELEASE_KEYSTORE_BASE64 }}
+          IRIS_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.IRIS_RELEASE_KEYSTORE_PASSWORD }}
+          IRIS_RELEASE_KEY_ALIAS: ${{ secrets.IRIS_RELEASE_KEY_ALIAS }}
+          IRIS_RELEASE_KEY_PASSWORD: ${{ secrets.IRIS_RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          java scripts/CreateZapstoreC1Proof.java "$RUNNER_TEMP/iris-c1-public"
+      - name: Upload public proof only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: iris-zapstore-c1-sirius-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/iris-c1-public/certificate.der
+            ${{ runner.temp }}/iris-c1-public/unsigned-c1.json
+          if-no-files-found: error
+          retention-days: 30

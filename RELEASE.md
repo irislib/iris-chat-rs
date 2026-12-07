@@ -122,8 +122,8 @@ Public identities are fixed in the repository and checked before publication:
 
 | Purpose | Expected public key | Local state |
 |---|---|---|
-| Hashtree releases and Homebrew | `npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap` | `~/.config/iris-chat/htree-nsec` |
-| Zapstore | `npub1wyvg2agqh7sq0y6pga3rayr45uhr0fg5ucz4yjg36rmv4t8yrvrsslkwpm` | `~/.config/iris-chat/zapstore-nsec` |
+| Hashtree releases and Homebrew | `npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm` | `~/.config/iris-chat/htree-nsec` |
+| Zapstore | `npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm` | `~/.config/iris-chat/zapstore-nsec` |
 
 The files must contain the matching secret keys and be readable only by their
 owner. The distributor derives each public key before publishing. Hashtree

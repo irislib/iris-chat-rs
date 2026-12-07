@@ -3,8 +3,8 @@
 # Variables in this sourced file are consumed by scripts/distribute.
 # shellcheck disable=SC2034
 IRIS_GITHUB_REPOSITORY="irislib/iris-chat-rs"
-IRIS_HASHTREE_PUBLISHER_NPUB="npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap"
-IRIS_ZAPSTORE_PUBLISHER_NPUB="npub1wyvg2agqh7sq0y6pga3rayr45uhr0fg5ucz4yjg36rmv4t8yrvrsslkwpm"
+IRIS_HASHTREE_PUBLISHER_NPUB="npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm"
+IRIS_ZAPSTORE_PUBLISHER_NPUB="npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm"
 IRIS_HASHTREE_RELEASE_TREE="releases/iris-chat-rs"
 
 IRIS_HASHTREE_CONFIG_DIR="${IRIS_HASHTREE_CONFIG_DIR:-$HOME/.config/iris-chat/htree-release-config}"

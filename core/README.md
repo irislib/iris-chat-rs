@@ -111,4 +111,4 @@ relays and do not carry FIPS packets. Signed update notices use the shared
 servers.
 
 Primary development is on hashtree:
-https://git.iris.to/#/npub1399g0q2gtwjcglyjcg3jw3rcllqhm375pwases5hkvqa56aqe5wsz2eaap/iris-chat-rs
+https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-chat-rs
