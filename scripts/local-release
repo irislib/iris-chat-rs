@@ -137,6 +137,18 @@ build_macos() {
     "$ROOT/scripts/macos-stapler" validate "$dmg"
     spctl --assess --type execute --verbose=2 "$app"
   fi
+  python3 - "$app/Contents/Info.plist" "$TAG" "$VERSION_CODE" <<'PY'
+import plistlib, sys
+info = plistlib.loads(open(sys.argv[1], "rb").read())
+parts = [int(p) for p in sys.argv[2].removeprefix("v").split(".")]
+if len(parts) == 3:
+    parts.append(0)
+expected_ver = f"{parts[0]}.{parts[1]}.{parts[2] * 100 + parts[3]}"
+actual_ver = str(info.get("CFBundleShortVersionString"))
+actual_build = str(info.get("CFBundleVersion"))
+if actual_ver != expected_ver or actual_build != sys.argv[3]:
+    raise SystemExit(f"macOS Info.plist version mismatch: got {actual_ver} ({actual_build}), expected {expected_ver} ({sys.argv[3]})")
+PY
   cp -f "$dmg" "$OUT_DIR/iris-chat-${TAG}-macos-arm64.dmg"
   cp -f "$archive" "$OUT_DIR/iris-chat-${TAG}-macos-arm64.app.tar.gz"
   echo "[local-release] macos: OK"
@@ -145,13 +157,28 @@ build_macos() {
 build_ios() {
   echo "[local-release] ios: archiving and exporting signed IPA"
   rm -rf "$ROOT/dist/ios"
-  "$ROOT/scripts/ios-release" archive
-  "$ROOT/scripts/ios-release" export
+  CARGO_TARGET_DIR="$ROOT/ios/.build/cargo-target" "$ROOT/scripts/ios-release" archive
+  CARGO_TARGET_DIR="$ROOT/ios/.build/cargo-target" "$ROOT/scripts/ios-release" export
   local archive ipa app
   archive="$(find "$ROOT/dist/ios" -maxdepth 1 -type d -name '*.xcarchive' | head -n 1)"
   ipa="$(find "$ROOT/dist/ios" -type f -name '*.ipa' | head -n 1)"
   test -d "$archive"
   test -f "$ipa"
+  python3 - "$ipa" "$TAG" "$VERSION_CODE" <<'PY'
+import plistlib, re, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    plists = [n for n in zf.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+    assert len(plists) == 1, f"Expected 1 Info.plist, found {plists}"
+    info = plistlib.loads(zf.read(plists[0]))
+parts = [int(p) for p in sys.argv[2].removeprefix("v").split(".")]
+if len(parts) == 3:
+    parts.append(0)
+expected_ver = f"{parts[0]}.{parts[1]}.{parts[2] * 100 + parts[3]}"
+actual_ver = str(info.get("CFBundleShortVersionString"))
+actual_build = str(info.get("CFBundleVersion"))
+if actual_ver != expected_ver or actual_build != sys.argv[3]:
+    raise SystemExit(f"iOS IPA Info.plist version mismatch: got {actual_ver} ({actual_build}), expected {expected_ver} ({sys.argv[3]})")
+PY
   app="$(find "$archive/Products/Applications" -maxdepth 1 -type d -name '*.app' | head -n 1)"
   codesign --verify --deep --strict --verbose=2 "$app"
   local ent_plist="$LOG_DIR/ios-notification-entitlements.plist"
@@ -232,12 +259,15 @@ set -Eeuo pipefail
 repo="$1"; commit="$2"; tag="$3"; ver="$4"; code="$5"; sha="$6"; ts="$7"; want_app="$8"; want_cli="$9"
 cd "$HOME/$repo"
 git fetch "$HOME/${repo}.git" "refs/heads/local-release-build"
-wt="/tmp/iris-chat-release-build-$tag"
-git worktree remove --force "$wt" 2>/dev/null || true
-rm -rf "$wt"
-git worktree add --detach "$wt" "$commit"
-cleanup() { git -C "$HOME/$repo" worktree remove --force "$wt" 2>/dev/null || true; }
-trap cleanup EXIT
+wt="/tmp/iris-chat-release-cache"
+if [[ -d "$wt/.git" || -f "$wt/.git" ]]; then
+  git -C "$wt" checkout --detach --force "$commit"
+  git -C "$wt" clean -fd -e linux/target -e target
+else
+  git worktree remove --force "$wt" 2>/dev/null || true
+  rm -rf "$wt"
+  git worktree add --detach "$wt" "$commit"
+fi
 cd "$wt"
 export IRIS_APP_VERSION_NAME="$ver"
 export IRIS_APP_VERSION_CODE="$code"
@@ -281,6 +311,14 @@ run_windows_lane() {
   local remote_ref="refs/heads/local-release-build"
   git -C "$ROOT" push --force "$WINDOWS_HOST" "${COMMIT}:${remote_ref}"
   ssh -o BatchMode=yes "$WINDOWS_HOST" pwsh -NoProfile -NonInteractive -Command "\$ErrorActionPreference = 'Stop'
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+\$dotnetDir = Join-Path \$HOME '.iris-dotnet-10.0.402'
+if (Test-Path (Join-Path \$dotnetDir 'dotnet.exe')) {
+  \$env:DOTNET_ROOT = \$dotnetDir
+  \$env:DOTNET_MULTILEVEL_LOOKUP = '0'
+  \$env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
+  \$env:PATH = \"\$dotnetDir;\$env:PATH\"
+}
 Set-Location (Join-Path \$HOME '$WINDOWS_REPO')
 git fetch (Join-Path \$HOME '${WINDOWS_REPO}.git') 'refs/heads/local-release-build'
 \$wt = Join-Path \$env:TEMP 'iris-chat-release-build-$TAG'
@@ -326,14 +364,20 @@ echo "[local-release] Starting parallel local release build for $TAG ($COMMIT) -
 PIDS=()
 NAMES=()
 
-run_mac_lane >"$LOG_DIR/mac.log" 2>&1 &
-PIDS+=($!); NAMES+=(mac)
+if want_step macos || want_step ios || want_step android || want_step cli-macos || want_step cli-linux-arm64; then
+  run_mac_lane >"$LOG_DIR/mac.log" 2>&1 &
+  PIDS+=($!); NAMES+=(mac)
+fi
 
-run_linux_lane >"$LOG_DIR/linux.log" 2>&1 &
-PIDS+=($!); NAMES+=(linux)
+if want_step linux || want_step cli-linux-x64; then
+  run_linux_lane >"$LOG_DIR/linux.log" 2>&1 &
+  PIDS+=($!); NAMES+=(linux)
+fi
 
-run_windows_lane >"$LOG_DIR/windows.log" 2>&1 &
-PIDS+=($!); NAMES+=(windows)
+if want_step windows; then
+  run_windows_lane >"$LOG_DIR/windows.log" 2>&1 &
+  PIDS+=($!); NAMES+=(windows)
+fi
 
 FAILED=0
 for idx in "${!PIDS[@]}"; do

@@ -184,15 +184,13 @@ val rustBindingsLibrarySource =
             if (requestedJvmUnitTest) {
                 "host"
             } else {
-                val requestedRelease = requestedTasks.any {
+                val requestedReleaseOrBeta = requestedTasks.any {
                     it.startsWith("assembleRelease") ||
                         it.startsWith("bundleRelease") ||
                         it.startsWith("assembleSelfHosted") ||
                         it.startsWith("bundleSelfHosted") ||
-                        it == "buildRustAndroidRelease"
-                }
-                val requestedBeta = requestedTasks.any {
-                    it.startsWith("assembleBeta") ||
+                        it == "buildRustAndroidRelease" ||
+                        it.startsWith("assembleBeta") ||
                         it.startsWith("bundleBeta") ||
                         it == "buildRustAndroidBeta"
                 }
@@ -201,13 +199,9 @@ val rustBindingsLibrarySource =
                         it.startsWith("installDebug") ||
                         it == "buildRustAndroidDebug"
                 }
-                val requestedAndroidSources =
-                    listOfNotNull(
-                        "android-release".takeIf { requestedRelease },
-                        "android-beta".takeIf { requestedBeta },
-                        "android-debug".takeIf { requestedDebugPackage },
-                    )
-                if (requestedAndroidSources.size == 1) requestedAndroidSources.single() else "host"
+                // Release/beta cdylibs strip symbols (`strip = "symbols"`), which removes
+                // UniFFI metadata; only unstripped debug libraries can supply bindings.
+                if (requestedDebugPackage && !requestedReleaseOrBeta) "android-debug" else "host"
             }
         }
 val rustBindingsLibraryFile =
@@ -436,6 +430,12 @@ val generateRustBindings by tasks.registering(Exec::class) {
     inputs.property("rustBindingsLibrarySource", rustBindingsLibrarySource)
     inputs.property("cargoTargetDir", cargoTargetDir.absolutePath)
     outputs.dir(generatedUniffiDir)
+    doLast {
+        val ktFiles = generatedUniffiDir.get().asFile.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        require(ktFiles.isNotEmpty()) {
+            "uniffi-bindgen emitted no Kotlin files from ${rustBindingsLibraryFile.absolutePath} (source=$rustBindingsLibrarySource)"
+        }
+    }
 }
 
 fun registerRustAndroidTask(

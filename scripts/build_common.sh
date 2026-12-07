@@ -8,10 +8,23 @@ load_release_env() {
   local root="$1"
   local env_file="${IRIS_RELEASE_ENV_FILE:-$root/release.env}"
   if [[ -f "$env_file" ]]; then
+    local saved_version_name="${IRIS_APP_VERSION_NAME:-}"
+    local saved_version_code="${IRIS_APP_VERSION_CODE:-}"
+    local saved_version_code_manual="${IRIS_APP_VERSION_CODE_MANUAL:-}"
+    local saved_git_sha="${IRIS_BUILD_GIT_SHA:-}"
+    local saved_timestamp="${IRIS_BUILD_TIMESTAMP_UTC:-}"
+    local saved_release_tag="${IRIS_RELEASE_TAG:-}"
     set -a
     # shellcheck disable=SC1090
     source "$env_file"
     set +a
+    # Preserve explicit caller-provided release identity over defaults in release.env.
+    if [[ -n "$saved_version_name" ]]; then export IRIS_APP_VERSION_NAME="$saved_version_name"; fi
+    if [[ -n "$saved_version_code" ]]; then export IRIS_APP_VERSION_CODE="$saved_version_code"; fi
+    if [[ -n "$saved_version_code_manual" ]]; then export IRIS_APP_VERSION_CODE_MANUAL="$saved_version_code_manual"; fi
+    if [[ -n "$saved_git_sha" ]]; then export IRIS_BUILD_GIT_SHA="$saved_git_sha"; fi
+    if [[ -n "$saved_timestamp" ]]; then export IRIS_BUILD_TIMESTAMP_UTC="$saved_timestamp"; fi
+    if [[ -n "$saved_release_tag" ]]; then export IRIS_RELEASE_TAG="$saved_release_tag"; fi
   fi
 }
 
