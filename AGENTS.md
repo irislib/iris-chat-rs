@@ -44,5 +44,9 @@ restarts, retries, calls, and group key distribution. Successful encryption and
 decryption alone do not establish metadata privacy.
 
 For app releases, add the exact tagged GitHub, Apple, and Zapstore sections to
-`RELEASE_NOTES.md`. Follow `RELEASE.md`; release binaries are built only by the
-tagged GitHub workflow and are promoted unchanged to every channel.
+`RELEASE_NOTES.md`. Follow `RELEASE.md`; build and sign releases locally from
+the exact tagged commit (`scripts/local-release`), verify against the canonical
+manifest, and promote those unchanged binaries to Hashtree/Haps, Homebrew,
+Zapstore, and Apple (`scripts/distribute`, `scripts/ios-distribute.py`). GitHub
+Releases is an optional mirror only — never require GitHub Actions builds or
+`gh` attestations.

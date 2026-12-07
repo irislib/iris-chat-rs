@@ -1,19 +1,22 @@
 # Release and Distribution Playbook
 
-Iris Chat uses a build-once, distribute-many release model. GitHub Actions is
-the only release builder. Apple workflows and local publishers promote the
-exact, attested files from an immutable GitHub Release.
+Iris Chat uses a local-first, build-once, distribute-many release model.
+Releases are built and signed locally from one clean annotated tag commit
+(`./scripts/local-release --tag <tag>`), bound to a single canonical manifest
+(`iris-chat-<tag>-manifest.json`), and promoted unchanged to Hashtree/Haps,
+Homebrew, Zapstore, and Apple. GitHub Releases is an optional non-blocking
+mirror — never a required builder, workflow, or attestation dependency.
 
 ## Supported Platforms and Channels
 
 | Channel | Content | How it is published |
 |---|---|---|
-| GitHub Release | Android, iOS, macOS, Windows, Linux, and CLI | Push a stable release tag |
-| Hashtree + Haps | The complete GitHub Release asset set, update metadata, and signed desktop/CLI packages | `./scripts/distribute hashtree --tag <tag>` |
-| Zapstore | The exact GitHub Android APK | `./scripts/distribute zapstore --tag <tag>` |
-| Homebrew | The exact GitHub CLI archives through immutable Hashtree URLs | `./scripts/distribute homebrew --tag <tag>` |
-| TestFlight | The exact GitHub IPA | Run **iOS Distribution** with `testflight` (internal) or `testflight-public` (public beta) |
-| Apple App Store | The exact GitHub IPA | Run the **iOS Distribution** workflow with `app-store` |
+| Local release build | Android, iOS, macOS, Windows, Linux, and CLI + canonical manifest | `./scripts/local-release --tag <tag>` |
+| Hashtree + Haps | Complete asset set, update metadata, and signed desktop/CLI packages | `./scripts/distribute hashtree --tag <tag> --asset-dir dist/release-<tag>` |
+| Zapstore | Exact verified Android APK | `./scripts/distribute zapstore --tag <tag> --asset-dir dist/release-<tag>` |
+| Homebrew | Exact verified CLI archives through immutable Hashtree URLs | `./scripts/distribute homebrew --tag <tag> --asset-dir dist/release-<tag>` |
+| TestFlight & App Store | Exact verified iOS IPA (direct via `xcrun altool` + App Store Connect API) | `python3 scripts/ios-distribute.py --tag <tag> --asset-dir dist/release-<tag> --target testflight\|public-release` |
+| GitHub Release (optional mirror) | Non-blocking mirror of the exact local asset set | `./scripts/distribute github --tag <tag> --asset-dir dist/release-<tag>` |
 | Google Play | A signed AAB is built, but upload is not automated | Roadmap |
 | crates.io | Protocol library and CLI source packages | Publish verified source packages separately |
 

@@ -2,7 +2,7 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
-## v2026.12.7
+## v2026.12.7.1
 
 ### GitHub
 
@@ -10,7 +10,7 @@ Each release has channel-specific notes. The release tag must match the `##` hea
 - Preserve real file names and generate descriptive names for pasted attachments on iOS, macOS, and Linux.
 - Remove the persistent "Can’t reach message servers" banner on iOS and Android so offline state stays quiet behind per-message pending indicators and Settings → Message servers.
 - Fix an Apple FIPS Bluetooth incoming-disconnect loop that could pin a CPU core after a nearby peer closed a channel, and normalize nearby avatar pubkey matching on Android.
-- Publish releases under the Sirius Business Ltd identity across Hashtree, Haps, Homebrew, and Zapstore, update Hashtree crates (`hashtree-core`/`hashtree-blossom` `0.3.6`, `hashtree-fips-transport` `0.5.7`, `hashtree-index` `0.3.8`, `hashtree-lmdb` `0.3.9`, `hashtree-network` `0.4.4`, `hashtree-resolver` `0.3.5`, `hashtree-updater` `0.3.7`), and speed up release builds and distribution checks.
+- Move releases to a local-first build and direct distribution pipeline under the Sirius Business Ltd identity across Hashtree, Haps, Homebrew, Zapstore, and Apple (with GitHub Releases optional), and update Hashtree crates (`hashtree-core`/`hashtree-blossom` `0.3.6`, `hashtree-fips-transport` `0.5.7`, `hashtree-index` `0.3.8`, `hashtree-lmdb` `0.3.9`, `hashtree-network` `0.4.4`, `hashtree-resolver` `0.3.5`, `hashtree-updater` `0.3.7`).
 
 ### Apple
 

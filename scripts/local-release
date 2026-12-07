@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck disable=SC1091
+source "$ROOT/scripts/build_common.sh"
+
+TAG=""
+OUT_DIR=""
+ONLY_STEPS=""
+SKIP_STEPS=""
+LINUX_HOST="${IRIS_LINUX_SSH_HOST:-ubuntu-dev}"
+WINDOWS_HOST="${IRIS_WINDOWS_SSH_HOST:-win11-dev}"
+LINUX_REPO="${IRIS_LINUX_REMOTE_REPO:-src/iris-chat-rs}"
+WINDOWS_REPO="${IRIS_WINDOWS_REMOTE_REPO:-src/iris-chat-rs}"
+ALLOW_DIRTY=0
+SKIP_MANIFEST=0
+
+usage() {
+  cat <<'EOF'
+usage: ./scripts/local-release --tag <vYYYY.M.D[.N]> [options]
+
+Build and sign all canonical Iris Chat release assets locally from the exact
+clean annotated tag commit (with zero GitHub Actions dependency), stage them
+into a single directory, and write iris-chat-<tag>-manifest.json.
+
+Platform steps:
+  macos, ios, android, cli-macos, cli-linux-arm64, linux, cli-linux-x64, windows
+
+Options:
+  --tag <tag>           Required annotated release tag (e.g. v2026.12.7.1).
+  --out-dir <dir>       Output asset directory (default: dist/release-<tag>).
+  --only <csv>          Comma-separated subset of platform steps to build.
+  --skip <csv>          Comma-separated platform steps to skip.
+  --linux-host <host>   SSH host for x86_64 Linux builds (default: ubuntu-dev; use 'local' for local Docker).
+  --windows-host <host> SSH host for x86_64 Windows builds (default: win11-dev).
+  --allow-dirty         Allow building without a clean tree / annotated tag match (dev testing only).
+  --skip-manifest       Do not create/verify the final complete manifest (useful with --only).
+  -h, --help            Show this help.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tag) TAG="${2:-}"; shift 2 ;;
+    --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
+    --only) ONLY_STEPS="${2:-}"; shift 2 ;;
+    --skip) SKIP_STEPS="${2:-}"; shift 2 ;;
+    --linux-host) LINUX_HOST="${2:-}"; shift 2 ;;
+    --windows-host) WINDOWS_HOST="${2:-}"; shift 2 ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --skip-manifest) SKIP_MANIFEST=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [[ ! "$TAG" =~ ^v[0-9]{4}\.[1-9][0-9]?\.[1-9][0-9]?(\.[1-9][0-9]?)?$ ]]; then
+  echo "--tag must be an explicit stable tag such as v2026.12.7.1." >&2
+  exit 2
+fi
+
+if [[ -z "$OUT_DIR" ]]; then
+  OUT_DIR="$ROOT/dist/release-$TAG"
+fi
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+
+if [[ "$ALLOW_DIRTY" -ne 1 ]]; then
+  if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=all)" ]]; then
+    echo "Working tree must be clean for a release build (pass --allow-dirty only for dev tests)." >&2
+    exit 1
+  fi
+  if ! git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1; then
+    echo "Release tag $TAG does not exist locally." >&2
+    exit 1
+  fi
+  if [[ "$(git -C "$ROOT" cat-file -t "refs/tags/$TAG")" != "tag" ]]; then
+    echo "Release tag $TAG must be an annotated tag." >&2
+    exit 1
+  fi
+  if [[ "$(git -C "$ROOT" rev-parse HEAD)" != "$(git -C "$ROOT" rev-parse "refs/tags/$TAG^{commit}")" ]]; then
+    echo "HEAD must match refs/tags/$TAG^{commit}." >&2
+    exit 1
+  fi
+fi
+
+COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+VERSION_NAME="${TAG#v}"
+VERSION_CODE="$(semantic_version_code "$VERSION_NAME")"
+SHORT_SHA="${COMMIT:0:12}"
+BUILD_TIMESTAMP_UTC="$(TZ=UTC git -C "$ROOT" log -1 --format=%cd --date=format:'%Y-%m-%dT%H:%M:%SZ' "$COMMIT")"
+
+"$ROOT/scripts/render-release-notes.py" --channel validate --tag "$TAG" --notes "$ROOT/RELEASE_NOTES.md"
+python3 "$ROOT/scripts/validate-haps-manifest.py" --tag "$TAG"
+
+load_release_env "$ROOT"
+export IRIS_APP_VERSION_NAME="$VERSION_NAME"
+export IRIS_APP_VERSION_CODE="$VERSION_CODE"
+export IRIS_APP_VERSION_CODE_MANUAL="$VERSION_CODE"
+export IRIS_BUILD_GIT_SHA="$SHORT_SHA"
+export IRIS_BUILD_TIMESTAMP_UTC="$BUILD_TIMESTAMP_UTC"
+export IRIS_RELEASE_TAG="$TAG"
+export IRIS_RELEASE_RELAY_SET_ID="${IRIS_RELEASE_RELAY_SET_ID:-public-release}"
+export IRIS_RELEASE_RELAYS="${IRIS_RELEASE_RELAYS:-wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net,wss://relay.snort.social,wss://temp.iris.to}"
+export IRIS_RELAY_SET_ID="$IRIS_RELEASE_RELAY_SET_ID"
+export IRIS_DEFAULT_RELAYS="$IRIS_RELEASE_RELAYS"
+
+want_step() {
+  local step="$1"
+  if [[ -n "$ONLY_STEPS" ]]; then
+    [[ ",$ONLY_STEPS," == *",$step,"* ]] || return 1
+  fi
+  if [[ -n "$SKIP_STEPS" ]]; then
+    [[ ",$SKIP_STEPS," == *",$step,"* ]] && return 1
+  fi
+  return 0
+}
+
+LOG_DIR="$ROOT/work/local-release-$TAG"
+mkdir -p "$LOG_DIR"
+
+build_macos() {
+  echo "[local-release] macos: building signed & notarized DMG + updater archive"
+  "$ROOT/scripts/macos-build" macos-dmg
+  IRIS_MACOS_FORCE_REBUILD_APP=false "$ROOT/scripts/macos-build" macos-updater-archive
+  local app="$ROOT/dist/macos/Iris Chat.app"
+  local dmg="$ROOT/dist/macos/iris-chat-${TAG}-macos-arm64.dmg"
+  local archive="$ROOT/dist/macos/iris-chat-${TAG}-macos-arm64.app.tar.gz"
+  test -x "$app/Contents/MacOS/Iris Chat"
+  hdiutil verify "$dmg"
+  tar -tzf "$archive" | grep -F 'Iris Chat.app/Contents/MacOS/Iris Chat' >/dev/null
+  if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
+    codesign --verify --deep --strict --verbose=2 "$app"
+    "$ROOT/scripts/macos-stapler" validate "$app"
+    "$ROOT/scripts/macos-stapler" validate "$dmg"
+    spctl --assess --type execute --verbose=2 "$app"
+  fi
+  cp -f "$dmg" "$OUT_DIR/iris-chat-${TAG}-macos-arm64.dmg"
+  cp -f "$archive" "$OUT_DIR/iris-chat-${TAG}-macos-arm64.app.tar.gz"
+  echo "[local-release] macos: OK"
+}
+
+build_ios() {
+  echo "[local-release] ios: archiving and exporting signed IPA"
+  rm -rf "$ROOT/dist/ios"
+  "$ROOT/scripts/ios-release" archive
+  "$ROOT/scripts/ios-release" export
+  local archive ipa app
+  archive="$(find "$ROOT/dist/ios" -maxdepth 1 -type d -name '*.xcarchive' | head -n 1)"
+  ipa="$(find "$ROOT/dist/ios" -type f -name '*.ipa' | head -n 1)"
+  test -d "$archive"
+  test -f "$ipa"
+  app="$(find "$archive/Products/Applications" -maxdepth 1 -type d -name '*.app' | head -n 1)"
+  codesign --verify --deep --strict --verbose=2 "$app"
+  local ent_plist="$LOG_DIR/ios-notification-entitlements.plist"
+  codesign --display --entitlements :- "$app/PlugIns/NotificationService.appex" > "$ent_plist"
+  python3 "$ROOT/scripts/verify-ios-notification-filtering.py" "$ent_plist"
+  local archive_zip="$OUT_DIR/iris-chat-${TAG}-ios.xcarchive.zip"
+  rm -f "$archive_zip"
+  ditto -c -k --sequesterRsrc --keepParent "$archive" "$archive_zip"
+  cp -f "$ipa" "$OUT_DIR/iris-chat-${TAG}-ios.ipa"
+  echo "[local-release] ios: OK"
+}
+
+build_android() {
+  echo "[local-release] android: building signed APK and AAB"
+  "$ROOT/scripts/android-release" release-artifacts
+  local base="IrisChat-release-${VERSION_NAME}+${VERSION_CODE}-${SHORT_SHA}"
+  local apk="$ROOT/dist/android/${base}.apk"
+  local aab="$ROOT/dist/android/${base}.aab"
+  local build_tools="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}/build-tools/36.0.0"
+  "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+  jarsigner -verify "$aab" 2>&1 | grep '^jar verified' >/dev/null
+  cp -f "$apk" "$OUT_DIR/iris-chat-${TAG}-android-arm64.apk"
+  cp -f "$aab" "$OUT_DIR/iris-chat-${TAG}-android-arm64.aab"
+  echo "[local-release] android: OK"
+}
+
+build_cli_macos() {
+  echo "[local-release] cli-macos: building arm64 + x86_64 CLI archives"
+  "$ROOT/scripts/cli-release" aarch64-apple-darwin x86_64-apple-darwin
+  for target in aarch64-apple-darwin x86_64-apple-darwin; do
+    local archive="$ROOT/dist/cli/iris-${target}.tar.gz"
+    tar -tzf "$archive" | grep '^iris/iris$' >/dev/null
+    tar -tzf "$archive" | grep '^iris/install.sh$' >/dev/null
+    cp -f "$archive" "$OUT_DIR/iris-${TAG}-${target}.tar.gz"
+  done
+  echo "[local-release] cli-macos: OK"
+}
+
+build_cli_linux_arm64() {
+  echo "[local-release] cli-linux-arm64: building aarch64 Linux CLI in Docker"
+  IRIS_CLI_LINUX_DOCKER_BUILD=1 "$ROOT/scripts/cli-release" aarch64-unknown-linux-gnu
+  local archive="$ROOT/dist/cli/iris-aarch64-unknown-linux-gnu.tar.gz"
+  tar -tzf "$archive" | grep '^iris/iris$' >/dev/null
+  tar -tzf "$archive" | grep '^iris/install.sh$' >/dev/null
+  cp -f "$archive" "$OUT_DIR/iris-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+  echo "[local-release] cli-linux-arm64: OK"
+}
+
+run_linux_lane() {
+  local want_app=0 want_cli=0
+  want_step linux && want_app=1
+  want_step cli-linux-x64 && want_cli=1
+  if [[ "$want_app" -eq 0 && "$want_cli" -eq 0 ]]; then
+    return 0
+  fi
+
+  if [[ "$LINUX_HOST" == "local" ]]; then
+    if [[ "$want_app" -eq 1 ]]; then
+      echo "[local-release] linux (local docker): building DEB and tarball"
+      IRIS_LINUX_DOCKER_PLATFORM=linux/amd64 "$ROOT/scripts/linux-release"
+      cp -f "$ROOT/dist/linux/iris-chat-${TAG}-linux-x64.deb" "$OUT_DIR/"
+      cp -f "$ROOT/dist/linux/iris-chat-${TAG}-linux-x64.tar.gz" "$OUT_DIR/"
+    fi
+    if [[ "$want_cli" -eq 1 ]]; then
+      echo "[local-release] cli-linux-x64 (local docker): building x86_64 Linux CLI"
+      IRIS_CLI_LINUX_DOCKER_BUILD=1 "$ROOT/scripts/cli-release" x86_64-unknown-linux-gnu
+      cp -f "$ROOT/dist/cli/iris-x86_64-unknown-linux-gnu.tar.gz" "$OUT_DIR/iris-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+    fi
+    return 0
+  fi
+
+  echo "[local-release] linux ($LINUX_HOST): syncing commit $COMMIT and building"
+  local remote_ref="refs/heads/local-release-build"
+  git -C "$ROOT" push --force "$LINUX_HOST" "${COMMIT}:${remote_ref}"
+  ssh -o BatchMode=yes "$LINUX_HOST" bash -s -- \
+    "$LINUX_REPO" "$COMMIT" "$TAG" "$VERSION_NAME" "$VERSION_CODE" "$SHORT_SHA" "$BUILD_TIMESTAMP_UTC" "$want_app" "$want_cli" <<'REMOTE'
+set -Eeuo pipefail
+repo="$1"; commit="$2"; tag="$3"; ver="$4"; code="$5"; sha="$6"; ts="$7"; want_app="$8"; want_cli="$9"
+cd "$HOME/$repo"
+git fetch "$HOME/${repo}.git" "refs/heads/local-release-build"
+wt="/tmp/iris-chat-release-build-$tag"
+git worktree remove --force "$wt" 2>/dev/null || true
+rm -rf "$wt"
+git worktree add --detach "$wt" "$commit"
+cleanup() { git -C "$HOME/$repo" worktree remove --force "$wt" 2>/dev/null || true; }
+trap cleanup EXIT
+cd "$wt"
+export IRIS_APP_VERSION_NAME="$ver"
+export IRIS_APP_VERSION_CODE="$code"
+export IRIS_BUILD_GIT_SHA="$sha"
+export IRIS_BUILD_TIMESTAMP_UTC="$ts"
+export IRIS_RELEASE_TAG="$tag"
+export IRIS_RELEASE_ENV_FILE=/dev/null
+export IRIS_RELEASE_RELAY_SET_ID="public-release"
+export IRIS_RELEASE_RELAYS="wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net,wss://relay.snort.social,wss://temp.iris.to"
+export IRIS_RELAY_SET_ID="$IRIS_RELEASE_RELAY_SET_ID"
+export IRIS_DEFAULT_RELAYS="$IRIS_RELEASE_RELAYS"
+out_stage="/tmp/iris-chat-release-out-$tag"
+rm -rf "$out_stage"
+mkdir -p "$out_stage"
+if [[ "$want_app" == "1" ]]; then
+  ./scripts/linux-release
+  dpkg-deb --info "dist/linux/iris-chat-${tag}-linux-x64.deb" >/dev/null
+  tar -tzf "dist/linux/iris-chat-${tag}-linux-x64.tar.gz" | grep '/iris-chat$' >/dev/null
+  cp -f "dist/linux/iris-chat-${tag}-linux-x64.deb" "$out_stage/"
+  cp -f "dist/linux/iris-chat-${tag}-linux-x64.tar.gz" "$out_stage/"
+fi
+if [[ "$want_cli" == "1" ]]; then
+  IRIS_CLI_LINUX_DOCKER_BUILD=1 ./scripts/cli-release x86_64-unknown-linux-gnu
+  tar -tzf "dist/cli/iris-x86_64-unknown-linux-gnu.tar.gz" | grep '^iris/iris$' >/dev/null
+  cp -f "dist/cli/iris-x86_64-unknown-linux-gnu.tar.gz" "$out_stage/iris-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+fi
+REMOTE
+  if [[ "$want_app" -eq 1 ]]; then
+    scp -q "${LINUX_HOST}:/tmp/iris-chat-release-out-${TAG}/iris-chat-${TAG}-linux-x64.deb" "$OUT_DIR/"
+    scp -q "${LINUX_HOST}:/tmp/iris-chat-release-out-${TAG}/iris-chat-${TAG}-linux-x64.tar.gz" "$OUT_DIR/"
+  fi
+  if [[ "$want_cli" -eq 1 ]]; then
+    scp -q "${LINUX_HOST}:/tmp/iris-chat-release-out-${TAG}/iris-${TAG}-x86_64-unknown-linux-gnu.tar.gz" "$OUT_DIR/"
+  fi
+  echo "[local-release] linux ($LINUX_HOST): OK"
+}
+
+run_windows_lane() {
+  want_step windows || return 0
+  echo "[local-release] windows ($WINDOWS_HOST): syncing commit $COMMIT and building"
+  local remote_ref="refs/heads/local-release-build"
+  git -C "$ROOT" push --force "$WINDOWS_HOST" "${COMMIT}:${remote_ref}"
+  ssh -o BatchMode=yes "$WINDOWS_HOST" pwsh -NoProfile -NonInteractive -Command "\$ErrorActionPreference = 'Stop'
+Set-Location (Join-Path \$HOME '$WINDOWS_REPO')
+git fetch (Join-Path \$HOME '${WINDOWS_REPO}.git') 'refs/heads/local-release-build'
+\$wt = Join-Path \$env:TEMP 'iris-chat-release-build-$TAG'
+if (Test-Path \$wt) { git worktree remove --force \$wt 2>\$null; Remove-Item -Recurse -Force \$wt -ErrorAction SilentlyContinue }
+git worktree add --detach \$wt '$COMMIT'
+try {
+  Set-Location \$wt
+  \$env:IRIS_APP_VERSION_NAME = '$VERSION_NAME'
+  \$env:IRIS_APP_VERSION_CODE = '$VERSION_CODE'
+  \$env:IRIS_BUILD_GIT_SHA = '$SHORT_SHA'
+  \$env:IRIS_BUILD_TIMESTAMP_UTC = '$BUILD_TIMESTAMP_UTC'
+  \$env:IRIS_RELEASE_TAG = '$TAG'
+  \$env:IRIS_RELEASE_RELAY_SET_ID = 'public-release'
+  \$env:IRIS_RELEASE_RELAYS = 'wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net,wss://relay.snort.social,wss://temp.iris.to'
+  \$env:IRIS_RELAY_SET_ID = \$env:IRIS_RELEASE_RELAY_SET_ID
+  \$env:IRIS_DEFAULT_RELAYS = \$env:IRIS_RELEASE_RELAYS
+  \$env:CARGO_TARGET_DIR = (Join-Path \$HOME 'src/iris-chat-rs/target')
+  & ./scripts/windows-build-local.ps1 artifacts
+  \$out = Join-Path \$HOME 'AppData/Local/Temp/iris-chat-release-out-$TAG'
+  if (Test-Path \$out) { Remove-Item -Recurse -Force \$out }
+  New-Item -ItemType Directory -Path \$out | Out-Null
+  Copy-Item 'dist/windows/iris-chat-$TAG-windows-x64-setup.exe' \$out
+  Copy-Item 'dist/windows/iris-chat-$TAG-windows-x64.zip' \$out
+} finally {
+  Set-Location (Join-Path \$HOME '$WINDOWS_REPO')
+  git worktree remove --force \$wt 2>\$null
+}"
+  scp -q "${WINDOWS_HOST}:AppData/Local/Temp/iris-chat-release-out-${TAG}/iris-chat-${TAG}-windows-x64-setup.exe" "$OUT_DIR/"
+  scp -q "${WINDOWS_HOST}:AppData/Local/Temp/iris-chat-release-out-${TAG}/iris-chat-${TAG}-windows-x64.zip" "$OUT_DIR/"
+  echo "[local-release] windows ($WINDOWS_HOST): OK"
+}
+
+run_mac_lane() {
+  want_step macos && build_macos
+  want_step ios && build_ios
+  want_step android && build_android
+  want_step cli-macos && build_cli_macos
+  want_step cli-linux-arm64 && build_cli_linux_arm64
+  return 0
+}
+
+echo "[local-release] Starting parallel local release build for $TAG ($COMMIT) -> $OUT_DIR"
+PIDS=()
+NAMES=()
+
+run_mac_lane >"$LOG_DIR/mac.log" 2>&1 &
+PIDS+=($!); NAMES+=(mac)
+
+run_linux_lane >"$LOG_DIR/linux.log" 2>&1 &
+PIDS+=($!); NAMES+=(linux)
+
+run_windows_lane >"$LOG_DIR/windows.log" 2>&1 &
+PIDS+=($!); NAMES+=(windows)
+
+FAILED=0
+for idx in "${!PIDS[@]}"; do
+  if ! wait "${PIDS[$idx]}"; then
+    echo "[local-release] FAILED lane: ${NAMES[$idx]} (see $LOG_DIR/${NAMES[$idx]}.log)" >&2
+    tail -n 40 "$LOG_DIR/${NAMES[$idx]}.log" >&2 || true
+    FAILED=1
+  else
+    echo "[local-release] Completed lane: ${NAMES[$idx]}"
+  fi
+done
+
+if [[ "$FAILED" -ne 0 ]]; then
+  exit 1
+fi
+
+if [[ "$SKIP_MANIFEST" -ne 1 && -z "$ONLY_STEPS" && -z "$SKIP_STEPS" ]]; then
+  MANIFEST="$OUT_DIR/iris-chat-${TAG}-manifest.json"
+  rm -f "$MANIFEST"
+  "$ROOT/scripts/release-manifest.py" create \
+    --tag "$TAG" \
+    --commit "$COMMIT" \
+    --asset-dir "$OUT_DIR" \
+    --out "$MANIFEST"
+  "$ROOT/scripts/release-manifest.py" verify \
+    --tag "$TAG" \
+    --commit "$COMMIT" \
+    --manifest "$MANIFEST" \
+    --asset-dir "$OUT_DIR" \
+    --complete-directory
+  echo "[local-release] Manifest verified: $MANIFEST"
+fi
+echo "[local-release] Done: $OUT_DIR"

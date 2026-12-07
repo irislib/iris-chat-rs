@@ -98,7 +98,7 @@ class DistributionToolsTests(unittest.TestCase):
                                      f"echo '{help_text}'\nexit {help_exit}\n")
                     htree.chmod(0o755)
                     result = subprocess.run(
-                        [str(ROOT / "scripts/distribute"), "hashtree", "--tag", "v2026.11.1.2", "--check"],
+                        [str(ROOT / "scripts/distribute"), "hashtree", "--tag", "v2026.11.1.2", "--check", "--from-github"],
                         env=env, capture_output=True, text=True, timeout=10,
                     )
                     self.assertNotEqual(result.returncode, 0)

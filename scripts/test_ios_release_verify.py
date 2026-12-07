@@ -74,18 +74,9 @@ class FakeHarness:
     def __call__(self, argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
         self.commands.append(argv)
         if argv[0] == "gh":
-            if argv[1:3] == ["run", "list"]:
-                self.list_calls += 1
-                rows = [{"databaseId": 111111, "displayTitle": f"Record iOS runtime acceptance {TAG}",
-                         "status": "completed", "conclusion": "success"}]
-                if self.list_calls > 1:
-                    rows.insert(0, {"databaseId": 987654, "displayTitle": f"Record iOS runtime acceptance {TAG}",
-                                    "status": "completed", "conclusion": "success"})
-                return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
-            if argv[1:3] == ["release", "view"]:
-                meta = {"tagName": TAG, "isDraft": False, "isImmutable": True, "isPrerelease": False}
-                return subprocess.CompletedProcess(argv, 0, json.dumps(meta), "")
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(f"GitHub CLI must not be called for local iOS verification: {argv}")
+        if len(argv) >= 2 and argv[1].endswith("ios-distribute.py"):
+            return subprocess.CompletedProcess(argv, 0, '{"status":"ok"}', "")
         if argv[0].endswith("security") and argv[1:4] == ["find-identity", "-v", "-p"]:
             return subprocess.CompletedProcess(
                 argv, 0, f'  1) {self.local_cert_sha1} "Apple Distribution: Test (TEAM123456)"\n', ""
@@ -173,7 +164,7 @@ class IosReleaseVerifyTests(unittest.TestCase):
                 "--adhoc-app", str(app), "--adhoc-preparation", str(prep),
                 "--adhoc-authorization", str(auth),
                 "--ipa", str(ipa), "--manifest", str(manifest),
-                "--record", "--submit",
+                "--submit",
             ])
             harness = FakeHarness()
             clock = FakeClock()
@@ -182,16 +173,16 @@ class IosReleaseVerifyTests(unittest.TestCase):
             self.assertEqual(receipt["contract"], acceptance.CONTRACT_V4)
             self.assertEqual(receipt["installation"]["previous_build"], PREVIOUS_BUILD)
             self.assertEqual(receipt["installation"]["installed_build"], BUILD)
-            encoded = (work / "ios-runtime-acceptance.json").read_text(encoding="utf-8")
+            receipt_path = work / "ios-runtime-acceptance.json"
+            encoded = receipt_path.read_text(encoding="utf-8")
             self.assertNotIn(device_id, encoded)
             self.assertNotIn(str(root), encoded)
 
-            run_id = verifier.record_and_submit(args, receipt, runner=harness, sleeper=clock.sleep)
-            self.assertEqual(run_id, 987654)
-            submit_cmd = [cmd for cmd in harness.commands if "ios-distribution.yml" in cmd]
+            verifier.submit_local_release(args, receipt_path, runner=harness)
+            submit_cmd = [cmd for cmd in harness.commands if len(cmd) >= 2 and cmd[1].endswith("ios-distribute.py")]
             self.assertEqual(len(submit_cmd), 1)
-            self.assertIn("target=public-release", submit_cmd[0])
-            self.assertIn("runtime_acceptance_run=987654", submit_cmd[0])
+            self.assertIn("public-release", submit_cmd[0])
+            self.assertIn(str(receipt_path), submit_cmd[0])
 
     def test_testflight_verify_succeeds_without_install_and_rejects_crashes_or_exits(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

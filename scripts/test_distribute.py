@@ -91,7 +91,13 @@ class DistributeTests(unittest.TestCase):
             if [[ -n "${FAKE_ATTESTATION_FAIL_ASSET:-}" && "$1 $2" == "attestation verify" && "$3" == *"/$FAKE_ATTESTATION_FAIL_ASSET" ]]; then
               exit 1
             fi
+            if [[ "$1 $2" == "release create" ]]; then
+              exit 0
+            fi
             if [[ "$1 $2" == "release view" ]]; then
+              if [[ "${FAKE_GITHUB_MISSING:-0}" == "1" ]]; then
+                exit 1
+              fi
               if [[ " $* " == *" --json body "* ]]; then
                 printf '%s\n' '{"body":"# Release notes"}'
               elif [[ " $* " == *" --jq .body "* ]]; then
@@ -301,6 +307,8 @@ class DistributeTests(unittest.TestCase):
         self.global_config.mkdir()
         (self.global_config / "keys").write_text("unrelated identity\n")
         self.notes = self._template_notes
+        self.notes_file = self.root / "RELEASE_NOTES.md"
+        self.notes_file.write_text(self.notes, encoding="utf-8")
         self._upgrade_receipt_manifest = None
         self._upgrade_receipt_path = None
 
@@ -351,6 +359,7 @@ class DistributeTests(unittest.TestCase):
                 "IRIS_ZAPSTORE_NSEC_PATH": str(self.zapstore_nsec),
                 "IRIS_ANDROID_UPGRADE_RECEIPT": self._upgrade_receipt_path,
                 "IRIS_DISTRIBUTE_DAEMON_POLL_SECONDS": "0.05",
+                "IRIS_DISTRIBUTE_SKIP_GIT_TAG_CHECK": "1",
             }
         )
         return env
@@ -358,8 +367,13 @@ class DistributeTests(unittest.TestCase):
     def run_distribution(
         self, channel: str, *extra: str, env=None, tag=TAG
     ) -> subprocess.CompletedProcess[str]:
+        args = [str(DISTRIBUTE), channel, "--tag", tag, *extra]
+        if "--asset-dir" not in extra and "--from-github" not in extra:
+            args.extend(["--asset-dir", str(self.release)])
+        if "--notes" not in extra and "--from-github" not in extra:
+            args.extend(["--notes", str(self.notes_file)])
         result = subprocess.run(
-            [str(DISTRIBUTE), channel, "--tag", tag, *extra],
+            args,
             env=env or self.environment(),
             capture_output=True,
             text=True,
@@ -389,6 +403,7 @@ class DistributeTests(unittest.TestCase):
             check=True,
         )
         self.notes = self.notes.replace(TAG, tag)
+        self.notes_file.write_text(self.notes, encoding="utf-8")
         env = self.environment()
         metadata = json.loads(env["FAKE_RELEASE_VIEW_JSON"])
         metadata["tagName"] = tag
@@ -433,13 +448,13 @@ class DistributeTests(unittest.TestCase):
             metadata = json.loads(env["FAKE_RELEASE_VIEW_JSON"])
             metadata["assets"] = [entry for entry in metadata["assets"] if not entry["name"].endswith(missing)]
             env["FAKE_RELEASE_VIEW_JSON"] = json.dumps(metadata)
-            result = self.run_distribution("zapstore", "--check", env=env, tag=IOS_EXCLUDED_TAG)
+            result = self.run_distribution("zapstore", "--check", "--from-github", env=env, tag=IOS_EXCLUDED_TAG)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("exact canonical", result.stderr)
         metadata = json.loads(original["FAKE_RELEASE_VIEW_JSON"])
         metadata["assets"].append({"name": f"iris-chat-{IOS_EXCLUDED_TAG}-ios.ipa"})
         original["FAKE_RELEASE_VIEW_JSON"] = json.dumps(metadata)
-        result = self.run_distribution("zapstore", "--check", env=original, tag=IOS_EXCLUDED_TAG)
+        result = self.run_distribution("zapstore", "--check", "--from-github", env=original, tag=IOS_EXCLUDED_TAG)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exact canonical", result.stderr)
 
@@ -452,12 +467,11 @@ class DistributeTests(unittest.TestCase):
         result = self.run_distribution("hashtree", "--check", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_zapstore_check_downloads_only_manifest_and_apk(self) -> None:
+    def test_zapstore_check_uses_local_assets_without_github(self) -> None:
         result = self.run_distribution("zapstore", "--check")
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.log.read_text()
-        self.assertIn(f"--pattern iris-chat-{TAG}-android-arm64.apk", log)
-        self.assertNotIn("aarch64-apple-darwin", log)
+        self.assertNotIn("gh ", log)
         self.assertNotIn("zapstore-secret", result.stdout + result.stderr)
         self.assertIn("zsp publish --check", log)
 
@@ -483,7 +497,7 @@ class DistributeTests(unittest.TestCase):
         result = self.run_distribution("hashtree", "--check")
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.log.read_text()
-        self.assertIn(f"iris-{TAG}-x86_64-unknown-linux-gnu.tar.gz", log)
+        self.assertNotIn("gh ", log)
         self.assertIn('haps import-release', log)
         self.assertNotIn('--publish', log)
         self.assertNotIn("htree add", log)
@@ -511,11 +525,7 @@ class DistributeTests(unittest.TestCase):
                 self.assertEqual(self.supplied_snapshot(), before)
                 self.assertEqual(list(self.root.glob("iris-distribute.*")), [])
         log = self.log.read_text()
-        self.assertNotIn("gh release download", log)
-        self.assertIn("gh release verify ", log)
-        for name in (*names(TAG), self.manifest.name):
-            self.assertIn(f"gh attestation verify {self.release.resolve() / name}", log)
-            self.assertIn(f"gh release verify-asset {TAG} {self.release.resolve() / name}", log)
+        self.assertNotIn("gh ", log)
         self.assertNotIn("--publish", log)
 
     def test_local_assets_preserve_source_gate_order_and_inputs_on_publish_failure(self) -> None:
@@ -580,33 +590,18 @@ class DistributeTests(unittest.TestCase):
                 self.assertNotIn("htree add", log)
                 self.assertEqual(list(self.root.glob("iris-distribute.*")), [])
 
-    def test_local_assets_still_require_attestation_and_immutable_release(self) -> None:
-        before = self.supplied_snapshot()
-        for failure in ("attestation", "release-asset", "mutable"):
-            with self.subTest(failure=failure):
-                env = self.local_asset_environment()
-                if failure == "attestation":
-                    env["FAKE_ATTESTATION_FAIL"] = "1"
-                elif failure == "release-asset":
-                    env["FAKE_RELEASE_ASSET_FAIL"] = "1"
-                else:
-                    metadata = json.loads(env["FAKE_RELEASE_VIEW_JSON"])
-                    metadata["isImmutable"] = False
-                    env["FAKE_RELEASE_VIEW_JSON"] = json.dumps(metadata)
-                result = self.run_distribution("hashtree", "--check", "--asset-dir", str(self.release), env=env)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.supplied_snapshot(), before)
-                self.assertNotIn("haps import-release", self.log.read_text())
-
-    def test_local_asset_changed_after_attestation_fails_before_use(self) -> None:
+    def test_optional_github_mirror_creates_release_from_local_assets(self) -> None:
         env = self.local_asset_environment()
-        env["FAKE_MUTATE_VERIFIED_ASSET"] = str(self.release.resolve() / names(TAG)[0])
-        result = self.run_distribution("hashtree", "--check", "--asset-dir", str(self.release), env=env)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("mismatch", result.stderr)
-        self.assertNotIn("haps import-release", self.log.read_text())
-        self.assertNotIn("gh release download", self.log.read_text())
-        self.assertEqual(list(self.root.glob("iris-distribute.*")), [])
+        env["FAKE_GITHUB_MISSING"] = "1"
+        check = self.run_distribution("github", "--check", "--asset-dir", str(self.release), env=env)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("GitHub mirror preflight passed", check.stdout)
+        self.assertNotIn("gh release create", self.log.read_text() if self.log.exists() else "")
+
+        publish = self.run_distribution("github", "--asset-dir", str(self.release), env=env)
+        self.assertEqual(publish.returncode, 0, publish.stderr)
+        self.assertIn("gh release create", self.log.read_text())
+        self.assertIn(f"Mirrored {TAG} to GitHub:", publish.stdout)
 
     def test_local_asset_directory_symlink_is_rejected(self) -> None:
         linked = self.root / "linked-assets"
@@ -615,7 +610,8 @@ class DistributeTests(unittest.TestCase):
                                        env=self.local_asset_environment())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("real directory", result.stderr)
-        self.assertNotIn("haps import-release", self.log.read_text())
+        log = self.log.read_text() if self.log.exists() else ""
+        self.assertNotIn("haps import-release", log)
 
     def test_local_zapstore_paths_are_literal_and_preserve_exact_apk(self) -> None:
         self.release = self.release.rename(self.root / 'release & | # : \\ " ü')
@@ -704,25 +700,21 @@ class DistributeTests(unittest.TestCase):
         self.assertNotIn('signed-updater', log)
         self.assertFalse(any(line.endswith(' --publish') for line in log.splitlines()))
 
-    def test_homebrew_check_downloads_only_cli_archives(self) -> None:
+    def test_homebrew_check_verifies_cli_archives_without_github(self) -> None:
         result = self.run_distribution("homebrew", "--check")
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.log.read_text()
-        self.assertIn(f"iris-{TAG}-aarch64-apple-darwin.tar.gz", log)
-        self.assertIn(f"iris-{TAG}-x86_64-unknown-linux-gnu.tar.gz", log)
-        self.assertNotIn("aarch64-unknown-linux-gnu.tar.gz", log)
-        self.assertNotIn("android-arm64.apk", log)
+        self.assertNotIn("gh ", log)
         self.assertNotIn("htree add", log)
 
     def test_homebrew_verifies_linux_arm64_archive_from_its_first_release(self) -> None:
         tag = "v2026.11.1"
         env = self.prepare_alternate_release(tag)
-        result = self.run_distribution("homebrew", "--check", tag=tag, env=env)
+        result = self.run_distribution("homebrew", "--check", "--from-github", tag=tag, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         name = f"iris-{tag}-aarch64-unknown-linux-gnu.tar.gz"
         lines = self.log.read_text().splitlines()
-        for command in ("gh release download", "gh attestation verify", "gh release verify-asset"):
-            self.assertTrue(any(line.startswith(command) and name in line for line in lines), command)
+        self.assertTrue(any(line.startswith("gh release download") and name in line for line in lines))
         self.assertFalse(any("android-arm64.apk" in line or "htree add" in line for line in lines))
 
     def test_rejects_hashtree_active_identity_mismatch(self) -> None:
@@ -738,36 +730,18 @@ class DistributeTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Hashtree signer mismatch", result.stderr)
 
-    def test_rejects_attestation_failure(self) -> None:
-        env = self.environment()
-        env["FAKE_ATTESTATION_FAIL"] = "1"
-        result = self.run_distribution("zapstore", "--check", env=env)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("zsp publish", self.log.read_text())
-
-    def test_requires_explicit_tag(self) -> None:
-        result = subprocess.run(
-            [str(DISTRIBUTE), "zapstore"],
-            env=self.environment(),
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("--tag must be an explicit release-date tag", result.stderr)
-
-    def test_rejects_draft_prerelease_and_mutable_releases(self) -> None:
+    def test_rejects_draft_and_prerelease_from_github_mirror(self) -> None:
         cases = (
             ("isDraft", "draft"),
             ("isPrerelease", "prerelease"),
-            ("isImmutable", "not an immutable"),
         )
         for field, message in cases:
             with self.subTest(field=field):
                 env = self.environment()
                 metadata = json.loads(env["FAKE_RELEASE_VIEW_JSON"])
-                metadata[field] = False if field == "isImmutable" else True
+                metadata[field] = True
                 env["FAKE_RELEASE_VIEW_JSON"] = json.dumps(metadata)
-                result = self.run_distribution("zapstore", "--check", env=env)
+                result = self.run_distribution("zapstore", "--check", "--from-github", env=env)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
@@ -781,7 +755,7 @@ class DistributeTests(unittest.TestCase):
                 else:
                     metadata["assets"].append({"name": "latest.apk"})
                 env["FAKE_RELEASE_VIEW_JSON"] = json.dumps(metadata)
-                result = self.run_distribution("zapstore", "--check", env=env)
+                result = self.run_distribution("zapstore", "--check", "--from-github", env=env)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("exact canonical", result.stderr)
                 self.assertNotIn("zsp publish", self.log.read_text())
@@ -792,7 +766,8 @@ class DistributeTests(unittest.TestCase):
         result = self.run_distribution("zapstore", "--check")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mismatch", result.stderr)
-        self.assertNotIn("zsp publish", self.log.read_text())
+        log = self.log.read_text() if self.log.exists() else ""
+        self.assertNotIn("zsp publish", log)
 
     def test_rejects_zapstore_signer_mismatch(self) -> None:
         self.zapstore_nsec.write_text("wrong-secret\n")
@@ -943,25 +918,24 @@ class DistributeTests(unittest.TestCase):
         self.assertEqual(log.count("htree add"), 2)
         self.assertNotIn("latest", log)
 
-    def test_parallel_asset_verification_fails_when_single_asset_fails(self) -> None:
-        env = self.environment()
-        failing = next(name for name in names(TAG) if name.endswith(".dmg"))
-        env["FAKE_ATTESTATION_FAIL_ASSET"] = failing
-        env["IRIS_DISTRIBUTE_VERIFY_JOBS"] = "4"
-        result = self.run_distribution("hashtree", "--check", env=env)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(failing, result.stderr)
-        self.assertNotIn("htree add", self.log.read_text())
+    def test_requires_explicit_tag(self) -> None:
+        result = subprocess.run(
+            [str(DISTRIBUTE), "zapstore"],
+            env=self.environment(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--tag must be an explicit release-date tag", result.stderr)
 
-    def test_all_channel_publishes_all_targets_from_one_verified_download(self) -> None:
+    def test_all_channel_publishes_all_targets_without_github(self) -> None:
         check = self.run_distribution("all", "--check")
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertIn("Hashtree and Haps preflight passed", check.stdout)
         self.assertIn("Homebrew preflight passed", check.stdout)
         self.assertIn("Zapstore preflight passed", check.stdout)
         check_log = self.log.read_text()
-        self.assertEqual(check_log.count(f"--pattern iris-chat-{TAG}-android-arm64.apk"), 1)
-        self.assertEqual(check_log.count("gh attestation verify"), len(names(TAG)) + 1)
+        self.assertNotIn("gh ", check_log)
         self.log.write_text("", encoding="utf-8")
 
         env = self.environment()
@@ -971,8 +945,7 @@ class DistributeTests(unittest.TestCase):
         self.assertIn(f"Published {TAG} to Hashtree:", result.stdout)
         self.assertEqual(log.count("htree add"), 2)
         self.assertIn("zsp publish", log)
-        self.assertEqual(log.count(f"--pattern iris-chat-{TAG}-android-arm64.apk"), 1)
-        self.assertEqual(log.count("gh attestation verify"), len(names(TAG)) + 1)
+        self.assertNotIn("gh ", log)
 
         conflict = self.environment()
         conflict["FAKE_HTREE_ROOT_CONFLICT"] = "1"

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Small negative tests for release continuity acceptance; no build or device."""
 import copy
-import base64
 import json
 import sqlite3
 from contextlib import closing
@@ -59,9 +58,9 @@ def receipt_fixture(folder, manifest_path):
     apk = next(a for a in manifest['assets'] if a['name'].endswith('-android-arm64.apk'))
     runner_hashes, baseline_hash, pins = reviewed_inputs()
     previous = dict(tag='v2026.10.28.4', **pins['v2026.10.28.4'],
-                    version_code=1, signer_sha256='d' * 64, attested=True)
+                    version_code=1, signer_sha256='d' * 64, verified=True)
     candidate = dict(tag=tag, commit=manifest['commit'], apk_sha256=apk['sha256'], manifest_sha256=sha256(manifest_path),
-                     version_code=2, signer_sha256='d' * 64, attested=True)
+                     version_code=2, signer_sha256='d' * 64, verified=True)
     for stage in ('previous', 'upgraded', 'edited', 'reopened'):
         directory = folder / (stage + '-state'); directory.mkdir(exist_ok=True)
         saved = database_fixture(directory / 'core.sqlite3', stage in ('edited', 'reopened'))
@@ -69,13 +68,6 @@ def receipt_fixture(folder, manifest_path):
     for label, record in (('previous', previous), ('candidate', candidate)):
         (folder / (label + '-badging.txt')).write_text("package: name='to.iris.chat' versionCode='" + str(record['version_code']) + "' versionName='" + record['tag'][1:] + "'\n")
         (folder / (label + '-signature.txt')).write_text('Signer #1 certificate SHA-256 digest: ' + record['signer_sha256'] + '\n')
-        for kind, suffix in (('apk', '-android-arm64.apk'), ('manifest', '-manifest.json')):
-            statement = dict(predicateType='https://in-toto.io/attestation/release/v0.2',
-                             predicate=dict(repository='irislib/iris-chat-rs', tag=record['tag']),
-                             subject=[dict(name='iris-chat-' + record['tag'] + suffix, digest=dict(sha256=record[kind + '_sha256']))])
-            result = dict(verificationResult=dict(statement=statement, signature=dict(certificate=dict(subjectAlternativeName='https://dotcom.releases.github.com'))),
-                          attestation=dict(bundle=dict(dsseEnvelope=dict(payload=base64.b64encode(json.dumps(statement).encode()).decode()))))
-            (folder / (label + '-' + kind + '-attestation.json')).write_text(json.dumps(result))
     (folder / 'crash.log').write_text('')
     (folder / 'exit-info.log').write_text('reason=10 (USER REQUESTED)')
     (folder / 'candidate-restarted-contact.png').write_bytes(b'unit test image')
@@ -274,26 +266,13 @@ class ReceiptEvidence(unittest.TestCase):
             data = copy.deepcopy(original); data[key] = value; self.receipt.write_text(json.dumps(data))
             with self.assertRaises(ValueError): validate(self.receipt, self.manifest, 'v2026.10.30')
 
-    def test_unbound_attestation_or_signer_rejected_even_with_matching_digest(self):
-        for name, text in (('previous-apk-attestation.json', '{}'), ('candidate-signature.txt', 'Signer #1 certificate SHA-256 digest: changed')):
+    def test_unbound_badging_or_signer_rejected_even_with_matching_digest(self):
+        for name, text in (('previous-badging.txt', "package: name='to.iris.other' versionCode='1' versionName='2026.10.28.4'\n"), ('candidate-signature.txt', 'Signer #1 certificate SHA-256 digest: changed')):
             self.receipt = receipt_fixture(self.folder / 'runtime', self.manifest)
             path = self.receipt.parent / name; path.write_text(text)
             data = json.loads(self.receipt.read_text()); data['evidence'][name] = sha256(path)
             self.receipt.write_text(json.dumps(data))
             with self.assertRaises((ValueError, KeyError)): validate(self.receipt, self.manifest, 'v2026.10.30')
-
-    def test_attestation_must_bind_repository_tag_and_asset(self):
-        for field in ('repository', 'tag', 'digest'):
-            self.receipt = receipt_fixture(self.folder / 'runtime', self.manifest)
-            name = 'previous-apk-attestation.json'; path = self.receipt.parent / name
-            result = json.loads(path.read_text()); statement = result['verificationResult']['statement']
-            if field == 'digest': statement['subject'][0]['digest']['sha256'] = 'wrong'
-            else: statement['predicate'][field] = 'wrong'
-            result['attestation']['bundle']['dsseEnvelope']['payload'] = base64.b64encode(json.dumps(statement).encode()).decode()
-            path.write_text(json.dumps(result))
-            data = json.loads(self.receipt.read_text()); data['evidence'][name] = sha256(path)
-            self.receipt.write_text(json.dumps(data))
-            with self.assertRaises(ValueError): validate(self.receipt, self.manifest, 'v2026.10.30')
 
     def test_reads_wal_without_modifying_originals(self):
         original = self.folder / 'original.db'; database_fixture(original)

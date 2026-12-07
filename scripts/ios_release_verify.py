@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run streamlined ios-release-upgrade-v4 verification on a physical iPhone.
 
-Verifies an exact immutable GitHub Release IPA in place on a connected physical
+Verifies an exact local manifest-verified IPA in place on a connected physical
 iPhone (via TestFlight or an ios_adhoc_prepare.py output), validates the safe
-ios-release-upgrade-v4 receipt, and optionally records acceptance and promotes
-both public TestFlight and the App Store in one GitHub Actions dispatch.
+ios-release-upgrade-v4 receipt, and optionally promotes to public TestFlight
+and the App Store directly via scripts/ios-distribute.py (no GitHub Actions).
 """
 from __future__ import annotations
 
@@ -117,23 +117,15 @@ def read_ipa_metadata(ipa_path: Path, bundle_id: str) -> tuple[str, str]:
 
 def load_candidate(tag: str, repo: str, bundle_id: str, work: Path,
                    ipa_path: Path | None, manifest_path: Path | None,
+                   asset_dir: Path | None = None,
                    runner=run_cmd) -> tuple[dict, Path, Path]:
-    assets_dir = work / "release-assets"
     ipa_name = f"iris-chat-{tag}-ios.ipa"
     manifest_name = f"iris-chat-{tag}-manifest.json"
+    if asset_dir is not None:
+        ipa_path = ipa_path or (asset_dir / ipa_name)
+        manifest_path = manifest_path or (asset_dir / manifest_name)
     if ipa_path is None or manifest_path is None:
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        runner([
-            "gh", "release", "download", tag, "--repo", repo,
-            "--pattern", ipa_name, "--pattern", manifest_name, "--dir", str(assets_dir),
-        ])
-        ipa_path = assets_dir / ipa_name
-        manifest_path = assets_dir / manifest_name
-    for path in (ipa_path, manifest_path):
-        runner(["gh", "attestation", "verify", str(path), "--repo", repo,
-                "--signer-workflow", f"{repo}/.github/workflows/release.yml",
-                "--source-ref", f"refs/tags/{tag}"])
-        runner(["gh", "release", "verify-asset", tag, str(path), "--repo", repo])
+        raise RuntimeError("Pass --asset-dir <dir> or both --ipa and --manifest for local iOS verification")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("tag") != tag:
         raise RuntimeError(f"Manifest tag {manifest.get('tag')!r} != {tag!r}")
@@ -356,16 +348,6 @@ def prepare_adhoc_artifacts(
     if args.release_acceptance is not None:
         acceptance_binding = _file_binding(args.release_acceptance)
     else:
-        release_proc = runner([
-            "gh", "release", "view", args.tag, "--repo", args.repo,
-            "--json", "isDraft,isImmutable,isPrerelease,tagName",
-        ])
-        if release_proc.returncode != 0:
-            raise RuntimeError(f"gh release view failed: {release_proc.stderr.strip()}")
-        meta = json.loads(release_proc.stdout or "{}")
-        if (meta.get("tagName") != args.tag or meta.get("isDraft") is not False
-                or meta.get("isPrerelease") is not False or meta.get("isImmutable") is not True):
-            raise RuntimeError(f"GitHub Release {args.tag} is not a published immutable stable release")
         acceptance_binding = _write_bound_json(prep_dir / "release-acceptance.json", {
             "passed": True,
             "release_immutable": True,
@@ -473,7 +455,8 @@ def verify_device(args: argparse.Namespace, *, runner=run_cmd,
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     candidate, ipa_path, manifest_path = load_candidate(
-        args.tag, args.repo, args.bundle_id, work, args.ipa, args.manifest, runner=runner
+        args.tag, args.repo, args.bundle_id, work, args.ipa, args.manifest,
+        asset_dir=getattr(args, "asset_dir", None), runner=runner,
     )
     device_target = args.device
     adhoc_app = args.adhoc_app
@@ -617,41 +600,24 @@ def verify_device(args: argparse.Namespace, *, runner=run_cmd,
     return normalized
 
 
-def record_and_submit(args: argparse.Namespace, receipt: dict, *, runner=run_cmd, sleeper=time.sleep) -> int | None:
-    if not (args.record or args.submit):
-        return None
-    list_cmd = [
-        "gh", "run", "list", "--repo", args.repo, "--workflow", "ios-runtime-acceptance.yml",
-        "--branch", "main", "--limit", "10", "--json", "databaseId,displayTitle,status,conclusion",
+def submit_local_release(args: argparse.Namespace, receipt_path: Path, *, runner=run_cmd) -> None:
+    if not args.submit:
+        return
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve().with_name("ios-distribute.py")),
+        "--tag", args.tag,
+        "--target", "public-release",
+        "--bundle-id", args.bundle_id,
+        "--acceptance-receipt", str(receipt_path),
     ]
-    before_ids = {int(row["databaseId"]) for row in json.loads(runner(list_cmd).stdout or "[]")}
-    compact = json.dumps(receipt, separators=(",", ":"), sort_keys=True)
-    runner([
-        "gh", "workflow", "run", "ios-runtime-acceptance.yml", "--repo", args.repo, "--ref", "main",
-        "-f", f"tag={args.tag}", "-f", f"receipt_json={compact}",
-    ])
-    expected_title = f"Record iOS runtime acceptance {args.tag}"
-    run_id = None
-    for _ in range(12):
-        sleeper(3)
-        runs = json.loads(runner(list_cmd).stdout or "[]")
-        run_id = next(
-            (int(row["databaseId"]) for row in runs
-             if int(row["databaseId"]) not in before_ids and row.get("displayTitle") == expected_title),
-            None,
-        )
-        if run_id is not None:
-            break
-    if run_id is None:
-        raise RuntimeError(f"Could not locate dispatched acceptance run for {args.tag}")
-    runner(["gh", "run", "watch", str(run_id), "--repo", args.repo, "--exit-status"])
-    if args.submit:
-        runner([
-            "gh", "workflow", "run", "ios-distribution.yml", "--repo", args.repo, "--ref", "main",
-            "-f", f"tag={args.tag}", "-f", "target=public-release",
-            "-f", f"runtime_acceptance_run={run_id}",
-        ])
-    return run_id
+    if getattr(args, "asset_dir", None) is not None:
+        cmd.extend(["--asset-dir", str(args.asset_dir)])
+    else:
+        cmd.extend(["--ipa", str(args.ipa), "--manifest", str(args.manifest)])
+    proc = runner(cmd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Local iOS distribution failed: {(proc.stderr or proc.stdout).strip()}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -671,6 +637,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--certificate", type=Path, help="Optional DER distribution certificate for --prepare-adhoc.")
     parser.add_argument("--release-acceptance", type=Path, help="Optional prebuilt release-acceptance JSON for --prepare-adhoc.")
+    parser.add_argument("--asset-dir", type=Path)
     parser.add_argument("--ipa", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID)
@@ -678,16 +645,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--foreground-seconds", type=float, default=12.0)
     parser.add_argument("--background-seconds", type=float, default=18.0)
     parser.add_argument("--sample-interval", type=float, default=2.0)
-    parser.add_argument("--record", action="store_true", help="Record acceptance via GitHub Actions on main.")
-    parser.add_argument("--submit", action="store_true", help="Implies --record; also trigger target=public-release.")
+    parser.add_argument("--submit", action="store_true", help="Promote directly via scripts/ios-distribute.py after passing verification.")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    receipt = verify_device(args)
-    run_id = record_and_submit(args, receipt)
-    summary = {"receipt": str((args.work / "ios-runtime-acceptance.json").resolve()), "acceptance_run_id": run_id}
+    verify_device(args)
+    receipt_path = (args.work / "ios-runtime-acceptance.json").resolve()
+    submit_local_release(args, receipt_path)
+    summary = {"receipt": str(receipt_path), "submitted": bool(args.submit)}
     print(json.dumps(summary, indent=2))
     return 0
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Read-only release acceptance: bind real upgrade evidence to the published APK."""
 import argparse
-import base64
 import hashlib
 import shutil
 import sqlite3
@@ -49,18 +48,6 @@ def provenance(data, folder):
         signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)$', signature, re.M)
         if signers != [record['signer_sha256']]:
             raise ValueError('Retained APK signature verification does not match the receipt')
-        for kind, suffix in (('apk', '-android-arm64.apk'), ('manifest', '-manifest.json')):
-            result = json.loads((folder / (label + '-' + kind + '-attestation.json')).read_text())
-            verification = result['verificationResult']; statement = verification['statement']
-            signed = result['attestation']['bundle']['dsseEnvelope']['payload']
-            if json.loads(base64.b64decode(signed, validate=True)) != statement:
-                raise ValueError('Attestation verification differs from its signed statement')
-            predicate = statement['predicate']
-            if verification['signature']['certificate']['subjectAlternativeName'] != 'https://dotcom.releases.github.com' or statement['predicateType'] != 'https://in-toto.io/attestation/release/v0.2' or predicate.get('repository') != 'irislib/iris-chat-rs' or predicate.get('tag') != record['tag']:
-                raise ValueError('Retained release attestation has a different identity or release')
-            subjects = [item for item in statement['subject'] if item.get('name') == 'iris-chat-' + record['tag'] + suffix]
-            if len(subjects) != 1 or subjects[0].get('digest', {}).get('sha256') != record[kind + '_sha256']:
-                raise ValueError('Retained release attestation does not bind the exact asset')
 
 
 def database_state(folder, files):
@@ -105,12 +92,11 @@ def validate(receipt_path, manifest_path, tag):
         raise ValueError('Upgrade receipt does not match the release tag')
     if candidate['commit'] != manifest['commit'] or candidate['apk_sha256'] != assets[0]['sha256'] or candidate['manifest_sha256'] != sha256(manifest_path):
         raise ValueError('Upgrade receipt does not match the exact release source and assets')
-    if previous.get('attested') is not True or candidate.get('attested') is not True:
-        raise ValueError('Both unchanged release APKs must be attested')
+    if (previous.get('verified') is not True and previous.get('attested') is not True) or (candidate.get('verified') is not True and candidate.get('attested') is not True):
+        raise ValueError('Both unchanged release APKs must be verified')
     evidence = data['evidence']
     required = {'commands.jsonl', 'crash.log', 'exit-info.log', 'candidate-restarted-contact.png'}
     required.update(stage + '-state/state.json' for stage in ('previous', 'upgraded', 'edited', 'reopened'))
-    required.update(label + '-' + kind + '-attestation.json' for label in ('previous', 'candidate') for kind in ('apk', 'manifest'))
     required.update(label + '-' + kind + '.txt' for label in ('previous', 'candidate') for kind in ('badging', 'signature'))
     if not required <= evidence.keys():
         raise ValueError('Incomplete retained runtime evidence')

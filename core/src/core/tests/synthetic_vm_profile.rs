@@ -158,6 +158,7 @@ fn inventory_profile(
                         name.to_str(),
                         Some(
                             "account-secret.json"
+                                | "active-core.lock"
                                 | "core.sqlite3"
                                 | "core.sqlite3-wal"
                                 | "core.sqlite3-shm"

@@ -28,9 +28,6 @@ def release(apk, manifest, tools, output, label):
     asset = assets[0]
     if sha256(apk) != asset['sha256'] or apk.stat().st_size != asset['size']:
         raise ValueError('APK does not match release manifest')
-    for kind, path in (('apk', apk), ('manifest', manifest)):
-        command(['gh', 'release', 'verify-asset', tag, path, '--repo', 'irislib/iris-chat-rs', '--format', 'json'],
-                output / (label + '-' + kind + '-attestation.json'))
     badging = command([tools / 'aapt2', 'dump', 'badging', apk], output / (label + '-badging.txt'))
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging)
     if not package or package[1] != PACKAGE or package[3] != tag.removeprefix('v'):
@@ -40,7 +37,7 @@ def release(apk, manifest, tools, output, label):
     if len(signers) != 1:
         raise ValueError('Expected one verified APK signer')
     return dict(tag=tag, commit=commit, apk_sha256=asset['sha256'], manifest_sha256=sha256(manifest),
-                version_code=int(package[2]), signer_sha256=signers[0], attested=True)
+                version_code=int(package[2]), signer_sha256=signers[0], verified=True)
 
 
 def pair(previous, candidate):

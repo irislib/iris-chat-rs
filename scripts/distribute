@@ -15,34 +15,40 @@ CHECK_ONLY=0
 DOWNLOAD_DIR=""
 ASSET_DIR=""
 LOCAL_ASSETS=0
+FROM_GITHUB=0
+NOTES_FILE=""
 VERIFIED_ALL_ASSETS=0
 RELEASE_URL=""
 PUBLISHED_AT=""
+MANIFEST_COMMIT=""
 
 usage() {
   cat <<'EOF'
-usage: ./scripts/distribute <hashtree|homebrew|zapstore|all> --tag <vYYYY.M.D[.N]> [--check] [--asset-dir <directory>]
+usage: ./scripts/distribute <hashtree|homebrew|zapstore|all|github> --tag <vYYYY.M.D[.N]> [--asset-dir <directory>] [--check] [--notes <file>] [--from-github]
 
-Promote exact, attested assets from an existing stable GitHub Release.
-Use 'all' to promote hashtree, homebrew, and zapstore in order using one
-verified download of the canonical release assets.
+Promote exact, manifest-verified assets from a local release directory (default)
+or a published Hashtree release. Use 'all' to promote hashtree, homebrew, and
+zapstore in order without requiring GitHub. Use 'github' to optionally mirror
+verified local assets to GitHub Releases.
 The command never builds artifacts and never chooses a tag implicitly.
 
 Options:
-  --tag <tag>  Required immutable GitHub release tag.
-  --check      Validate the release, assets, and local signer without publishing.
-  --asset-dir  Use a complete local release asset set without downloading assets.
-               All verification still runs. Keep these inputs unchanged until exit.
-  -h, --help   Show this help.
+  --tag <tag>     Required stable release tag.
+  --asset-dir     Complete local release asset directory containing all canonical
+                  assets and iris-chat-<tag>-manifest.json. Zero GitHub calls.
+  --notes <file>  Optional RELEASE_NOTES.md path (defaults to tag commit or repo).
+  --check         Validate the release, assets, and local signer without publishing.
+  --from-github   Explicitly fetch assets from an existing GitHub Release mirror.
+  -h, --help      Show this help.
 
 Local publishing paths:
   IRIS_DISTRIBUTION_TOOLS_DIR  Optional absolute directory containing qualified haps and htree
-  IRIS_HASHTREE_NSEC_PATH   ~/.config/iris-chat/htree-nsec
-  IRIS_HASHTREE_CONFIG_DIR  ~/.config/iris-chat/htree-release-config
-  IRIS_HASHTREE_DATA_DIR    ~/.config/iris-chat/htree-release-data
+  IRIS_HASHTREE_NSEC_PATH      ~/.config/iris-chat/htree-nsec
+  IRIS_HASHTREE_CONFIG_DIR     ~/.config/iris-chat/htree-release-config
+  IRIS_HASHTREE_DATA_DIR       ~/.config/iris-chat/htree-release-data
   IRIS_HASHTREE_EXPECTED_ROOT  Verified current release-tree CID (required to publish)
-  IRIS_ZAPSTORE_NSEC_PATH   ~/.config/iris-chat/zapstore-nsec
-  IRIS_ANDROID_UPGRADE_RECEIPT  Passing previous-release upgrade receipt (Hashtree/Zapstore)
+  IRIS_ZAPSTORE_NSEC_PATH      ~/.config/iris-chat/zapstore-nsec
+  IRIS_ANDROID_UPGRADE_RECEIPT Passing previous-release upgrade receipt (Hashtree/Zapstore)
 EOF
 }
 
@@ -65,6 +71,18 @@ while [[ $# -gt 0 ]]; do
       LOCAL_ASSETS=1
       shift 2
       ;;
+    --notes)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "--notes requires a file." >&2
+        exit 2
+      fi
+      NOTES_FILE="$2"
+      shift 2
+      ;;
+    --from-github)
+      FROM_GITHUB=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -78,7 +96,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$CHANNEL" in
-  hashtree|homebrew|zapstore|all) ;;
+  hashtree|homebrew|zapstore|all|github) ;;
   -h|--help|help|"")
     usage
     exit 0
@@ -95,14 +113,21 @@ if [[ ! "$TAG" =~ ^v[0-9]{4}\.[1-9][0-9]?\.[1-9][0-9]?(\.[1-9][0-9]?)?$ ]]; then
   exit 2
 fi
 
+if [[ "$LOCAL_ASSETS" -eq 1 && "$FROM_GITHUB" -eq 1 ]]; then
+  echo "--asset-dir and --from-github cannot be combined." >&2
+  exit 2
+fi
+
 if [[ ("$CHANNEL" == "hashtree" || "$CHANNEL" == "all") && "$CHECK_ONLY" -eq 0 && -z "${IRIS_HASHTREE_EXPECTED_ROOT:-}" ]]; then
   echo "Set IRIS_HASHTREE_EXPECTED_ROOT to the independently verified current release-tree CID before publishing." >&2
   exit 2
 fi
 
-require_command gh
 require_command python3
 require_command jq
+if [[ "$CHANNEL" == "github" || "$FROM_GITHUB" -eq 1 ]]; then
+  require_command gh
+fi
 "$ROOT/scripts/release-manifest.py" validate-tag --tag "$TAG"
 
 RELEASE_DAEMON_PID=""
@@ -118,82 +143,161 @@ cleanup() {
 }
 trap cleanup EXIT
 
+resolve_release_notes_source() {
+  local out="$1"
+  if [[ -n "$NOTES_FILE" ]]; then
+    cp "$NOTES_FILE" "$out"
+    return
+  fi
+  if [[ "$FROM_GITHUB" -eq 1 ]]; then
+    require_command base64
+    gh api "repos/$IRIS_GITHUB_REPOSITORY/contents/RELEASE_NOTES.md?ref=$TAG" \
+      --jq .content |
+      base64 --decode > "$out"
+    return
+  fi
+  if git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1; then
+    if git -C "$ROOT" show "refs/tags/$TAG:RELEASE_NOTES.md" > "$out" 2>/dev/null; then
+      return
+    fi
+  fi
+  if [[ -f "$ROOT/RELEASE_NOTES.md" ]]; then
+    cp "$ROOT/RELEASE_NOTES.md" "$out"
+    return
+  fi
+  echo "Could not locate RELEASE_NOTES.md for $TAG; pass --notes <file>." >&2
+  exit 1
+}
+
+resolve_published_at() {
+  if [[ -n "${IRIS_RELEASE_PUBLISHED_AT:-}" ]]; then
+    printf '%s\n' "$IRIS_RELEASE_PUBLISHED_AT"
+    return
+  fi
+  if git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1; then
+    TZ=UTC git -C "$ROOT" log -1 --format=%cd --date=format:'%Y-%m-%dT%H:%M:%SZ' "refs/tags/$TAG^{commit}"
+    return
+  fi
+  date -u +"%Y-%m-%dT%H:%M:%SZ"
+}
+
 release_preflight() {
-  local release_json manifest_name expected_assets actual_assets
-  release_json="$(gh release view "$TAG" \
-    --repo "$IRIS_GITHUB_REPOSITORY" \
-    --json assets,isDraft,isImmutable,isPrerelease,publishedAt,tagName,url)"
-  if [[ "$(jq -r '.tagName' <<<"$release_json")" != "$TAG" ]]; then
-    echo "GitHub returned a different release tag." >&2
-    exit 1
-  fi
-  if [[ "$(jq -r '.isDraft' <<<"$release_json")" != "false" ]]; then
-    echo "$TAG is still a draft GitHub Release." >&2
-    exit 1
-  fi
-  if [[ "$(jq -r '.isPrerelease' <<<"$release_json")" != "false" ]]; then
-    echo "$TAG is a prerelease; stable distribution is refused." >&2
-    exit 1
-  fi
-  if [[ "$(jq -r '.isImmutable' <<<"$release_json")" != "true" ]]; then
-    echo "$TAG is not an immutable GitHub Release." >&2
-    exit 1
-  fi
-  gh release verify "$TAG" \
-    --repo "$IRIS_GITHUB_REPOSITORY" >/dev/null
-
-  manifest_name="iris-chat-${TAG}-manifest.json"
-  expected_assets="$(
-    {
-      all_asset_names
-      printf '%s\n' "$manifest_name"
-    } | jq -Rsc 'split("\n")[:-1] | sort'
-  )"
-  actual_assets="$(jq -c '[.assets[].name] | sort' <<<"$release_json")"
-  if [[ "$actual_assets" != "$expected_assets" ]]; then
-    echo "$TAG does not contain the exact canonical GitHub Release asset set." >&2
-    exit 1
-  fi
-
-  RELEASE_URL="$(jq -r '.url' <<<"$release_json")"
-  PUBLISHED_AT="$(jq -r '.publishedAt' <<<"$release_json")"
+  local manifest_name="iris-chat-${TAG}-manifest.json"
+  local tag_commit=""
   DOWNLOAD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-distribute.XXXXXX")"
+
   if [[ "$LOCAL_ASSETS" -eq 1 ]]; then
-    "$ROOT/scripts/release-manifest.py" verify --tag "$TAG" \
-      --manifest "$ASSET_DIR/$manifest_name" --asset-dir "$ASSET_DIR" \
+    local verify_args=(
+      verify
+      --tag "$TAG"
+      --manifest "$ASSET_DIR/$manifest_name"
+      --asset-dir "$ASSET_DIR"
       --complete-directory
+    )
+    if [[ "${IRIS_DISTRIBUTE_SKIP_GIT_TAG_CHECK:-0}" != "1" ]] && \
+       git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1; then
+      if [[ "$(git -C "$ROOT" cat-file -t "refs/tags/$TAG")" != "tag" ]]; then
+        echo "Release tag $TAG must be an annotated git tag." >&2
+        exit 1
+      fi
+      tag_commit="$(git -C "$ROOT" rev-parse "refs/tags/$TAG^{commit}")"
+      verify_args+=(--commit "$tag_commit")
+    fi
+    "$ROOT/scripts/release-manifest.py" "${verify_args[@]}"
     ASSET_DIR="$(cd "$ASSET_DIR" && pwd -P)"
-  else
-    ASSET_DIR="$DOWNLOAD_DIR"
+    MANIFEST_COMMIT="$(jq -r '.commit' "$ASSET_DIR/$manifest_name")"
+    PUBLISHED_AT="$(resolve_published_at)"
+    RELEASE_URL="$(hashtree_gateway_base_url "$TAG")"
+    VERIFIED_ALL_ASSETS=1
+    return
   fi
-  prepare_asset "$manifest_name"
+
+  ASSET_DIR="$DOWNLOAD_DIR"
+  if [[ "$FROM_GITHUB" -eq 1 ]]; then
+    local release_json expected_assets actual_assets
+    release_json="$(gh release view "$TAG" \
+      --repo "$IRIS_GITHUB_REPOSITORY" \
+      --json assets,isDraft,isPrerelease,publishedAt,tagName,url)"
+    if [[ "$(jq -r '.tagName' <<<"$release_json")" != "$TAG" ]]; then
+      echo "GitHub returned a different release tag." >&2
+      exit 1
+    fi
+    if [[ "$(jq -r '.isDraft' <<<"$release_json")" != "false" ]]; then
+      echo "$TAG is still a draft GitHub Release." >&2
+      exit 1
+    fi
+    if [[ "$(jq -r '.isPrerelease' <<<"$release_json")" != "false" ]]; then
+      echo "$TAG is a prerelease; stable distribution is refused." >&2
+      exit 1
+    fi
+    expected_assets="$(
+      {
+        all_asset_names
+        printf '%s\n' "$manifest_name"
+      } | jq -Rsc 'split("\n")[:-1] | sort'
+    )"
+    actual_assets="$(jq -c '[.assets[].name] | sort' <<<"$release_json")"
+    if [[ "$actual_assets" != "$expected_assets" ]]; then
+      echo "$TAG does not contain the exact canonical asset set." >&2
+      exit 1
+    fi
+    RELEASE_URL="$(jq -r '.url' <<<"$release_json")"
+    PUBLISHED_AT="$(jq -r '.publishedAt' <<<"$release_json")"
+    prepare_asset "$manifest_name"
+    MANIFEST_COMMIT="$(jq -r '.commit' "$ASSET_DIR/$manifest_name")"
+    return
+  fi
+
+  if [[ "$CHANNEL" == "hashtree" || "$CHANNEL" == "all" || "$CHANNEL" == "github" ]]; then
+    echo "Pass --asset-dir <dir> with the local release build directory for '$CHANNEL' (or --from-github to fetch a GitHub mirror)." >&2
+    exit 2
+  fi
+
+  # Downstream channels (homebrew, zapstore) without --asset-dir fetch from Hashtree.
+  require_command curl
+  local base_url
+  base_url="$(hashtree_gateway_base_url "$TAG")"
+  curl -fsSL --connect-timeout 10 --max-time 60 \
+    "$base_url/assets/$manifest_name" -o "$ASSET_DIR/$manifest_name"
+  MANIFEST_COMMIT="$(jq -r '.commit' "$ASSET_DIR/$manifest_name")"
+  PUBLISHED_AT="$(resolve_published_at)"
+  RELEASE_URL="$base_url"
 }
 
 prepare_asset() {
   local name="$1"
-  if [[ "$LOCAL_ASSETS" -eq 0 ]]; then
+  if [[ "$LOCAL_ASSETS" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "$FROM_GITHUB" -eq 1 ]]; then
     gh release download "$TAG" \
       --repo "$IRIS_GITHUB_REPOSITORY" \
       --pattern "$name" \
       --dir "$ASSET_DIR"
+  else
+    require_command curl
+    curl -fsSL --connect-timeout 10 --max-time 600 \
+      "$(hashtree_gateway_base_url "$TAG")/assets/$name" \
+      -o "$ASSET_DIR/$name"
   fi
-  gh attestation verify "$ASSET_DIR/$name" \
-    --repo "$IRIS_GITHUB_REPOSITORY" >/dev/null
-  gh release verify-asset "$TAG" "$ASSET_DIR/$name" \
-    --repo "$IRIS_GITHUB_REPOSITORY" >/dev/null
 }
 
 prepare_assets_parallel() {
-  if [[ $# -eq 0 ]]; then
+  if [[ $# -eq 0 || "$LOCAL_ASSETS" -eq 1 ]]; then
     return 0
   fi
-  python3 - "$TAG" "$IRIS_GITHUB_REPOSITORY" "$ASSET_DIR" "$LOCAL_ASSETS" "${IRIS_DISTRIBUTE_VERIFY_JOBS:-6}" "$@" <<'PY'
+  local source_mode="hashtree"
+  local base_url
+  base_url="$(hashtree_gateway_base_url "$TAG")"
+  if [[ "$FROM_GITHUB" -eq 1 ]]; then
+    source_mode="github"
+  fi
+  python3 - "$TAG" "$IRIS_GITHUB_REPOSITORY" "$ASSET_DIR" "$source_mode" "$base_url" "${IRIS_DISTRIBUTE_VERIFY_JOBS:-6}" "$@" <<'PY'
 import concurrent.futures
 import subprocess
 import sys
 
-tag, repo, asset_dir, local_assets_flag, jobs_raw, *names = sys.argv[1:]
-local_assets = local_assets_flag == "1"
+tag, repo, asset_dir, source_mode, base_url, jobs_raw, *names = sys.argv[1:]
 try:
     max_workers = max(1, int(jobs_raw))
 except ValueError:
@@ -202,21 +306,16 @@ except ValueError:
 
 def prepare_one(name: str) -> None:
     path = f"{asset_dir}/{name}"
-    if not local_assets:
+    if source_mode == "github":
         subprocess.run(
             ["gh", "release", "download", tag, "--repo", repo, "--pattern", name, "--dir", asset_dir],
             check=True,
         )
-    subprocess.run(
-        ["gh", "attestation", "verify", path, "--repo", repo],
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
-    subprocess.run(
-        ["gh", "release", "verify-asset", tag, path, "--repo", repo],
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
+    else:
+        subprocess.run(
+            ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "600", f"{base_url}/assets/{name}", "-o", path],
+            check=True,
+        )
 
 
 failed = []
@@ -230,7 +329,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(name
             failed.append((name, exc.returncode))
 if failed:
     for name, rc in sorted(failed):
-        print(f"Asset verification failed for {name} (exit {rc}).", file=sys.stderr)
+        print(f"Asset download failed for {name} (exit {rc}).", file=sys.stderr)
     raise SystemExit(1)
 PY
 }
@@ -295,10 +394,6 @@ hashtree_daemon_running() {
     "http://${address:-127.0.0.1:8080}/api/status" -o /dev/null 2>/dev/null
 }
 
-# `htree release publish` needs the local daemon of the release profile. Start
-# one for this run when none is up, and stop only the one started here. A
-# daemon left running for days can hold the storage so that `htree add` fails
-# with "open pool catalog: Invalid argument"; report that plainly instead.
 ensure_hashtree_daemon() {
   local attempt
   if ! hashtree_daemon_running; then
@@ -351,10 +446,16 @@ publish_hashtree() {
   tar -xzf "$ASSET_DIR/iris-${TAG}-${cli_target}.tar.gz" \
     -C "$DOWNLOAD_DIR/updater-check" iris/iris
 
-  gh release view "$TAG" \
-    --repo "$IRIS_GITHUB_REPOSITORY" \
-    --json body \
-    --jq .body > "$DOWNLOAD_DIR/notes.md"
+  resolve_release_notes_source "$DOWNLOAD_DIR/RELEASE_NOTES.md"
+  "$ROOT/scripts/render-release-notes.py" \
+    --channel github \
+    --tag "$TAG" \
+    --commit "$MANIFEST_COMMIT" \
+    --asset-dir "$ASSET_DIR" \
+    --asset-base-url "$(hashtree_gateway_base_url "$TAG")/assets" \
+    --notes "$DOWNLOAD_DIR/RELEASE_NOTES.md" \
+    --out "$DOWNLOAD_DIR/notes.md"
+
   stage_dir="$DOWNLOAD_DIR/htree/$TAG"
   stage_args=(stage-hashtree
     --tag "$TAG"
@@ -447,7 +548,6 @@ publish_homebrew() {
 publish_zapstore() {
   local apk_name="iris-chat-${TAG}-android-arm64.apk"
   local config icon_path notes nsec
-  require_command base64
   require_zapstore_identity
   if [[ "$VERIFIED_ALL_ASSETS" -eq 0 ]]; then
     prepare_asset "$apk_name"
@@ -460,9 +560,7 @@ publish_zapstore() {
     exit 1
   fi
   notes="$DOWNLOAD_DIR/zapstore-notes.md"
-  gh api "repos/$IRIS_GITHUB_REPOSITORY/contents/RELEASE_NOTES.md?ref=$TAG" \
-    --jq .content |
-    base64 --decode > "$DOWNLOAD_DIR/RELEASE_NOTES.md"
+  resolve_release_notes_source "$DOWNLOAD_DIR/RELEASE_NOTES.md"
   "$ROOT/scripts/render-release-notes.py" \
     --channel zapstore \
     --tag "$TAG" \
@@ -507,6 +605,46 @@ PY
   echo "Published $TAG to Zapstore."
 }
 
+publish_github_mirror() {
+  local assets=()
+  local files=()
+  local name notes
+  require_command gh
+  while IFS= read -r name; do
+    assets+=("$name")
+    files+=("$ASSET_DIR/$name")
+  done < <(all_asset_names)
+  files+=("$ASSET_DIR/iris-chat-${TAG}-manifest.json")
+  verify_downloads "${assets[@]}"
+
+  resolve_release_notes_source "$DOWNLOAD_DIR/RELEASE_NOTES.md"
+  notes="$DOWNLOAD_DIR/github-notes.md"
+  "$ROOT/scripts/render-release-notes.py" \
+    --channel github \
+    --tag "$TAG" \
+    --commit "$MANIFEST_COMMIT" \
+    --asset-dir "$ASSET_DIR" \
+    --asset-base-url "https://github.com/${IRIS_GITHUB_REPOSITORY}/releases/download/${TAG}" \
+    --notes "$DOWNLOAD_DIR/RELEASE_NOTES.md" \
+    --out "$notes"
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    echo "GitHub mirror preflight passed for $TAG ($IRIS_GITHUB_REPOSITORY)."
+    return
+  fi
+
+  if gh release view "$TAG" --repo "$IRIS_GITHUB_REPOSITORY" >/dev/null 2>&1; then
+    echo "GitHub mirror $TAG already exists on $IRIS_GITHUB_REPOSITORY; skipping creation."
+    return
+  fi
+
+  gh release create "$TAG" "${files[@]}" \
+    --repo "$IRIS_GITHUB_REPOSITORY" \
+    --title "Iris Chat $TAG" \
+    --notes-file "$notes"
+  echo "Mirrored $TAG to GitHub: https://github.com/${IRIS_GITHUB_REPOSITORY}/releases/tag/${TAG}"
+}
+
 if [[ "$CHANNEL" == "hashtree" || "$CHANNEL" == "all" ]]; then
   require_hashtree_release_publisher
 fi
@@ -529,6 +667,7 @@ case "$CHANNEL" in
     publish_homebrew
     publish_zapstore
     ;;
+  github) publish_github_mirror ;;
 esac
 
-echo "Source GitHub Release: $RELEASE_URL"
+echo "Release source: $RELEASE_URL"
