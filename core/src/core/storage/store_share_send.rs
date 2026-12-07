@@ -121,9 +121,7 @@ fn read_external_write_version(conn: &rusqlite::Connection) -> anyhow::Result<u6
             |row| row.get(0),
         )
         .optional()?;
-    Ok(raw
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0))
+    Ok(raw.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0))
 }
 
 fn bump_external_write_version_tx(tx: &Transaction<'_>) -> anyhow::Result<u64> {

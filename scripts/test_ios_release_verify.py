@@ -10,6 +10,7 @@ import plistlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 import ios_release_verify as verifier
@@ -260,6 +261,10 @@ class IosReleaseVerifyTests(unittest.TestCase):
             clock = FakeClock()
             cert_der = b"fake-dist-cert-der"
             captured_configs: list[dict] = []
+            fake_security = root / "security"
+            fake_security.write_bytes(b"fake-security-tool")
+            fake_codesign = root / "codesign"
+            fake_codesign.write_bytes(b"fake-codesign-tool")
 
             def fake_asc(method, resource, params=None, body=None):
                 self.assertEqual((method, resource), ("GET", "profiles"))
@@ -277,56 +282,62 @@ class IosReleaseVerifyTests(unittest.TestCase):
                 (output_dir / "preparation.json").write_text(json.dumps(receipt), encoding="utf-8")
                 return receipt
 
-            args = verifier.parse_args([
-                "--tag", TAG, "--device", harness.coredevice_id, "--work", str(work),
-                "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
-                "--ipa", str(ipa), "--manifest", str(manifest),
-            ])
-            receipt = verifier.verify_device(
-                args, runner=harness, clock=clock, sleeper=clock.sleep,
-                asc_request=fake_asc, preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
-            )
-            self.assertEqual(receipt["schema_version"], 4)
-            self.assertEqual(receipt["installation"]["channel"], acceptance.ADHOC_CHANNEL)
-            self.assertEqual(len(captured_configs), 1)
-            cfg = captured_configs[0]
-            self.assertEqual(cfg["schema"], "iris-adhoc-preparation-input-v1")
-            self.assertEqual(set(cfg["profiles"]), set(verifier.ROLES))
-            self.assertEqual(cfg["target"]["device"], harness.device_udid)
-            self.assertEqual(cfg["target"]["coredevice_id"], harness.coredevice_id)
-            encoded = (work / "ios-runtime-acceptance.json").read_text(encoding="utf-8")
-            self.assertNotIn(harness.device_udid, encoded)
-            self.assertNotIn(harness.coredevice_id, encoded)
-            self.assertNotIn(str(root), encoded)
-
-            # Fail closed when a profile provisions more than the single target device.
-            with self.assertRaisesRegex(RuntimeError, "Missing active single-device IOS_APP_ADHOC"):
-                bad_args = verifier.parse_args([
-                    "--tag", TAG, "--device", harness.coredevice_id, "--work", str(root / "bad-prof"),
+            with (
+                mock.patch.object(verifier, "SECURITY_TOOL", fake_security),
+                mock.patch.object(verifier, "CODESIGN_TOOL", fake_codesign),
+            ):
+                args = verifier.parse_args([
+                    "--tag", TAG, "--device", harness.coredevice_id, "--work", str(work),
                     "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
                     "--ipa", str(ipa), "--manifest", str(manifest),
                 ])
-                verifier.verify_device(
-                    bad_args, runner=FakeHarness(), clock=FakeClock(), sleeper=lambda _: None,
-                    asc_request=lambda *a, **k: self._profiles_api_payload(
-                        harness.device_udid, cert_der, extra_device_for_app=True
-                    ),
-                    preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
-                )
-
-            # Fail closed when the physical device tunnel is not connected.
-            disconnected = FakeHarness()
-            disconnected.tunnel_state = "disconnected"
-            with self.assertRaisesRegex(RuntimeError, "not connected"):
-                bad_dev_args = verifier.parse_args([
-                    "--tag", TAG, "--device", disconnected.coredevice_id, "--work", str(root / "bad-dev"),
-                    "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
-                    "--ipa", str(ipa), "--manifest", str(manifest),
-                ])
-                verifier.verify_device(
-                    bad_dev_args, runner=disconnected, clock=FakeClock(), sleeper=lambda _: None,
+                receipt = verifier.verify_device(
+                    args, runner=harness, clock=clock, sleeper=clock.sleep,
                     asc_request=fake_asc, preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
                 )
+                self.assertEqual(receipt["schema_version"], 4)
+                self.assertEqual(receipt["installation"]["channel"], acceptance.ADHOC_CHANNEL)
+                self.assertEqual(len(captured_configs), 1)
+                cfg = captured_configs[0]
+                self.assertEqual(cfg["schema"], "iris-adhoc-preparation-input-v1")
+                self.assertEqual(set(cfg["profiles"]), set(verifier.ROLES))
+                self.assertEqual(cfg["target"]["device"], harness.device_udid)
+                self.assertEqual(cfg["target"]["coredevice_id"], harness.coredevice_id)
+                self.assertEqual(cfg["tools"]["security"]["path"], str(fake_security.resolve()))
+                self.assertEqual(cfg["tools"]["codesign"]["path"], str(fake_codesign.resolve()))
+                encoded = (work / "ios-runtime-acceptance.json").read_text(encoding="utf-8")
+                self.assertNotIn(harness.device_udid, encoded)
+                self.assertNotIn(harness.coredevice_id, encoded)
+                self.assertNotIn(str(root), encoded)
+
+                # Fail closed when a profile provisions more than the single target device.
+                with self.assertRaisesRegex(RuntimeError, "Missing active single-device IOS_APP_ADHOC"):
+                    bad_args = verifier.parse_args([
+                        "--tag", TAG, "--device", harness.coredevice_id, "--work", str(root / "bad-prof"),
+                        "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
+                        "--ipa", str(ipa), "--manifest", str(manifest),
+                    ])
+                    verifier.verify_device(
+                        bad_args, runner=FakeHarness(), clock=FakeClock(), sleeper=lambda _: None,
+                        asc_request=lambda *a, **k: self._profiles_api_payload(
+                            harness.device_udid, cert_der, extra_device_for_app=True
+                        ),
+                        preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
+                    )
+
+                # Fail closed when the physical device tunnel is not connected.
+                disconnected = FakeHarness()
+                disconnected.tunnel_state = "disconnected"
+                with self.assertRaisesRegex(RuntimeError, "not connected"):
+                    bad_dev_args = verifier.parse_args([
+                        "--tag", TAG, "--device", disconnected.coredevice_id, "--work", str(root / "bad-dev"),
+                        "--channel", acceptance.ADHOC_CHANNEL, "--prepare-adhoc",
+                        "--ipa", str(ipa), "--manifest", str(manifest),
+                    ])
+                    verifier.verify_device(
+                        bad_dev_args, runner=disconnected, clock=FakeClock(), sleeper=lambda _: None,
+                        asc_request=fake_asc, preparer=fake_prepare, wall_clock=lambda: 1796600000.0,
+                    )
 
 
 if __name__ == "__main__":

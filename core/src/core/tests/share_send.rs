@@ -104,9 +104,8 @@ fn handle_blossom_connection(
                 );
                 return;
             }
-            let hash = sha256_header.unwrap_or_else(|| {
-                hashtree_core::to_hex(&hashtree_core::sha256(&body))
-            });
+            let hash = sha256_header
+                .unwrap_or_else(|| hashtree_core::to_hex(&hashtree_core::sha256(&body)));
             blobs.lock().unwrap().insert(hash.clone(), body);
             let payload = serde_json::json!({ "sha256": hash }).to_string();
             let resp = format!(
@@ -219,8 +218,7 @@ fn setup_paired_dm_cores(
         .legacy_url
         .clone();
 
-    let bob_app_keys =
-        signed_app_keys_authorization_event(&bob_owner, bob_device.public_key(), 10);
+    let bob_app_keys = signed_app_keys_authorization_event(&bob_owner, bob_device.public_key(), 10);
     let alice_app_keys =
         signed_app_keys_authorization_event(&alice_owner, alice_device.public_key(), 10);
 
@@ -320,7 +318,10 @@ fn share_send_returns_app_active_while_core_is_foreground_and_succeeds_after_sus
         &|| false,
     );
     assert_eq!(sent.status, "sent", "unexpected response: {sent:?}");
-    assert_eq!(sent.active_chat_id.as_deref(), Some(owner.public_key().to_hex().as_str()));
+    assert_eq!(
+        sent.active_chat_id.as_deref(),
+        Some(owner.public_key().to_hex().as_str())
+    );
 
     // Resuming the suspended AppCore must reload from SQLite and show the sent message.
     core.handle_action(AppAction::AppForegrounded);
@@ -339,8 +340,8 @@ fn share_send_returns_app_active_while_core_is_foreground_and_succeeds_after_sus
 }
 
 #[test]
-fn share_send_dm_with_attachment_uploads_to_blossom_publishes_privately_and_resumes_ratchet_cleanly()
-{
+fn share_send_dm_with_attachment_uploads_to_blossom_publishes_privately_and_resumes_ratchet_cleanly(
+) {
     let relay = TestRelay::start();
     let _ = relay.wire();
     let blossom = LocalBlossomServer::start(false);
@@ -493,14 +494,14 @@ fn share_send_group_publishes_anonymous_sender_event_and_resumes_cleanly() {
         name: "Share Group".to_string(),
         member_inputs: vec![bob_owner.public_key().to_hex()],
     });
-    let group_id = alice
-        .groups
-        .keys()
-        .next()
-        .expect("created group")
-        .clone();
+    let group_id = alice.groups.keys().next().expect("created group").clone();
     let group_chat = group_chat_id(&group_id);
-    for pending in alice.pending_relay_publishes.values().cloned().collect::<Vec<_>>() {
+    for pending in alice
+        .pending_relay_publishes
+        .values()
+        .cloned()
+        .collect::<Vec<_>>()
+    {
         if let Ok(event) = serde_json::from_str::<Event>(&pending.event_json) {
             bob.handle_relay_event(event);
         }
@@ -579,7 +580,12 @@ fn share_send_group_publishes_anonymous_sender_event_and_resumes_cleanly() {
         chat_id: group_chat.clone(),
         text: "group follow-up".to_string(),
     });
-    for pending in alice.pending_relay_publishes.values().cloned().collect::<Vec<_>>() {
+    for pending in alice
+        .pending_relay_publishes
+        .values()
+        .cloned()
+        .collect::<Vec<_>>()
+    {
         if let Ok(event) = serde_json::from_str::<Event>(&pending.event_json) {
             bob.handle_relay_event(event);
         }
@@ -593,8 +599,16 @@ fn share_send_group_publishes_anonymous_sender_event_and_resumes_cleanly() {
 #[test]
 fn share_send_retry_event_ids_retries_without_duplicating_message() {
     let relay = TestRelay::start();
-    let (mut alice, alice_dir, alice_owner, alice_device, mut bob, _bob_dir, bob_owner, _bob_device) =
-        setup_paired_dm_cores("share-send-retry", "ws://127.0.0.1:9");
+    let (
+        mut alice,
+        alice_dir,
+        alice_owner,
+        alice_device,
+        mut bob,
+        _bob_dir,
+        bob_owner,
+        _bob_device,
+    ) = setup_paired_dm_cores("share-send-retry", "ws://127.0.0.1:9");
 
     assert!(alice.prepare_for_suspend());
 

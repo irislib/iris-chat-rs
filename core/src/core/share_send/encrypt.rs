@@ -87,7 +87,8 @@ pub(super) fn encrypt_and_store_direct_message(
         options = options.with_expiration(expires_at_secs);
     }
     let rumor = loop {
-        let candidate = pairwise_codec::message_event(owner_pubkey, wire_text.to_string(), options)?;
+        let candidate =
+            pairwise_codec::message_event(owner_pubkey, wire_text.to_string(), options)?;
         let id = candidate.id.map(|id| id.to_hex()).unwrap_or_default();
         if !app_store.message_exists_or_deleted(&normalized_chat_id, Some(&id), None)? {
             break candidate;
@@ -170,10 +171,14 @@ pub(super) fn encrypt_and_store_direct_message(
             continue;
         }
         let pending = pending_from_protocol_publish(owner_hex, &publish);
-        app_store.upsert_pending_relay_publish_with_authored_at(&pending, publish.authored_at_secs)?;
+        app_store
+            .upsert_pending_relay_publish_with_authored_at(&pending, publish.authored_at_secs)?;
         seen_event_ids.push(pending.event_id.clone());
         if pending.inner_event_id.as_deref() == Some(message.id.as_str()) {
-            push_unique_string(&mut message.delivery_trace.outer_event_ids, &pending.event_id);
+            push_unique_string(
+                &mut message.delivery_trace.outer_event_ids,
+                &pending.event_id,
+            );
             push_unique_string(
                 &mut message.delivery_trace.pending_relay_event_ids,
                 &pending.event_id,
@@ -187,7 +192,8 @@ pub(super) fn encrypt_and_store_direct_message(
         DeliveryState::Pending
     };
     replace_last_thread_message(thread, &message);
-    let _ = app_store.save_share_thread_message(thread, &message, active_chat_id, &seen_event_ids)?;
+    let _ =
+        app_store.save_share_thread_message(thread, &message, active_chat_id, &seen_event_ids)?;
     Ok(EncryptedTargetOutcome {
         message_id: message.id,
         publishes,
@@ -214,8 +220,8 @@ pub(super) fn encrypt_and_store_group_message(
     privacy: &SharePrivacyContext<'_>,
     active_chat_id: Option<&str>,
 ) -> anyhow::Result<EncryptedTargetOutcome> {
-    let group_id = parse_group_id_from_chat_id(chat_id)
-        .ok_or_else(|| anyhow::anyhow!("Invalid group id."))?;
+    let group_id =
+        parse_group_id_from_chat_id(chat_id).ok_or_else(|| anyhow::anyhow!("Invalid group id."))?;
     let _group = groups
         .get(&group_id)
         .ok_or_else(|| anyhow::anyhow!("Group could not be found."))?;
@@ -305,7 +311,10 @@ pub(super) fn encrypt_and_store_group_message(
     for pending in &committed {
         seen_event_ids.push(pending.event_id.clone());
         if pending.inner_event_id.as_deref() == Some(message.id.as_str()) {
-            push_unique_string(&mut message.delivery_trace.outer_event_ids, &pending.event_id);
+            push_unique_string(
+                &mut message.delivery_trace.outer_event_ids,
+                &pending.event_id,
+            );
             push_unique_string(
                 &mut message.delivery_trace.pending_relay_event_ids,
                 &pending.event_id,
@@ -324,7 +333,8 @@ pub(super) fn encrypt_and_store_group_message(
         DeliveryState::Pending
     };
     replace_last_thread_message(thread, &message);
-    let _ = app_store.save_share_thread_message(thread, &message, active_chat_id, &seen_event_ids)?;
+    let _ =
+        app_store.save_share_thread_message(thread, &message, active_chat_id, &seen_event_ids)?;
 
     Ok(EncryptedTargetOutcome {
         message_id: message.id,
@@ -333,7 +343,10 @@ pub(super) fn encrypt_and_store_group_message(
     })
 }
 
-fn pending_from_protocol_publish(owner_hex: &str, publish: &ProtocolPublish) -> PendingRelayPublish {
+fn pending_from_protocol_publish(
+    owner_hex: &str,
+    publish: &ProtocolPublish,
+) -> PendingRelayPublish {
     PendingRelayPublish {
         owner_pubkey_hex: owner_hex.to_string(),
         event_id: publish.event.id.to_hex(),

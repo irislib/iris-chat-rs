@@ -131,12 +131,15 @@ pub(crate) fn send_shared_content_with_options(
         Err(error) => return ShareSendResponse::failed(error.to_string(), Vec::new()),
     };
 
-    let _active_lock = match ActiveCoreLock::acquire_with_timeout(&data_dir, lock_wait, is_cancelled) {
-        Ok(Some(lock)) => lock,
-        Ok(None) if is_cancelled() => return ShareSendResponse::cancelled(request.retry_event_ids),
-        Ok(None) => return ShareSendResponse::app_active(),
-        Err(error) => return ShareSendResponse::failed(error.to_string(), Vec::new()),
-    };
+    let _active_lock =
+        match ActiveCoreLock::acquire_with_timeout(&data_dir, lock_wait, is_cancelled) {
+            Ok(Some(lock)) => lock,
+            Ok(None) if is_cancelled() => {
+                return ShareSendResponse::cancelled(request.retry_event_ids)
+            }
+            Ok(None) => return ShareSendResponse::app_active(),
+            Err(error) => return ShareSendResponse::failed(error.to_string(), Vec::new()),
+        };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -158,7 +161,9 @@ pub(crate) fn send_shared_content_with_options(
     }
     let persisted = match app_store.load_state() {
         Ok(Some(state)) => state,
-        Ok(None) => return ShareSendResponse::failed("Open Iris Chat to sign in first.", Vec::new()),
+        Ok(None) => {
+            return ShareSendResponse::failed("Open Iris Chat to sign in first.", Vec::new())
+        }
         Err(error) => return ShareSendResponse::failed(error.to_string(), Vec::new()),
     };
 
@@ -168,12 +173,9 @@ pub(crate) fn send_shared_content_with_options(
     let device_pubkey = device_keys.public_key();
     let device_hex = device_pubkey.to_hex();
 
-    if let Err(message) = ensure_device_authorized(
-        &persisted,
-        owner_keys.as_ref(),
-        &owner_hex,
-        &device_hex,
-    ) {
+    if let Err(message) =
+        ensure_device_authorized(&persisted, owner_keys.as_ref(), &owner_hex, &device_hex)
+    {
         return ShareSendResponse::failed(message, Vec::new());
     }
 
@@ -296,11 +298,8 @@ pub(crate) fn send_shared_content_with_options(
                     }
                 }
             }
-            let _ = protocol_engine.ingest_app_keys_snapshot(
-                owner,
-                ndr_keys,
-                app_keys.created_at_secs,
-            );
+            let _ =
+                protocol_engine.ingest_app_keys_snapshot(owner, ndr_keys, app_keys.created_at_secs);
         }
     }
 
@@ -643,7 +642,8 @@ fn open_share_attachment_store(
     owner_hex: &str,
     blossom_servers: &[String],
 ) -> anyhow::Result<Arc<AttachmentChunkStore>> {
-    let store = AttachmentChunkStore::open(&data_dir.join("attachments"), ATTACHMENT_DEFAULT_BUDGET)?;
+    let store =
+        AttachmentChunkStore::open(&data_dir.join("attachments"), ATTACHMENT_DEFAULT_BUDGET)?;
     store.bind_owner(owner_hex)?;
     store.configure_pending(blossom_servers)?;
     Ok(store)
@@ -669,9 +669,13 @@ async fn upload_and_replicate_attachments(
         anyhow::bail!(SHARE_SEND_CANCELLED_ERROR);
     }
     let local_bytes = Arc::new(AtomicU64::new(0));
-    let links =
-        upload_files_locally_with_servers(store.clone(), prepared, blossom_servers, Some(local_bytes))
-            .await?;
+    let links = upload_files_locally_with_servers(
+        store.clone(),
+        prepared,
+        blossom_servers,
+        Some(local_bytes),
+    )
+    .await?;
 
     let mut roots = Vec::with_capacity(links.len());
     for (nhash, _) in &links {
@@ -712,7 +716,9 @@ async fn upload_and_replicate_attachments(
             }
             let counter = uploaded_bytes.clone();
             let block_cb = |bytes: u64| {
-                let next = counter.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+                let next = counter
+                    .fetch_add(bytes, Ordering::Relaxed)
+                    .saturating_add(bytes);
                 on_progress("uploading", next.min(total), total);
             };
             match replicate_tree_with_hooks(

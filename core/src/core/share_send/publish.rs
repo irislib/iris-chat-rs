@@ -20,7 +20,9 @@ pub(super) fn retry_pending_share_events(
     }
     let all_pending = match app_store.load_pending_relay_publishes(owner_hex) {
         Ok(rows) => rows,
-        Err(error) => return ShareSendResponse::failed(error.to_string(), retry_event_ids.to_vec()),
+        Err(error) => {
+            return ShareSendResponse::failed(error.to_string(), retry_event_ids.to_vec())
+        }
     };
     let wanted: HashSet<&str> = retry_event_ids.iter().map(String::as_str).collect();
     let targets: Vec<PendingRelayPublish> = all_pending
@@ -62,21 +64,23 @@ pub(super) fn publish_share_outbox(
     ));
 
     let mut remaining_ids = Vec::new();
-    let mut by_message: HashMap<(String, String), (Vec<String>, Vec<String>, Option<String>)> =
-        HashMap::new();
+    #[derive(Default)]
+    struct MessagePublishSummary {
+        accepted_relays: Vec<String>,
+        still_pending: Vec<String>,
+        last_error: Option<String>,
+    }
+    let mut by_message: HashMap<(String, String), MessagePublishSummary> = HashMap::new();
 
-    for (pending, outcome) in pending_rows.into_iter().zip(results.into_iter()) {
-        let msg_key = pending
-            .chat_id
-            .clone()
-            .zip(pending.inner_event_id.clone());
+    for (pending, outcome) in pending_rows.into_iter().zip(results) {
+        let msg_key = pending.chat_id.clone().zip(pending.inner_event_id.clone());
         match outcome {
             Ok(accepted_relays) => {
                 let _ = app_store.delete_pending_relay_publish(&pending.event_id);
                 if let Some(key) = msg_key {
                     let entry = by_message.entry(key).or_default();
                     for relay in accepted_relays {
-                        push_unique_string(&mut entry.0, &relay);
+                        push_unique_string(&mut entry.accepted_relays, &relay);
                     }
                 }
             }
@@ -88,15 +92,15 @@ pub(super) fn publish_share_outbox(
                 remaining_ids.push(pending.event_id.clone());
                 if let Some(key) = msg_key {
                     let entry = by_message.entry(key).or_default();
-                    entry.1.push(pending.event_id);
-                    entry.2 = Some(error_detail);
+                    entry.still_pending.push(pending.event_id);
+                    entry.last_error = Some(error_detail);
                 }
             }
         }
     }
 
-    for ((chat_id, message_id), (accepted_relays, still_pending, last_error)) in by_message {
-        let delivery = if still_pending.is_empty() {
+    for ((chat_id, message_id), summary) in by_message {
+        let delivery = if summary.still_pending.is_empty() {
             DeliveryState::Sent
         } else {
             DeliveryState::Queued
@@ -105,9 +109,9 @@ pub(super) fn publish_share_outbox(
             &chat_id,
             &message_id,
             delivery,
-            &accepted_relays,
-            &still_pending,
-            last_error.as_deref(),
+            &summary.accepted_relays,
+            &summary.still_pending,
+            summary.last_error.as_deref(),
         );
     }
 

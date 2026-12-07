@@ -34,8 +34,8 @@ pub(in crate::core) use local_store::{
 };
 pub(in crate::core) use photo_metadata::ERROR as PHOTO_METADATA_ERROR;
 pub(in crate::core) use provider_reads::ProviderReadOptions;
-pub(in crate::core) use replication::{bounded_servers, replicate_tree_with_hooks};
 pub(super) use replication::AttachmentService;
+pub(in crate::core) use replication::{bounded_servers, replicate_tree_with_hooks};
 pub(in crate::core) use video_metadata::ERROR as VIDEO_METADATA_ERROR;
 
 fn active_local_store() -> &'static RwLock<Option<Weak<AttachmentChunkStore>>> {

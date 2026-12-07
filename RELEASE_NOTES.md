@@ -2,6 +2,29 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
+## v2026.12.7
+
+### GitHub
+
+- Send shared text, links, photos, and files directly from the iOS Share Extension without opening Iris Chat, using a lean C-ABI bridge and shared app-group/Keychain storage.
+- Preserve real file names and generate descriptive names for pasted attachments on iOS, macOS, and Linux.
+- Remove the persistent "Can’t reach message servers" banner on iOS and Android so offline state stays quiet behind per-message pending indicators and Settings → Message servers.
+- Fix an Apple FIPS Bluetooth incoming-disconnect loop that could pin a CPU core after a nearby peer closed a channel, and normalize nearby avatar pubkey matching on Android.
+- Publish releases under the Sirius Business Ltd identity across Hashtree, Haps, Homebrew, and Zapstore, update Hashtree crates (`hashtree-core`/`hashtree-blossom` `0.3.6`, `hashtree-fips-transport` `0.5.7`, `hashtree-index` `0.3.8`, `hashtree-lmdb` `0.3.9`, `hashtree-network` `0.4.4`, `hashtree-resolver` `0.3.5`, `hashtree-updater` `0.3.7`), and speed up release builds and distribution checks.
+
+### Apple
+
+- Send shared links, photos, and files directly from the iPhone Share sheet without having to open Iris Chat first.
+- Keep descriptive file names when pasting images and files on iPhone and Mac.
+- Remove the persistent offline banner on iPhone so chats stay quieter when you lose signal, while unsent messages still show a pending icon.
+- Fix a Bluetooth disconnect bug on iPhone and Mac that could cause high CPU and battery use when a nearby person disconnected.
+
+### Zapstore
+
+- Remove the persistent offline banner so chats stay quieter when you lose signal, while unsent messages still show a pending icon.
+- Fix nearby badge matching on contacts and chats.
+- Update storage and networking libraries and publish releases under Sirius Business Ltd.
+
 ## v2026.12.6.1
 
 ### GitHub

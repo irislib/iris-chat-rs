@@ -3,8 +3,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use crate::core::share_send::{send_shared_content, ShareSendRequest, ShareSendResponse};
 use crate::ffi_or;
 
-pub type ShareSendProgressCallback =
-    Option<extern "C" fn(*const c_void, *const c_char, u64, u64)>;
+pub type ShareSendProgressCallback = Option<extern "C" fn(*const c_void, *const c_char, u64, u64)>;
 pub type ShareSendCancelCallback = Option<extern "C" fn(*const c_void) -> bool>;
 
 fn response_to_c_json(response: ShareSendResponse) -> *mut c_char {
@@ -117,12 +116,8 @@ mod tests {
     #[test]
     fn c_abi_handles_null_and_invalid_json_safely() {
         unsafe {
-            let null_ptr = iris_share_extension_send_json(
-                std::ptr::null(),
-                std::ptr::null(),
-                None,
-                None,
-            );
+            let null_ptr =
+                iris_share_extension_send_json(std::ptr::null(), std::ptr::null(), None, None);
             assert!(!null_ptr.is_null());
             let parsed: ShareSendResponse =
                 serde_json::from_str(&CStr::from_ptr(null_ptr).to_string_lossy()).unwrap();

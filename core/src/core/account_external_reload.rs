@@ -80,14 +80,9 @@ impl AppCore {
             return false;
         };
         self.stop_attachment_service();
-        if let Err(error) = self.start_session_inner(
-            owner_pubkey,
-            owner_keys,
-            device_keys,
-            true,
-            true,
-            false,
-        ) {
+        if let Err(error) =
+            self.start_session_inner(owner_pubkey, owner_keys, device_keys, true, true, false)
+        {
             self.push_debug_log("storage.external_reload.error", error.to_string());
             return false;
         }
