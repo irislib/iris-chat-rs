@@ -12,6 +12,17 @@ resolve_shared_build_metadata "$ROOT"
 ANDROID_DIR="$ROOT/android"
 ANDROID_DIST_DIR="$ROOT/dist/android"
 RELEASE_TASKS=(:app:bundleRelease :app:assembleSelfHosted)
+TEMP_PATHS=()
+
+cleanup_temp_paths() {
+  local path
+  for path in "${TEMP_PATHS[@]:-}"; do
+    if [[ -n "$path" && -e "$path" ]]; then
+      rm -rf "$path"
+    fi
+  done
+}
+trap cleanup_temp_paths EXIT
 
 usage() {
   cat <<'EOF'
@@ -142,6 +153,7 @@ preflight_release_artifacts() {
   local report_dir
   mkdir -p "$ANDROID_DIR/build/reports"
   report_dir="$(mktemp -d "$ANDROID_DIR/build/reports/release-preflight.XXXXXX")"
+  TEMP_PATHS+=("$report_dir")
   # Resolve real external artifacts and lazy SDK inputs before native compilation.
   IRIS_ANDROID_DEPENDENCY_PHASE=preflight \
     IRIS_ANDROID_DEPENDENCY_REPORT="$report_dir/release-inputs.json" \
@@ -151,6 +163,7 @@ preflight_release_artifacts() {
   release_gradle -x :app:generateRustBindings \
     :app:processReleaseResources :app:processSelfHostedResources
   release_gradle --dry-run "${RELEASE_TASKS[@]}"
+  rm -rf "$report_dir"
 }
 
 build_release_artifacts() {

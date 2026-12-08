@@ -52,6 +52,7 @@ class AndroidReleasePreflightTests(unittest.TestCase):
     def test_preflight_resolves_dependencies_and_resources_before_both_graphs(self):
         result, calls = self.run_release("release-preflight")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list((self.root / "android/build/reports").glob("release-preflight.*")), [])
         self.assertEqual(len(calls), 3)
         self.assertIn(":irisReleaseInputs", calls[0])
         self.assertIn("--no-parallel", calls[0])
