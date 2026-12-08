@@ -19,7 +19,7 @@ class AndroidReleasePreflightTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         (self.root / "scripts").mkdir()
         (self.root / "android").mkdir()
-        for name in ("android-release", "build_common.sh"):
+        for name in ("android-release", "build_common.sh", "verify_android_proguard.py"):
             shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "android/local.properties").write_text("sdk.dir=unused\n")
         self.log = self.root / "gradle-calls.jsonl"
@@ -83,6 +83,16 @@ class AndroidReleasePreflightTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertEqual([arg for arg in calls[2] if arg != "--dry-run"], calls[3])
         self.assertNotIn("-x", calls[3])
+
+    def test_failed_proguard_verification_blocks_copying_release_artifact(self):
+        self.env["BUILD_EXIT"] = "0"
+        out_apk = self.root / "android/app/build/outputs/apk/selfHosted/app-selfHosted.apk"
+        out_apk.parent.mkdir(parents=True, exist_ok=True)
+        out_apk.write_bytes(b"not a valid apk")
+        result, calls = self.run_release("release-apk")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse((self.root / "dist").exists())
 
 
 if __name__ == "__main__":

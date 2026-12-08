@@ -117,6 +117,7 @@ build_variant() {
     exit 1
   fi
 
+  python3 "$ROOT/scripts/verify_android_proguard.py" "$artifact_source" >/dev/null
   copy_artifact "$artifact_source" "$channel" "$extension"
 }
 
@@ -170,8 +171,13 @@ build_release_artifacts() {
   preflight_release_artifacts
   release_gradle "${RELEASE_TASKS[@]}"
 
-  copy_artifact "$(latest_artifact bundle/release aab)" release aab
-  copy_artifact "$(latest_artifact apk/selfHosted apk)" release apk
+  local release_aab release_apk
+  release_aab="$(latest_artifact bundle/release aab)"
+  release_apk="$(latest_artifact apk/selfHosted apk)"
+  python3 "$ROOT/scripts/verify_android_proguard.py" "$release_aab" "$release_apk" >/dev/null
+
+  copy_artifact "$release_aab" release aab
+  copy_artifact "$release_apk" release apk
 }
 
 case "${1:-}" in

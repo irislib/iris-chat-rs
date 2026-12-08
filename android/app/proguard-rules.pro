@@ -15,6 +15,9 @@
 # Callback interfaces and Structure.ByValue subclasses.
 -keep class to.iris.chat.rust.** { *; }
 
-# WebRTC native JNI bindings look up Java classes and methods via @CalledByNative.
+# WebRTC native JNI bindings look up Java classes and methods via @CalledByNative
+# and bootstrap JNI via jni_zero (org.jni_zero.JniZero) inside JNI_OnLoad.
+-dontwarn org.jni_zero.JniZeroJni
 -keep class org.webrtc.** { *; }
+-keep class org.jni_zero.** { *; }
 -keep class org.chromium.** { *; }
