@@ -1,8 +1,11 @@
 package to.iris.chat.calls
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -25,12 +28,15 @@ class CallVideoStream internal constructor(internal val egl: EglBase.Context, in
 @Composable
 internal fun CallVideo(stream: CallVideoStream, modifier: Modifier = Modifier, overlay: Boolean = false) {
     val context = LocalContext.current
-    val renderer = remember(stream) {
+    val renderer = remember(stream, overlay) {
         SurfaceViewRenderer(context).apply {
             init(stream.egl, null)
             setMirror(stream.mirror)
             setEnableHardwareScaler(true)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+            setScalingType(
+                if (overlay) RendererCommon.ScalingType.SCALE_ASPECT_FILL
+                else RendererCommon.ScalingType.SCALE_ASPECT_FIT,
+            )
             setZOrderMediaOverlay(overlay)
         }
     }
@@ -38,5 +44,13 @@ internal fun CallVideo(stream: CallVideoStream, modifier: Modifier = Modifier, o
         stream.add(renderer)
         onDispose { stream.remove(renderer); renderer.release() }
     }
-    AndroidView(factory = { renderer }, modifier = modifier)
+    if (overlay) {
+        AndroidView(factory = { renderer }, modifier = modifier)
+    } else {
+        // Let SurfaceViewRenderer.onMeasure receive AT_MOST bounds so SCALE_ASPECT_FIT
+        // preserves the full remote aspect ratio instead of center-cropping to fillMaxSize.
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            AndroidView(factory = { renderer }, modifier = Modifier.wrapContentSize())
+        }
+    }
 }

@@ -6,6 +6,7 @@ import android.opengl.GLES20
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -35,7 +36,7 @@ internal class CallVideoEncoder(
     private var requestedSize: Pair<Int, Int>? = null
     private var headers = emptyList<ByteArray>()
     private val pacer = CallFramePacer()
-    private var lastKeyRequestNs = 0L
+    private var lastKeyAtMs = 0L
     private var needsOutputKey = true
     @Volatile private var profile = "auto"
     @Volatile private var targetBitrate = 2_000_000
@@ -56,7 +57,10 @@ internal class CallVideoEncoder(
                 if (requestKey) needsOutputKey = true
                 codec?.setParameters(Bundle().apply {
                     putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBitrate)
-                    if (requestKey) putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    if (requestKey) {
+                        lastKeyAtMs = SystemClock.elapsedRealtime()
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    }
                 })
             }.onFailure { failed() }
         }
@@ -92,8 +96,11 @@ internal class CallVideoEncoder(
                     }
                     requestedSize = requested
                 }
-                if (frame.timestampNs - lastKeyRequestNs >= 1_000_000_000L) {
-                    lastKeyRequestNs = frame.timestampNs
+                val nowMs = SystemClock.elapsedRealtime()
+                if (lastKeyAtMs == 0L) {
+                    lastKeyAtMs = nowMs
+                } else if (nowMs - lastKeyAtMs >= PERIODIC_KEY_INTERVAL_MS) {
+                    lastKeyAtMs = nowMs
                     codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
                 }
                 val active = checkNotNull(egl)
@@ -158,6 +165,7 @@ internal class CallVideoEncoder(
                     return
                 }
                 val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                if (key) lastKeyAtMs = SystemClock.elapsedRealtime()
                 if (needsOutputKey && !key) return
                 val frame = if (key) {
                     val types = nals.map { it[0].toInt() and 31 }.toSet()
@@ -184,7 +192,11 @@ internal class CallVideoEncoder(
         frames = null; drawer = null
         runCatching { egl?.release() }; egl = null
         runCatching { codec?.stop() }; runCatching { codec?.release() }; codec = null
-        surface?.release(); surface = null; encoderGeneration = -1L; dimensions = null; requestedSize = null; headers = emptyList(); needsOutputKey = true
+        surface?.release(); surface = null; encoderGeneration = -1L; dimensions = null; requestedSize = null; headers = emptyList(); lastKeyAtMs = 0L; needsOutputKey = true
+    }
+
+    companion object {
+        private const val PERIODIC_KEY_INTERVAL_MS = 3_000L
     }
 
     fun awaitClosed() { thread.join() }
