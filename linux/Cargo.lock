@@ -4037,9 +4037,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-social-graph"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee3e7350ed6ccd5c0442cf1a8d97a5cbcbd659c1739cd1690473ae1bdaeddb1d"
+checksum = "20f6e67bb9a894660bee5542ede9e861cf40fdee159f19899799513004e72ef1"
 dependencies = [
  "hex",
  "indexmap",

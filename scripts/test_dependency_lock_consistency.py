@@ -27,7 +27,7 @@ EXPECTED = {
     "nostr-pubsub-reconcile": "0.1.5",
     "nostr-pubsub-relay": "0.1.17",
     "nostr-pubsub-social-graph": "0.3.5",
-    "nostr-social-graph": "0.2.5",
+    "nostr-social-graph": "0.2.7",
 }
 
 
@@ -162,14 +162,14 @@ class DependencyLockConsistencyTests(unittest.TestCase):
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-fips = "=0\.7\.3"$', "nostr-pubsub-fips must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-reconcile = "=0\.1\.5"$', "nostr-pubsub-reconcile must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-relay = "=0\.1\.17"$', "nostr-pubsub-relay must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^nostr-social-graph = "=0\.2\.5"$', "Direct graph consumer needs the accepted graph release")
+        self.assertRegex(manifest, r'(?m)^nostr-social-graph = "=0\.2\.7"$', "Direct graph consumer needs the accepted graph release")
         # Direct and pubsub/memory consumers share the reviewed revision-aware graph.
         for lock_path in PLATFORM_LOCKS:
             entries = [block for block in lock_path.read_text().split("[[package]]")
                        if re.search(r'(?m)^name = "nostr-social-graph"$', block)
-                       and re.search(r'(?m)^version = "0\.2\.5"$', block)]
+                       and re.search(r'(?m)^version = "0\.2\.7"$', block)]
             self.assertEqual(len(entries), 1)
-            self.assertIn('checksum = "ee3e7350ed6ccd5c0442cf1a8d97a5cbcbd659c1739cd1690473ae1bdaeddb1d"', entries[0])
+            self.assertIn('checksum = "20f6e67bb9a894660bee5542ede9e861cf40fdee159f19899799513004e72ef1"', entries[0])
 
     def test_revision_aware_provider_archives_are_the_accepted_tuple(self):
         checksums = {
