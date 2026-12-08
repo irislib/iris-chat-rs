@@ -33,10 +33,7 @@ internal fun CallVideo(stream: CallVideoStream, modifier: Modifier = Modifier, o
             init(stream.egl, null)
             setMirror(stream.mirror)
             setEnableHardwareScaler(true)
-            setScalingType(
-                if (overlay) RendererCommon.ScalingType.SCALE_ASPECT_FILL
-                else RendererCommon.ScalingType.SCALE_ASPECT_FIT,
-            )
+            setScalingType(callVideoScalingType(overlay))
             setZOrderMediaOverlay(overlay)
         }
     }
@@ -54,3 +51,7 @@ internal fun CallVideo(stream: CallVideoStream, modifier: Modifier = Modifier, o
         }
     }
 }
+
+internal fun callVideoScalingType(overlay: Boolean): RendererCommon.ScalingType =
+    if (overlay) RendererCommon.ScalingType.SCALE_ASPECT_FILL
+    else RendererCommon.ScalingType.SCALE_ASPECT_FIT

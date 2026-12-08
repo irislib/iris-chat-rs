@@ -9,6 +9,7 @@ import android.os.Build
 internal object CallAvc {
     const val MAX_FRAME = 262_144
     const val MIME = "video/avc"
+    const val I_FRAME_INTERVAL_SECONDS = 3
     private val start = byteArrayOf(0, 0, 0, 1)
 
     fun nals(data: ByteArray): List<ByteArray> {
@@ -76,7 +77,7 @@ internal object CallAvc {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SECONDS)
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                     setInteger(MediaFormat.KEY_LEVEL, if (width * height > 1280 * 720) MediaCodecInfo.CodecProfileLevel.AVCLevel4 else MediaCodecInfo.CodecProfileLevel.AVCLevel31)
                     setInteger(MediaFormat.KEY_PRIORITY, 0)

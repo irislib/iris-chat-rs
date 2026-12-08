@@ -99,7 +99,7 @@ internal class CallVideoEncoder(
                 val nowMs = SystemClock.elapsedRealtime()
                 if (lastKeyAtMs == 0L) {
                     lastKeyAtMs = nowMs
-                } else if (nowMs - lastKeyAtMs >= PERIODIC_KEY_INTERVAL_MS) {
+                } else if (shouldRequestPeriodicKey(lastKeyAtMs, nowMs)) {
                     lastKeyAtMs = nowMs
                     codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
                 }
@@ -206,3 +206,6 @@ internal class CallVideoEncoder(
         handler.post { releaseEncoder(); thread.quitSafely() }
     }
 }
+
+internal fun shouldRequestPeriodicKey(lastKeyAtMs: Long, nowMs: Long, intervalMs: Long = 3_000L): Boolean =
+    lastKeyAtMs > 0L && nowMs - lastKeyAtMs >= intervalMs
