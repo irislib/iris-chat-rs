@@ -17,9 +17,18 @@ import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 
 /** Decoded and captured frames share the same native surface renderer. */
-class CallVideoStream internal constructor(internal val egl: EglBase.Context, internal val mirror: Boolean) : VideoSink {
+class CallVideoStream internal constructor(internal val egl: EglBase.Context, mirror: Boolean) : VideoSink {
+    @Volatile private var mirrored = mirror
     private val sinks = CopyOnWriteArrayList<VideoSink>()
-    internal fun add(sink: VideoSink) { sinks.add(sink) }
+    internal val mirror: Boolean get() = mirrored
+    internal fun setMirror(enabled: Boolean) {
+        mirrored = enabled
+        sinks.forEach { sink -> (sink as? SurfaceViewRenderer)?.setMirror(enabled) }
+    }
+    internal fun add(sink: VideoSink) {
+        (sink as? SurfaceViewRenderer)?.setMirror(mirrored)
+        sinks.add(sink)
+    }
     internal fun remove(sink: VideoSink) { sinks.remove(sink) }
     internal fun close() { sinks.clear() }
     override fun onFrame(frame: VideoFrame) { sinks.forEach { it.onFrame(frame) } }
@@ -55,3 +64,5 @@ internal fun CallVideo(stream: CallVideoStream, modifier: Modifier = Modifier, o
 internal fun callVideoScalingType(overlay: Boolean): RendererCommon.ScalingType =
     if (overlay) RendererCommon.ScalingType.SCALE_ASPECT_FILL
     else RendererCommon.ScalingType.SCALE_ASPECT_FIT
+
+internal fun shouldMirrorCamera(isFrontFacing: Boolean): Boolean = isFrontFacing

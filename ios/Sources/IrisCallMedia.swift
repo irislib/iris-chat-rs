@@ -57,6 +57,7 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
     private let connectionChanged: (String, Bool) -> Void
     private let requestKeyFrame: (String) -> Void
     private let failed: (String, String) -> Void
+    var cameraMirrored: ((Bool) -> Void)?
     var screenShareFailed: ((String) -> Void)?
 
     init(send: @escaping (String, UInt8, UInt64, Bool, Data, @escaping () -> Bool) -> Void,
@@ -99,7 +100,9 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
                 guard let self, self.allowed(session.callID, video: false) else { return }
                 self.send(session.callID, 1, timestamp, false, data, allowed)
             }
-            self.camera = IrisCallCamera(queue: self.queue) { [weak self] pixel, timestamp in
+            self.camera = IrisCallCamera(queue: self.queue, onMirrorChanged: { [weak self] mirrored in
+                self?.cameraMirrored?(mirrored)
+            }) { [weak self] pixel, timestamp in
                 self?.encodeVideo(pixel, timestamp: timestamp, callID: session.callID, screen: false)
             }
         }

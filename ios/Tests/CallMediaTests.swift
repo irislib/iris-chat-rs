@@ -268,4 +268,10 @@ final class CallMediaTests: XCTestCase {
         wait(for: [decoded], timeout: 5)
         queue.sync { decoder.stop() }
     }
+
+    func testCameraMirrorsFrontAndUnspecifiedDevicesButNotRear() {
+        XCTAssertTrue(IrisCallCamera.shouldMirror(position: .front))
+        XCTAssertTrue(IrisCallCamera.shouldMirror(position: .unspecified))
+        XCTAssertFalse(IrisCallCamera.shouldMirror(position: .back))
+    }
 }

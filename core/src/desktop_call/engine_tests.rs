@@ -206,3 +206,25 @@ fn mute_camera_off_and_stop_discard_queued_capture() {
     e.shared.emit(0, DesktopCallEvent::Ready);
     assert!(e.poll().is_empty());
 }
+#[test]
+fn local_preview_mirrors_camera_rows_without_flipping_screen_share() {
+    let mut img = image::RgbImage::new(2, 2);
+    img.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+    img.put_pixel(1, 0, image::Rgb([40, 50, 60]));
+    img.put_pixel(0, 1, image::Rgb([70, 80, 90]));
+    img.put_pixel(1, 1, image::Rgb([100, 110, 120]));
+    assert_eq!(
+        local_preview_rgba(&img, true),
+        vec![
+            40, 50, 60, 255, 10, 20, 30, 255, // row 0 flipped horizontally
+            100, 110, 120, 255, 70, 80, 90, 255, // row 1 flipped horizontally
+        ]
+    );
+    assert_eq!(
+        local_preview_rgba(&img, false),
+        vec![
+            10, 20, 30, 255, 40, 50, 60, 255, // row 0 unchanged
+            70, 80, 90, 255, 100, 110, 120, 255, // row 1 unchanged
+        ]
+    );
+}

@@ -43,6 +43,7 @@ final class IrisCallController: NSObject, ObservableObject {
 #endif
     @Published private(set) var presentedCall: CallSnapshot?
     @Published private(set) var startingVideo: Bool?
+    @Published private(set) var localCameraMirrored = true
     private var dismissalTask: Task<Void, Never>?
     private(set) var call: CallSnapshot?
     private let dispatch: (AppAction) -> Void
@@ -124,6 +125,9 @@ final class IrisCallController: NSObject, ObservableObject {
                 }
             }
         )
+        engine.cameraMirrored = { [weak self] mirrored in
+            Task { @MainActor in self?.localCameraMirrored = mirrored }
+        }
 #if os(macOS)
         engine.screenShareFailed = { [weak self] id in
             Task { @MainActor in
@@ -302,6 +306,7 @@ final class IrisCallController: NSObject, ObservableObject {
         // Stop capture immediately; don't wait for a network round trip.
         media.stop()
         mediaCallID = nil
+        localCameraMirrored = true
         localSurface.setCallID(nil)
         remoteSurface.setCallID(nil)
 #if os(iOS)
@@ -398,6 +403,7 @@ final class IrisCallController: NSObject, ObservableObject {
         if snapshot?.callId != endingCallID { endingCallID = nil }
         if previousID != snapshot?.callId || snapshot?.phase == "ended" || snapshot == nil {
             media.stop()
+            localCameraMirrored = true
             localSurface.setCallID(nil)
             remoteSurface.setCallID(nil)
         }

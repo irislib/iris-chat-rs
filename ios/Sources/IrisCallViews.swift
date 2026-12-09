@@ -115,9 +115,9 @@ struct IrisCallScreen: View {
                             Spacer()
                             IrisCallVideoView(surface: controller.localSurface)
                                 .scaleEffect(x: localPreviewMirrored ? -1 : 1, y: 1)
-                                .frame(width: localPreviewMirrored ? 104 : 160, height: localPreviewMirrored ? 138 : 100)
+                                .frame(width: isSharingScreen ? 160 : 104, height: isSharingScreen ? 100 : 138)
                                 .background(.black).clipShape(RoundedRectangle(cornerRadius: 16))
-                                .accessibilityLabel(localPreviewMirrored ? "Your camera" : "Your screen")
+                                .accessibilityLabel(isSharingScreen ? "Your screen" : "Your camera")
                         }
                         Spacer()
                     }
@@ -153,15 +153,19 @@ struct IrisCallScreen: View {
         }
     }
 
-    private var localPreviewMirrored: Bool {
+    private var isSharingScreen: Bool {
 #if os(macOS)
-        return !controller.screenSharing.isSharing
+        return controller.screenSharing.isSharing
 #else
-        return true
+        return false
 #endif
     }
 
-    private var cameraOn: Bool { call.video && localPreviewMirrored }
+    private var localPreviewMirrored: Bool {
+        !isSharingScreen && controller.localCameraMirrored
+    }
+
+    private var cameraOn: Bool { call.video && !isSharingScreen }
 
     @ViewBuilder private var status: some View {
         if call.phase == "incoming" { Text(call.videoCapable ? "Incoming video call" : "Incoming voice call") }

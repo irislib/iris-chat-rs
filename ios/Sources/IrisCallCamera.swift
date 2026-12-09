@@ -6,10 +6,18 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var session: AVCaptureSession?
     private let queue: DispatchQueue
     private let output: (CVPixelBuffer, UInt64) -> Void
+    private let onMirrorChanged: ((Bool) -> Void)?
     private var height = 0
 
-    init(queue: DispatchQueue, output: @escaping (CVPixelBuffer, UInt64) -> Void) {
+    static func shouldMirror(position: AVCaptureDevice.Position) -> Bool {
+        position != .back
+    }
+
+    init(queue: DispatchQueue,
+         onMirrorChanged: ((Bool) -> Void)? = nil,
+         output: @escaping (CVPixelBuffer, UInt64) -> Void) {
         self.queue = queue
+        self.onMirrorChanged = onMirrorChanged
         self.output = output
     }
 
@@ -55,6 +63,7 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         self.height = height
         self.session = session
+        onMirrorChanged?(Self.shouldMirror(position: device.position))
         session.startRunning()
     }
 

@@ -408,10 +408,7 @@ fn run_camera(shared: Arc<Shared>) {
             Ok(None) => {}
             _ => shared.force_key.store(true, Ordering::Release),
         }
-        let rgba = scaled
-            .pixels()
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect();
+        let rgba = local_preview_rgba(&scaled, !s.external_video);
         shared.emit(
             s.generation,
             DesktopCallEvent::Video {
@@ -425,6 +422,24 @@ fn run_camera(shared: Arc<Shared>) {
     if let Some(mut camera) = camera {
         let _ = camera.stop_stream();
     }
+}
+
+fn local_preview_rgba(image: &image::RgbImage, mirror: bool) -> Vec<u8> {
+    let (w, h) = image.dimensions();
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    if mirror {
+        for y in 0..h {
+            for x in (0..w).rev() {
+                let p = image.get_pixel(x, y);
+                rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        }
+    } else {
+        for p in image.pixels() {
+            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+    }
+    rgba
 }
 
 fn capture<T: cpal::SizedSample>(

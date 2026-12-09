@@ -19,4 +19,9 @@ class CallVideoPolicyTest {
         assertEquals(RendererCommon.ScalingType.SCALE_ASPECT_FIT, callVideoScalingType(overlay = false))
         assertEquals(RendererCommon.ScalingType.SCALE_ASPECT_FILL, callVideoScalingType(overlay = true))
     }
+
+    @Test fun mirrorsFrontFacingCameraAndUnmirrorsRearFallback() {
+        assertTrue(shouldMirrorCamera(isFrontFacing = true))
+        assertFalse(shouldMirrorCamera(isFrontFacing = false))
+    }
 }

@@ -66,6 +66,7 @@ internal class CallVideoMedia(
                             else Camera1Enumerator(true)
                         val name = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
                             ?: enumerator.deviceNames.first()
+                        localVideo.setMirror(shouldMirrorCamera(enumerator.isFrontFacing(name)))
                         val capture = checkNotNull(enumerator.createCapturer(name, cameraEvents(ticket)))
                         camera = capture
                         val helper = SurfaceTextureHelper.create("Iris-camera", egl.eglBaseContext).also { textures = it }
