@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.23
+
+- Update `nostr-double-ratchet` to 0.0.182 (single-HMAC dual KDF, zero-allocation NIP-44 MAC prefilters, reduced redundant multi-device sibling and unchanged sender-key fanout) alongside group sender-key repair throttling and snapshot bounds.
+
 ## 0.3.19
 
 - Forward a newly received group sender key to linked devices in one private delivery. The receiving device previously also sent the full membership roster on each new key. Membership changes still propagate to linked devices, and key replay adds no deliveries.

@@ -642,7 +642,7 @@ fn unchanged_repair_feedback_backs_off_steeply_and_wakes_on_newer_ciphertext() {
 
 #[test]
 fn frontier_probe_leaves_budget_for_resumable_history_with_many_epochs() {
-    let (mut engine, _, _) = queued_group_history(1);
+    let (mut engine, _, sender_device) = queued_group_history(1);
     let mut snapshot = engine.group_manager.snapshot();
     for id in 2_u32..=257 {
         let mut chain_key = [55; 32];
@@ -653,12 +653,46 @@ fn frontier_probe_leaves_budget_for_resumable_history_with_many_epochs() {
     }
     snapshot.sender_keys[0].latest_key_id = Some(257);
     engine.group_manager = GroupEventManager::from_snapshot(snapshot).unwrap();
-    let result = engine.retry_pending_protocol(NdrUnixSeconds(30)).unwrap();
+    // Put an out-of-order message at iteration 1 of latest_key_id (257): all 255
+    // frontier probes at iteration 0 miss, leaving 1 trial to create the resumable
+    // history cursor (newest-key-first as of nostr-double-ratchet 0.0.182), which
+    // then delivers on the very next turn without re-running frontier probes.
+    let mut latest_chain = [55; 32];
+    latest_chain[..4].copy_from_slice(&257_u32.to_le_bytes());
+    let mut encryptor = nostr_double_ratchet::SenderKeyState::new(257, latest_chain, 0);
+    let plaintext = JsonGroupPayloadCodecV1
+        .encode_sender_key_plaintext(
+            nostr_double_ratchet::GroupPayloadEncodeContext {
+                local_device_pubkey: ndr_device(sender_device.public_key()),
+                created_at: NdrUnixSeconds(20),
+            },
+            &nostr_double_ratchet::GroupSenderKeyPlaintext {
+                group_id: "queued-group".into(),
+                revision: 1,
+                body: b"history-latest-iter1".to_vec(),
+            },
+        )
+        .unwrap();
+    let _ = encryptor.encrypt_to_bytes(&plaintext).unwrap();
+    let (message_number, ciphertext) = encryptor.encrypt_to_bytes(&plaintext).unwrap();
+    engine.pending_group_sender_key_messages[0].key_id = 257;
+    engine.pending_group_sender_key_messages[0].message_number = message_number;
+    engine.pending_group_sender_key_messages[0].ciphertext = ciphertext;
+
+    let first = engine.retry_pending_protocol(NdrUnixSeconds(30)).unwrap();
+    assert!(first.group_result.events.is_empty());
+    assert!(
+        engine.group_sender_key_retry.borrow().active.is_some(),
+        "Optional frontier probes must not starve creating a resumable history cursor"
+    );
+    assert!(engine.group_retry_pacing.borrow().key_trials <= 256);
+
+    let second = engine.retry_pending_protocol(NdrUnixSeconds(31)).unwrap();
     assert_eq!(
-        result.group_result.events.len(),
+        second.group_result.events.len(),
         1,
-        "Optional frontier probes must not starve the ordinary history search"
+        "Resumed history cursor must deliver without restarting frontier probes"
     );
     assert!(engine.pending_group_sender_key_messages.is_empty());
-    assert!(engine.group_retry_pacing.borrow().key_trials <= 256);
+    assert!(engine.group_retry_pacing.borrow().key_trials <= 258);
 }
