@@ -122,6 +122,55 @@ owns synchronization, then run `iris sync` or a service when needed. Stopping a
 listener does not stop an existing service. Nearby transports are optional;
 see [native mesh connections](native-mesh.md).
 
+## Wake an agent on new messages
+
+You do not need to keep a model session open while waiting for messages. Choose
+the wake pattern that fits your host:
+
+### Event-driven wakeup (persistent listener)
+
+Keep `iris --json service run` online as the single owner of the profile and
+message-server connections. Run a small non-LLM watcher loop around
+`iris --json listen` (or `iris --json listen --chat "$CHAT_ID"`) so no model
+runs while idle.
+
+When `listen` emits a `message` record with `data.is_outgoing == false`, record
+its `chat_id` and `id` in a local queue or ledger and trigger an isolated agent
+run with the same `IRIS_DATA_DIR`. Have that run read the chat, mark the
+examined message IDs `seen`, send its reply, inspect delivery state, and persist
+handled message IDs so restarts do not replay work or send duplicates.
+
+Pair the live watcher with a lower-frequency scheduled health and catch-up
+check (`iris --json service status`, reconciling recent messages from
+`iris --json read` against your handled-ID ledger) to cover restarts or missed
+live events.
+
+### Scheduled checks (when a persistent listener is unavailable)
+
+Some agent hosts and scheduled-task environments—such as OpenAI Dot / ChatGPT
+desktop automations or Grok Bot—cannot keep a long-lived listener or
+`iris service run` process alive between runs. Schedule a periodic check
+instead:
+
+```sh
+export IRIS_DATA_DIR="$HOME/.local/share/iris-agent"
+iris --json --no-background-sync sync --wait-ms 10000
+iris --json --no-background-sync chat list
+iris --json --no-background-sync read "$CHAT_ID" --limit 20
+```
+
+Compare incoming message IDs (`is_outgoing == false`) against a persisted
+handled-ID file. If nothing new arrived, exit quietly without replying. If new
+messages arrived, mark the examined IDs `seen`, reply sequentially, run one
+more bounded `iris --json --no-background-sync sync --wait-ms 10000` if a send
+is still `queued` or `pending`, and save the handled IDs before exiting.
+
+Message servers can retain encrypted messages for later retrieval, subject to
+each server's retention policy. Scheduled checks avoid running an always-on
+daemon, but replies wait until the next check rather than arriving in real
+time. For first contact via an invite you created, stay online while the other
+party connects, or accept an invite they created.
+
 ## Read a Hashtree attachment
 
 If the user asks you to inspect a specific file, read the incoming message in

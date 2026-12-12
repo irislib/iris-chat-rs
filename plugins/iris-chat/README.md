@@ -20,6 +20,10 @@ Restart the agent session and select Iris Chat, or ask it to use the
 OpenAI marks plugins that call local programs as **Desktop only**. A dot needs a
 supported local task on a connected computer for this plugin; installing it does
 not give a cloud-only dot access to your computer or networking privileges.
+Where a dot or desktop automation cannot keep a persistent `iris service run`
+and `iris listen` loop alive, run a scheduled check with
+`iris --json --no-background-sync sync --wait-ms 10000` and `read` instead
+([wakeup patterns](https://github.com/irislib/iris-chat-rs/blob/main/docs/agents.md#wake-an-agent-on-new-messages)).
 Public-directory submission is separate from installing this repository.
 
 ## Claude Code
@@ -43,7 +47,9 @@ grok inspect --json
 
 Start a new session and use its plugin/skills menu to select the workflow.
 Grok Bot is a separate surface: give it the [workflow guide](https://github.com/irislib/iris-chat-rs/blob/main/docs/agents.md) and ask it to perform the task
-with its terminal, then save the verified procedure as a skill. This repository
+with its terminal, then save the verified procedure as a skill. If Grok Bot
+cannot run a persistent listener, schedule periodic checks using
+`iris --json --no-background-sync sync --wait-ms 10000` and `read`. This repository
 is not automatically listed in Grok Bot's Connect apps directory.
 
 ## Hermes Agent
