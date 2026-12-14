@@ -266,6 +266,9 @@ fn main() {
             "available" => {
                 assert!(stripe_auto.is_visible());
                 assert!(stripe_primary.is_visible());
+                assert!(stripe_primary.is_sensitive());
+                assert!(settings_primary.is_visible());
+                assert!(settings_primary.is_sensitive());
                 assert_eq!(
                     stripe_primary.label().as_deref(),
                     view.action_label.as_deref()
@@ -280,6 +283,7 @@ fn main() {
                 assert!(stripe_spinner.is_visible());
                 assert!(!stripe_progress.is_visible());
                 assert!(!stripe_primary.is_visible());
+                assert!(!settings_primary.is_visible());
                 assert!(!settings_check.is_sensitive());
             }
             "downloading" => {
@@ -298,6 +302,8 @@ fn main() {
             }
             "downloaded" => {
                 assert_eq!(view.step, DesktopUpdateStep::Downloaded);
+                assert!(stripe_primary.is_visible() && stripe_primary.is_sensitive());
+                assert!(settings_primary.is_visible() && settings_primary.is_sensitive());
                 assert_eq!(stripe_primary.label().as_deref(), Some("Show download"));
                 assert_eq!(settings_primary.label().as_deref(), Some("Show download"));
                 assert!(!stripe_auto.is_visible());
@@ -309,6 +315,10 @@ fn main() {
                 assert!(!stripe_secondary.is_visible());
             }
             "failed" => {
+                assert!(stripe_primary.is_visible() && stripe_primary.is_sensitive());
+                assert!(settings_primary.is_visible() && settings_primary.is_sensitive());
+                assert!(stripe_secondary.is_visible() && stripe_secondary.is_sensitive());
+                assert!(settings_secondary.is_visible() && settings_secondary.is_sensitive());
                 assert_eq!(stripe_primary.label().as_deref(), Some("Retry"));
                 assert_eq!(settings_primary.label().as_deref(), Some("Retry"));
                 assert_eq!(stripe_secondary.label().as_deref(), Some("Download page"));

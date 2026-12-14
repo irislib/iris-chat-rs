@@ -101,8 +101,8 @@ struct ReleaseAsset {
 
 struct SelectedManifestAsset {
     manifest: ReleaseManifest,
-    asset: ReleaseAsset,
-    asset_url: String,
+    asset: Option<ReleaseAsset>,
+    asset_url: Option<String>,
     update_available: bool,
 }
 
@@ -239,33 +239,40 @@ async fn run_secure_update_async(
         .await
         .context("failed to resolve signed release")?
     };
-    let asset = preferred_secure_app_asset(&check.manifest).ok_or_else(|| {
-        anyhow!(
-            "release {} has no app update for {}",
-            display_manifest_tag(&check.manifest),
-            current_target()
-        )
-    })?;
-    check.asset = Some(asset.clone());
-    *VERIFIED_APP_UPDATE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| anyhow!("update selection lock poisoned"))? =
-        Some((reference, updater.resolver().clone(), check.clone()));
+    let asset = preferred_secure_app_asset(&check.manifest);
     let tag = display_manifest_tag(&check.manifest);
     let available = version_is_newer(&tag, current_version());
 
     match operation {
-        UpdateOperation::Check => Ok(update_result(
-            available,
-            &tag,
-            &asset.name,
-            SECURE_SOURCE_NAME,
-            true,
-            None,
-            None,
-        )),
+        UpdateOperation::Check => {
+            *VERIFIED_APP_UPDATE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .map_err(|_| anyhow!("update selection lock poisoned"))? =
+                asset.as_ref().map(|asset| {
+                    check.asset = Some(asset.clone());
+                    (reference, updater.resolver().clone(), check.clone())
+                });
+            Ok(update_result(
+                available,
+                &tag,
+                asset.as_ref().map_or("", |asset| asset.name.as_str()),
+                SECURE_SOURCE_NAME,
+                true,
+                None,
+                None,
+            ))
+        }
         UpdateOperation::Download { download_dir } => {
+            let asset = asset.ok_or_else(|| {
+                anyhow!("release {} has no app update for {}", tag, current_target())
+            })?;
+            check.asset = Some(asset.clone());
+            *VERIFIED_APP_UPDATE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .map_err(|_| anyhow!("update selection lock poisoned"))? =
+                Some((reference, updater.resolver().clone(), check.clone()));
             let temp_dir = create_temp_dir("iris-update")?;
             let destination =
                 selected_download_path(download_dir.as_deref(), &asset.name, &temp_dir)?;
@@ -304,24 +311,34 @@ fn run_manifest_update(
         UpdateOperation::Check => Ok(update_result(
             selection.update_available,
             &selection.manifest.tag,
-            &selection.asset.name,
+            selection
+                .asset
+                .as_ref()
+                .map_or("", |asset| asset.name.as_str()),
             MANIFEST_SOURCE_NAME,
             false,
-            Some(&selection.asset_url),
+            selection.asset_url.as_deref(),
             None,
         )),
         UpdateOperation::Download { download_dir } => {
+            let (Some(asset), Some(asset_url)) = (&selection.asset, &selection.asset_url) else {
+                return Err(anyhow!(
+                    "release {} has no app update for {}",
+                    selection.manifest.tag,
+                    current_target()
+                ));
+            };
             let temp_dir = create_temp_dir("iris-update")?;
             let destination =
-                selected_download_path(download_dir.as_deref(), &selection.asset.name, &temp_dir)?;
-            download_asset(&selection.asset_url, &destination, on_event)?;
+                selected_download_path(download_dir.as_deref(), &asset.name, &temp_dir)?;
+            download_asset(asset_url, &destination, on_event)?;
             Ok(update_result(
                 selection.update_available,
                 &selection.manifest.tag,
-                &selection.asset.name,
+                &asset.name,
                 MANIFEST_SOURCE_NAME,
                 false,
-                Some(&selection.asset_url),
+                Some(asset_url),
                 Some(&destination),
             ))
         }
@@ -354,14 +371,10 @@ fn update_result(
 
 fn manifest_selection(manifest_url: &str) -> Result<SelectedManifestAsset> {
     let manifest = fetch_manifest(manifest_url)?;
-    let asset = preferred_app_asset(&manifest.assets).ok_or_else(|| {
-        anyhow!(
-            "release {} has no app update for {}",
-            manifest.tag,
-            current_target()
-        )
-    })?;
-    let asset_url = manifest_asset_url(manifest_url, &asset.path);
+    let asset = preferred_app_asset(&manifest.assets);
+    let asset_url = asset
+        .as_ref()
+        .map(|asset| manifest_asset_url(manifest_url, &asset.path));
     let update_available = version_is_newer(&manifest.tag, current_version());
     Ok(SelectedManifestAsset {
         manifest,

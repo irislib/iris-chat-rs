@@ -595,6 +595,227 @@ fn failed_check_says_so_and_retry_checks_again() {
     assert_eq!(restarted.last_checked_secs, found.last_checked_secs);
 }
 
+#[test]
+fn missing_platform_asset_reports_no_app_for_computer_with_download_page() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let manifest = serde_json::json!({
+        "tag": TAG,
+        "assets": [{ "name": "iris-chat-v2099.1.1-other-arch.bin", "path": "other.bin" }],
+    });
+    fs::write(fixture.release.join("release.json"), manifest.to_string()).unwrap();
+
+    let (updater, views) = new_updater(fixture.config("2026.11.1", 0));
+    updater.check(true, false);
+    let failed = views.wait_for_step(0, DesktopUpdateStep::Failed);
+    assert_eq!(
+        failed.status,
+        format!("Update {TAG} has no app for this computer")
+    );
+    assert!(failed.action_label.is_none());
+    assert_eq!(
+        failed.secondary_action_label.as_deref(),
+        Some("Download page")
+    );
+    assert!(failed.show_banner && !failed.busy);
+}
+
+#[test]
+fn background_auto_check_does_not_block_manual_check_or_update_actions() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let manifest_body = fs::read_to_string(fixture.release.join("release.json")).unwrap();
+
+    // Serve each /release.json request concurrently with its own release gate so
+    // an active download can hit the server while an earlier auto-check is still blocked.
+    let spawn_gated_manifest_server = |responses: Vec<String>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/release.json", listener.local_addr().unwrap());
+        let (arrived_tx, arrived_rx) = mpsc::channel::<usize>();
+        let mut release_txs = Vec::with_capacity(responses.len());
+        let mut release_rxs = Vec::with_capacity(responses.len());
+        for _ in 0..responses.len() {
+            let (tx, rx) = mpsc::channel::<()>();
+            release_txs.push(tx);
+            release_rxs.push(rx);
+        }
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for (index, (body, release_rx)) in responses
+                .into_iter()
+                .zip(release_rxs.into_iter())
+                .enumerate()
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let arrived_tx = arrived_tx.clone();
+                workers.push(thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = arrived_tx.send(index);
+                    let _ = release_rx.recv();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        (url, arrived_rx, release_txs, handle)
+    };
+
+    // 1. Clicking "Check for updates" while a silent startup auto-check is in flight
+    // promotes it to Checking immediately and finishes when the single check completes.
+    let (url, arrived, release, server) = spawn_gated_manifest_server(vec![manifest_body.clone()]);
+    let mut config = fixture.config("2026.11.1", 0);
+    config.state_dir = fixture.root.join("state-1");
+    config.manifest_url = Some(url);
+    let (updater, views) = new_updater(config);
+    updater.check(false, false);
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    assert_eq!(updater.view().step, DesktopUpdateStep::Idle);
+
+    updater.check(true, false);
+    let checking = views.wait_for_step(0, DesktopUpdateStep::Checking);
+    assert!(checking.busy);
+
+    release[0].send(()).unwrap();
+    let found = views.wait_for_step(0, DesktopUpdateStep::Available);
+    assert_eq!(found.status, format!("Update {TAG} available"));
+    server.join().unwrap();
+
+    // 2. Clicking "Show download" on Linux while a silent auto-check is in flight reveals immediately.
+    let deb = fixture.root.join("downloads/iris-chat-linux.deb");
+    fs::create_dir_all(deb.parent().unwrap()).unwrap();
+    fs::write(&deb, b"!<arch>\npackage").unwrap();
+    let state_dir_2 = fixture.root.join("state-2");
+    let store_2 = UpdateStore::new(state_dir_2.clone());
+    store_2.save_download(&SavedDownload {
+        version: TAG.into(),
+        path: deb.display().to_string(),
+    });
+    let (url, arrived, release, server) = spawn_gated_manifest_server(vec![manifest_body.clone()]);
+    let (open_tx, open_rx) = mpsc::channel::<OpenRequest>();
+    let mut config = fixture.config("2026.11.1", 0);
+    config.state_dir = state_dir_2;
+    config.manifest_url = Some(url);
+    config.platform = DesktopPlatform::Linux;
+    config.open_handler = Some(Arc::new(move |req| {
+        let _ = open_tx.send(req);
+        Ok(())
+    }));
+    let (updater, views) = new_updater(config);
+    assert_eq!(updater.view().step, DesktopUpdateStep::Downloaded);
+    updater.check(false, false);
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+
+    updater.perform_action();
+    assert_eq!(
+        open_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        OpenRequest::Reveal(deb)
+    );
+    release[0].send(()).unwrap();
+    views.wait_for_step(0, DesktopUpdateStep::Downloaded);
+    server.join().unwrap();
+
+    // 3. Clicking "Download page" (secondary action) while a silent auto-check is in flight works immediately.
+    let state_dir_3 = fixture.root.join("state-3");
+    let store_3 = UpdateStore::new(state_dir_3.clone());
+    store_3.save_status(&SavedStatus {
+        checked_at: unix_timestamp(),
+        outcome: CheckOutcome::CheckFailed,
+        version: None,
+    });
+    let (url, arrived, release, server) = spawn_gated_manifest_server(vec![manifest_body]);
+    let (open_tx, open_rx) = mpsc::channel::<OpenRequest>();
+    let mut config = fixture.config("2026.11.1", 0);
+    config.state_dir = state_dir_3;
+    config.manifest_url = Some(url);
+    config.platform = DesktopPlatform::Linux;
+    config.open_handler = Some(Arc::new(move |req| {
+        let _ = open_tx.send(req);
+        Ok(())
+    }));
+    let (updater, views) = new_updater(config);
+    assert_eq!(updater.view().step, DesktopUpdateStep::Failed);
+    updater.check(false, false);
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+
+    updater.perform_secondary_action();
+    assert_eq!(
+        open_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        OpenRequest::Url(RELEASES_URL.to_string())
+    );
+    release[0].send(()).unwrap();
+    views.wait_for_step(0, DesktopUpdateStep::Available);
+    server.join().unwrap();
+
+    // 4. Clicking "Download update" while a silent auto-check is in flight starts Fetching immediately
+    // and ignores the stale auto-check when it finishes with UpToDate.
+    let state_dir_4 = fixture.root.join("state-4");
+    let store_4 = UpdateStore::new(state_dir_4.clone());
+    store_4.save_status(&SavedStatus {
+        checked_at: unix_timestamp(),
+        outcome: CheckOutcome::Available,
+        version: Some(TAG.into()),
+    });
+    let stale_up_to_date = serde_json::json!({
+        "tag": "v2026.11.1",
+        "assets": [],
+    })
+    .to_string();
+    let missing_asset_manifest = serde_json::json!({
+        "tag": TAG,
+        "assets": [],
+    })
+    .to_string();
+    let (url, arrived, release, server) =
+        spawn_gated_manifest_server(vec![stale_up_to_date, missing_asset_manifest]);
+    let mut config = fixture.config("2026.11.1", 0);
+    config.state_dir = state_dir_4;
+    config.manifest_url = Some(url);
+    config.platform = DesktopPlatform::Linux;
+    let (updater, views) = new_updater(config);
+    assert_eq!(updater.view().step, DesktopUpdateStep::Available);
+    assert_eq!(
+        updater.view().action_label.as_deref(),
+        Some("Download update")
+    );
+
+    // Silent auto-check starts and blocks on request 0.
+    updater.check(false, false);
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+
+    // User clicks "Download update" while auto-check is still blocked.
+    updater.perform_action();
+    let fetching = views.wait_for_step(0, DesktopUpdateStep::Fetching);
+    assert!(fetching.busy);
+    // Request 1 is the download's manifest fetch.
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+    // Release stale auto-check first (request 0 -> UpToDate), then let download finish (request 1).
+    release[0].send(()).unwrap();
+    release[1].send(()).unwrap();
+    server.join().unwrap();
+
+    let failed = views.wait_for_step(0, DesktopUpdateStep::Failed);
+    assert_eq!(failed.step, DesktopUpdateStep::Failed);
+    assert!(
+        !views.steps_since(0).contains(&DesktopUpdateStep::UpToDate),
+        "stale background check must not overwrite an active install"
+    );
+}
+
 fn updater_with_views(config: UpdaterConfig) -> (Arc<Updater>, DesktopUpdateView) {
     let (updater, _) = new_updater(config);
     let view = updater.view();

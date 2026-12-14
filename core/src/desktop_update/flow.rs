@@ -91,6 +91,20 @@ impl UpdaterConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activity {
+    Idle,
+    AutoCheck { install_when_found: bool },
+    ManualCheck { install_when_found: bool },
+    Installing,
+}
+
+impl Activity {
+    fn is_foreground_busy(self) -> bool {
+        matches!(self, Self::ManualCheck { .. } | Self::Installing)
+    }
+}
+
 struct State {
     stage: DesktopUpdateStage,
     /// The newest verified update that this app can install.
@@ -99,7 +113,7 @@ struct State {
     download_path: Option<PathBuf>,
     last_checked_secs: Option<u64>,
     diagnostic: Option<String>,
-    busy: bool,
+    activity: Activity,
     attempt: u64,
 }
 
@@ -279,7 +293,7 @@ impl Updater {
         {
             let mut state = self.lock();
             state.stage = stage;
-            state.busy = false;
+            state.activity = Activity::Idle;
             if diagnostic.is_some() {
                 state.diagnostic = diagnostic;
             }
@@ -314,95 +328,151 @@ impl Updater {
     }
 
     pub(crate) fn check(self: &Arc<Self>, manual: bool, install_when_found: bool) {
-        {
+        let attempt = {
             let mut state = self.lock();
-            if state.busy {
-                return;
+            match state.activity {
+                Activity::Installing => return,
+                Activity::ManualCheck {
+                    install_when_found: existing,
+                } => {
+                    state.activity = Activity::ManualCheck {
+                        install_when_found: existing || install_when_found,
+                    };
+                    return;
+                }
+                Activity::AutoCheck {
+                    install_when_found: existing,
+                } => {
+                    let next_install = existing || install_when_found;
+                    if manual {
+                        state.activity = Activity::ManualCheck {
+                            install_when_found: next_install,
+                        };
+                        state.stage = DesktopUpdateStage::Checking;
+                        drop(state);
+                        self.emit();
+                    } else {
+                        state.activity = Activity::AutoCheck {
+                            install_when_found: next_install,
+                        };
+                    }
+                    return;
+                }
+                Activity::Idle => {
+                    state.attempt = state.attempt.wrapping_add(1);
+                    state.activity = if manual {
+                        Activity::ManualCheck { install_when_found }
+                    } else {
+                        Activity::AutoCheck { install_when_found }
+                    };
+                    if manual {
+                        state.stage = DesktopUpdateStage::Checking;
+                    }
+                    state.attempt
+                }
             }
-            state.busy = true;
-            if manual {
-                state.stage = DesktopUpdateStage::Checking;
-            }
-        }
+        };
         if manual {
             self.emit();
         }
         let this = Arc::clone(self);
         let spawned = thread::Builder::new()
             .name("iris-update-check".into())
-            .spawn(move || this.run_check(manual, install_when_found));
+            .spawn(move || this.run_check(attempt));
         if let Err(error) = spawned {
-            self.fail(None, DesktopUpdateFailure::CheckFailed, error.to_string());
+            let should_fail = {
+                let state = self.lock();
+                state.attempt == attempt
+            };
+            if should_fail {
+                self.fail(None, DesktopUpdateFailure::CheckFailed, error.to_string());
+            }
         }
     }
 
-    fn run_check(self: Arc<Self>, manual: bool, install_when_found: bool) {
+    fn run_check(self: Arc<Self>, attempt: u64) {
         let run = self.update_run(None);
         let outcome = run_with_limit(
             "iris-update-check-net",
             self.config.check_timeout,
             move || run_app_update(UpdateOperation::Check, UpdateSource::Auto, &run),
         );
-        let known = self.lock().available.clone();
+        let downloaded_same = match &outcome {
+            Waited::Done(Ok(result))
+                if result.ok
+                    && !self.unverified(result)
+                    && version_is_newer(&result.tag, &self.config.current_version)
+                    && !result.asset.is_empty() =>
+            {
+                self.store
+                    .load_download()
+                    .filter(|saved| saved.version == result.tag)
+                    .map(|saved| PathBuf::from(saved.path))
+                    .filter(|path| path.is_file())
+            }
+            _ => None,
+        };
         let checked_at = unix_timestamp();
-        let (stage, outcome, diagnostic) = match outcome {
-            Waited::TimedOut => (
-                failed(known, DesktopUpdateFailure::CheckTimedOut),
-                CheckOutcome::CheckFailed,
-                Some("update check timed out".to_string()),
-            ),
-            Waited::Done(Err(error)) => (
-                failed(known, DesktopUpdateFailure::CheckFailed),
-                CheckOutcome::CheckFailed,
-                Some(format!("{error:#}")),
-            ),
-            Waited::Done(Ok(result)) if !result.ok => (
-                failed(known, DesktopUpdateFailure::CheckFailed),
-                CheckOutcome::CheckFailed,
-                result.error.clone(),
-            ),
-            Waited::Done(Ok(result)) if self.unverified(&result) => (
-                failed(None, DesktopUpdateFailure::NotVerified),
-                CheckOutcome::CheckFailed,
-                Some(format!(
-                    "update came from {} without a signature",
-                    result.source
-                )),
-            ),
-            Waited::Done(Ok(result)) => {
-                let newer = version_is_newer(&result.tag, &self.config.current_version);
-                if !newer {
-                    self.store.clear_download();
-                    let mut state = self.lock();
-                    state.available = None;
-                    state.download_path = None;
-                    let stage = match &state.stage {
-                        DesktopUpdateStage::Updated { version } if !manual => {
-                            DesktopUpdateStage::Updated {
-                                version: version.clone(),
+        let (should_install, clear_download, status_to_save) = {
+            let mut state = self.lock();
+            if state.attempt != attempt {
+                return;
+            }
+            let (manual, install_when_found) = match state.activity {
+                Activity::ManualCheck { install_when_found } => (true, install_when_found),
+                Activity::AutoCheck { install_when_found } => (false, install_when_found),
+                Activity::Idle | Activity::Installing => return,
+            };
+            let known = state.available.clone();
+            let mut clear_download = false;
+            let (stage, check_outcome, diagnostic) = match outcome {
+                Waited::TimedOut => (
+                    failed(known, DesktopUpdateFailure::CheckTimedOut),
+                    CheckOutcome::CheckFailed,
+                    Some("update check timed out".to_string()),
+                ),
+                Waited::Done(Err(error)) => (
+                    failed(known, DesktopUpdateFailure::CheckFailed),
+                    CheckOutcome::CheckFailed,
+                    Some(format!("{error:#}")),
+                ),
+                Waited::Done(Ok(result)) if !result.ok => (
+                    failed(known, DesktopUpdateFailure::CheckFailed),
+                    CheckOutcome::CheckFailed,
+                    result.error.clone(),
+                ),
+                Waited::Done(Ok(result)) if self.unverified(&result) => (
+                    failed(None, DesktopUpdateFailure::NotVerified),
+                    CheckOutcome::CheckFailed,
+                    Some(format!(
+                        "update came from {} without a signature",
+                        result.source
+                    )),
+                ),
+                Waited::Done(Ok(result)) => {
+                    let newer = version_is_newer(&result.tag, &self.config.current_version);
+                    if !newer {
+                        clear_download = true;
+                        state.available = None;
+                        state.download_path = None;
+                        let stage = match &state.stage {
+                            DesktopUpdateStage::Updated { version } if !manual => {
+                                DesktopUpdateStage::Updated {
+                                    version: version.clone(),
+                                }
                             }
-                        }
-                        _ => DesktopUpdateStage::UpToDate { updated_to: None },
-                    };
-                    (stage, CheckOutcome::UpToDate, None)
-                } else if result.asset.is_empty() {
-                    let mut state = self.lock();
-                    state.available = None;
-                    state.download_path = None;
-                    (
-                        failed(Some(result.tag), DesktopUpdateFailure::NoAppForComputer),
-                        CheckOutcome::CheckFailed,
-                        None,
-                    )
-                } else {
-                    let downloaded_same = self
-                        .store
-                        .load_download()
-                        .filter(|saved| saved.version == result.tag)
-                        .map(|saved| PathBuf::from(saved.path))
-                        .filter(|path| path.is_file());
-                    if let Some(path) = downloaded_same {
-                        let mut state = self.lock();
+                            _ => DesktopUpdateStage::UpToDate { updated_to: None },
+                        };
+                        (stage, CheckOutcome::UpToDate, None)
+                    } else if result.asset.is_empty() {
+                        state.available = None;
+                        state.download_path = None;
+                        (
+                            failed(Some(result.tag), DesktopUpdateFailure::NoAppForComputer),
+                            CheckOutcome::CheckFailed,
+                            None,
+                        )
+                    } else if let Some(path) = downloaded_same {
                         state.available = Some(result.tag.clone());
                         state.download_path = Some(path);
                         (
@@ -413,8 +483,7 @@ impl Updater {
                             None,
                         )
                     } else {
-                        self.store.clear_download();
-                        let mut state = self.lock();
+                        clear_download = true;
                         state.available = Some(result.tag.clone());
                         state.download_path = None;
                         (
@@ -426,18 +495,27 @@ impl Updater {
                         )
                     }
                 }
+            };
+            let found = matches!(stage, DesktopUpdateStage::Available { .. });
+            let status_to_save = SavedStatus {
+                checked_at,
+                outcome: check_outcome,
+                version: state.available.clone(),
+            };
+            state.last_checked_secs = Some(checked_at);
+            state.stage = stage;
+            state.activity = Activity::Idle;
+            if diagnostic.is_some() {
+                state.diagnostic = diagnostic;
             }
+            (found && install_when_found, clear_download, status_to_save)
         };
-        let version = self.lock().available.clone();
-        self.store.save_status(&SavedStatus {
-            checked_at,
-            outcome,
-            version,
-        });
-        let found = matches!(stage, DesktopUpdateStage::Available { .. });
-        self.lock().last_checked_secs = Some(checked_at);
-        self.settle(stage, diagnostic);
-        if found && install_when_found {
+        if clear_download {
+            self.store.clear_download();
+        }
+        self.store.save_status(&status_to_save);
+        self.emit();
+        if should_install {
             self.install();
         }
     }
@@ -448,10 +526,10 @@ impl Updater {
             let Some(version) = state.available.clone() else {
                 return;
             };
-            if state.busy {
+            if state.activity.is_foreground_busy() {
                 return;
             }
-            state.busy = true;
+            state.activity = Activity::Installing;
             state.attempt = state.attempt.wrapping_add(1);
             state.download_path = None;
             state.stage = DesktopUpdateStage::Fetching {
@@ -594,7 +672,7 @@ impl Updater {
                             failure: DesktopUpdateFailure::DidNotClose,
                             context: None,
                         };
-                        state.busy = false;
+                        state.activity = Activity::Idle;
                         state.diagnostic = Some(cause);
                         true
                     } else {
@@ -718,7 +796,7 @@ impl Updater {
         }
         let action = {
             let state = self.lock();
-            if state.busy {
+            if state.activity.is_foreground_busy() {
                 Action::None
             } else if let DesktopUpdateStage::Downloaded { version } = &state.stage {
                 Action::ShowDownload {
@@ -755,7 +833,7 @@ impl Updater {
     pub(crate) fn perform_secondary_action(self: &Arc<Self>) {
         let (version, request) = {
             let state = self.lock();
-            if state.busy {
+            if state.activity.is_foreground_busy() {
                 return;
             }
             let DesktopUpdateStage::Failed {
@@ -794,12 +872,14 @@ impl Updater {
                 if let Err(error) = result {
                     let should_emit = {
                         let mut state = this.lock();
-                        if !state.busy {
+                        if !state.activity.is_foreground_busy() {
                             let cause = format!("{error:#}");
                             crate::perflog!(
                                 "desktop_update.failed failure={:?} detail={cause}",
                                 DesktopUpdateFailure::ShowFailed
                             );
+                            state.attempt = state.attempt.wrapping_add(1);
+                            state.activity = Activity::Idle;
                             state.stage = DesktopUpdateStage::Failed {
                                 version: thread_version,
                                 failure: DesktopUpdateFailure::ShowFailed,
@@ -884,7 +964,7 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
         download_path: None,
         last_checked_secs: None,
         diagnostic: None,
-        busy: false,
+        activity: Activity::Idle,
         attempt: 0,
     };
     if let Some(saved) = store.load_status() {
