@@ -89,3 +89,102 @@ fn fips_lan_can_start_before_any_remote_peer_is_known() {
     assert!(config.peers.is_empty());
     assert!(config.nearby_ip_enabled);
 }
+
+#[test]
+fn relay_free_non_nearby_webrtc_caps_connections_and_disables_nostr_and_stun() {
+    let mut config = fips_client_config();
+    let publish_adverts =
+        configure_fips_webrtc_and_nostr(&mut config, true, &[], false, "iris-chat-device-sync");
+
+    assert!(!publish_adverts);
+    assert!(!config.node.discovery.nostr.enabled);
+    assert!(!config.node.discovery.nostr.advertise);
+    assert!(config.node.discovery.nostr.advert_relays.is_empty());
+    assert!(config.node.discovery.nostr.stun_servers.is_empty());
+    let TransportInstances::Single(webrtc) = &config.transports.webrtc else {
+        panic!("expected one WebRTC transport");
+    };
+    assert_eq!(webrtc.max_connections, Some(FIPS_WEBRTC_MAX_CONNECTIONS));
+    assert_eq!(webrtc.max_connections(), 8);
+    assert_eq!(webrtc.advertise_on_nostr, Some(false));
+    assert_eq!(webrtc.auto_connect, Some(true));
+    assert_eq!(webrtc.accept_connections, Some(true));
+    assert_eq!(webrtc.stun_servers, Some(Vec::new()));
+    assert!(webrtc
+        .stun_servers(&config.node.discovery.nostr.stun_servers)
+        .is_empty());
+    config
+        .validate()
+        .expect("relay-free WebRTC config validates");
+}
+
+#[test]
+fn relay_or_nearby_webrtc_caps_connections_and_enables_external_nostr_discovery() {
+    let relays = vec!["wss://relay.example".to_string()];
+    let mut with_relays = fips_client_config();
+    let publish_with_relays = configure_fips_webrtc_and_nostr(
+        &mut with_relays,
+        true,
+        &relays,
+        false,
+        "iris-chat-device-sync",
+    );
+
+    assert!(publish_with_relays);
+    assert!(with_relays.node.discovery.nostr.enabled);
+    assert!(with_relays.node.discovery.nostr.advertise);
+    assert_eq!(
+        with_relays.node.discovery.nostr.peerfinding_source,
+        NostrPeerfindingSource::External
+    );
+    assert_eq!(
+        with_relays.node.discovery.nostr.policy,
+        NostrDiscoveryPolicy::ConfiguredOnly
+    );
+    assert_eq!(with_relays.node.discovery.nostr.advert_relays, relays);
+    assert!(!with_relays.node.discovery.nostr.stun_servers.is_empty());
+    let TransportInstances::Single(webrtc) = &with_relays.transports.webrtc else {
+        panic!("expected one WebRTC transport");
+    };
+    assert_eq!(webrtc.max_connections, Some(8));
+    assert_eq!(webrtc.advertise_on_nostr, Some(true));
+    assert_eq!(webrtc.auto_connect, Some(true));
+    assert_eq!(webrtc.accept_connections, Some(true));
+    assert!(webrtc.stun_servers.is_none());
+    with_relays
+        .validate()
+        .expect("relay-backed WebRTC config validates");
+
+    let mut nearby = fips_client_config();
+    let publish_nearby = configure_fips_webrtc_and_nostr(
+        &mut nearby,
+        true,
+        &[],
+        true,
+        super::super::super::fips_nearby::FIPS_NEARBY_SCOPE,
+    );
+    assert!(publish_nearby);
+    assert!(nearby.node.discovery.nostr.enabled);
+    assert_eq!(
+        nearby.node.discovery.nostr.policy,
+        NostrDiscoveryPolicy::Open
+    );
+    let TransportInstances::Single(nearby_webrtc) = &nearby.transports.webrtc else {
+        panic!("expected one WebRTC transport");
+    };
+    assert_eq!(nearby_webrtc.max_connections, Some(8));
+    nearby.validate().expect("nearby WebRTC config validates");
+
+    let mut disabled = fips_client_config();
+    let publish_disabled =
+        configure_fips_webrtc_and_nostr(&mut disabled, false, &relays, true, "iris-chat");
+    assert!(!publish_disabled);
+    assert!(!disabled.node.discovery.nostr.enabled);
+    assert!(!disabled.node.discovery.nostr.advertise);
+    assert!(disabled.node.discovery.nostr.advert_relays.is_empty());
+    assert!(disabled.node.discovery.nostr.stun_servers.is_empty());
+    assert!(disabled.transports.webrtc.is_empty());
+    disabled
+        .validate()
+        .expect("disabled WebRTC config validates");
+}

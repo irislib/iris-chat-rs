@@ -67,6 +67,7 @@ pub(super) struct DeviceSyncRuntime {
     history: history::HistoryState,
     pub(super) nearby_enabled: bool,
     pub(super) nearby_wake: Arc<tokio::sync::Notify>,
+    pub(super) advert_wake: Arc<tokio::sync::Notify>,
     pub(super) nearby_bootstrap_payloads: Arc<RwLock<Vec<Vec<u8>>>>,
     pub(super) nearby_outbox: Arc<RwLock<super::fips_nearby::FipsNearbyOutbox>>,
     _attachment_blobs: Option<Arc<super::attachment_upload::AttachmentBlobRuntime>>,

@@ -57,14 +57,14 @@ lightning-invoice = { version = "=0.34.1", features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 flume = "0.11"
-nvpn-fips-core = { version = "=0.4.132", features = ["webrtc-transport", "host-ble-transport"] }
-nvpn-fips-endpoint = { version = "=0.4.132" }
+nvpn-fips-core = { version = "=0.4.134", features = ["webrtc-transport", "host-ble-transport"] }
+nvpn-fips-endpoint = { version = "=0.4.134" }
 nvpn-fips-tcp = { version = "=0.2.7" }
-nvpn-fips-tcp-endpoint = { version = "=0.2.66" }
+nvpn-fips-tcp-endpoint = { version = "=0.2.68" }
 hashtree-blossom = { version = "=0.3.6", default-features = false, features = ["store"] }
 hashtree-config = "=0.2.86"
-hashtree-core = "=0.3.6"
-hashtree-fips-transport = "=0.5.7"
+hashtree-core = "=0.3.8"
+hashtree-fips-transport = "=0.5.10"
 hashtree-index = "=0.3.8"
 hashtree-lmdb = "=0.3.9"
 hashtree-network = "=0.4.4"
@@ -76,7 +76,7 @@ nostr = { version = "0.44.7", default-features = false, features = ["std", "nip4
 nostr-sdk = { version = "0.44.1", default-features = false, features = ["nip44"] }
 nostr-pubsub = "=0.1.26"
 nostr-pubsub-reconcile = "=0.1.5"
-nostr-pubsub-fips = "=0.7.3"
+nostr-pubsub-fips = "=0.7.5"
 nostr-pubsub-relay = "=0.1.17"
 nostr-social-graph = "=0.2.7"
 negentropy = "=0.5.2"

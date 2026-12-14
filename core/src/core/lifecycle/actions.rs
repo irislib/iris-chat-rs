@@ -96,6 +96,7 @@ impl AppCore {
                     .store(true, std::sync::atomic::Ordering::Release);
                 if let Some(device_sync) = &self.device_sync {
                     device_sync.nearby_wake.notify_one();
+                    device_sync.advert_wake.notify_one();
                 }
                 self.handle_app_foregrounded();
             }

@@ -626,6 +626,9 @@ impl AppCore {
             InternalEvent::FipsNearbyPeersChanged { generation, peers } => {
                 if generation == self.fips_connection_generation {
                     self.update_fips_connection_links(peers);
+                    if let Some(device_sync) = &self.device_sync {
+                        device_sync.advert_wake.notify_one();
+                    }
                 }
             }
             InternalEvent::ExpireNearbyPeers { generation } => {

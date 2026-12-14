@@ -12,18 +12,18 @@ EXPECTED = {
     "hashtree-blossom": "0.3.6",
     "hashtree-resolver": "0.3.5",
     "hashtree-updater": "0.3.7",
-    "nvpn-fips-core": "0.4.132",
-    "nvpn-fips-endpoint": "0.4.132",
+    "nvpn-fips-core": "0.4.134",
+    "nvpn-fips-endpoint": "0.4.134",
     "nvpn-fips-tcp": "0.2.7",
-    "nvpn-fips-tcp-endpoint": "0.2.66",
+    "nvpn-fips-tcp-endpoint": "0.2.68",
     "hashtree-config": "0.2.86",
-    "hashtree-core": "0.3.6",
+    "hashtree-core": "0.3.8",
     "hashtree-index": "0.3.8",
     "hashtree-lmdb": "0.3.9",
-    "hashtree-fips-transport": "0.5.7",
+    "hashtree-fips-transport": "0.5.10",
     "hashtree-network": "0.4.4",
     "nostr-pubsub": "0.1.26",
-    "nostr-pubsub-fips": "0.7.3",
+    "nostr-pubsub-fips": "0.7.5",
     "nostr-pubsub-reconcile": "0.1.5",
     "nostr-pubsub-relay": "0.1.17",
     "nostr-pubsub-social-graph": "0.3.5",
@@ -149,17 +149,17 @@ class DependencyLockConsistencyTests(unittest.TestCase):
 
     def test_core_manifest_pins_gated_fips_stack_exactly(self):
         manifest = (ROOT / "core" / "Cargo.toml").read_text(encoding="utf-8")
-        self.assertRegex(manifest, r'(?m)^nvpn-fips-core = \{ version = "=0\.4\.132",', "fips-core must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^nvpn-fips-endpoint = \{ version = "=0\.4\.132" \}$', "fips-endpoint must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nvpn-fips-core = \{ version = "=0\.4\.134",', "fips-core must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nvpn-fips-endpoint = \{ version = "=0\.4\.134" \}$', "fips-endpoint must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp = \{ version = "=0\.2\.7" \}$', "fips-tcp must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp-endpoint = \{ version = "=0\.2\.66" \}$', "fips-tcp-endpoint must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nvpn-fips-tcp-endpoint = \{ version = "=0\.2\.68" \}$', "fips-tcp-endpoint must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^hashtree-config = "=0\.2\.86"$', "Hashtree config must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-core = "=0\.3\.6"$', "Hashtree core must stay on the gated release")
-        self.assertRegex(manifest, r'(?m)^hashtree-fips-transport = "=0\.5\.7"$', "Hashtree/FIPS transport must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-core = "=0\.3\.8"$', "Hashtree core must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^hashtree-fips-transport = "=0\.5\.10"$', "Hashtree/FIPS transport must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^hashtree-network = "=0\.4\.4"$', "Hashtree network must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-identity = "=0\.6\.0"$', "nostr-identity must stay on the gated release")
         self.assertIn(f'nostr-pubsub = "={EXPECTED["nostr-pubsub"]}"', manifest.splitlines())
-        self.assertRegex(manifest, r'(?m)^nostr-pubsub-fips = "=0\.7\.3"$', "nostr-pubsub-fips must stay on the gated release")
+        self.assertRegex(manifest, r'(?m)^nostr-pubsub-fips = "=0\.7\.5"$', "nostr-pubsub-fips must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-reconcile = "=0\.1\.5"$', "nostr-pubsub-reconcile must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-pubsub-relay = "=0\.1\.17"$', "nostr-pubsub-relay must stay on the gated release")
         self.assertRegex(manifest, r'(?m)^nostr-social-graph = "=0\.2\.7"$', "Direct graph consumer needs the accepted graph release")
@@ -174,7 +174,7 @@ class DependencyLockConsistencyTests(unittest.TestCase):
     def test_revision_aware_provider_archives_are_the_accepted_tuple(self):
         checksums = {
             "nostr-pubsub": "2005c8d1bab241997d8638e21bfb3511e8e34640fd05d0766181d030b84f9a45",
-            "nostr-pubsub-fips": "87b1514ad8384f50a8c1f8d0f63173cee6e98742418f367f15821c325bc12fff",
+            "nostr-pubsub-fips": "dfce3e8d06c2ebcc53a1fb4c5f5d604e8dd3dbe93f4765592e6d02ded771a688",
             "nostr-pubsub-social-graph": "b302e20cef0f603be60b0b45059882036c0dd50a26bfceae5697209f028af2b9",
         }
         for lock_path in PLATFORM_LOCKS:

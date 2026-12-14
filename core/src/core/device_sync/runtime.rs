@@ -419,6 +419,7 @@ impl AppCore {
                     *payloads = refreshed_bootstrap.unwrap_or_default();
                 }
                 runtime.nearby_wake.notify_one();
+                runtime.advert_wake.notify_one();
                 let endpoint = runtime.endpoint.clone();
                 runtime.configured_direct_peers =
                     configured_direct_peer_ids(&options.additional_peers);
@@ -531,45 +532,35 @@ impl AppCore {
         );
         #[cfg(test)]
         let webrtc_enabled = webrtc_enabled && self.test_fips_rendezvous_addr.is_none();
-        if webrtc_enabled {
-            // This also enables signed, in-band transport upgrades over an
-            // existing FIPS route. An empty relay list stays entirely local.
-            fips_config.node.discovery.nostr.enabled = true;
-            // External advert ingestion preserves in-band FIPS signaling while
-            // preventing a device-signed advert and peer query sharing a relay.
-            fips_config.node.discovery.nostr.peerfinding_source = NostrPeerfindingSource::External;
-            fips_config.node.discovery.nostr.advertise = true;
-            fips_config.node.discovery.nostr.advert_relays = config.relay_urls.clone();
-            fips_config.node.discovery.nostr.app = discovery_scope.clone();
-            // Nearby is an app-scoped, open service: compatible Iris peers are not
-            // necessarily in our device roster yet. FIPS still bounds open discovery
-            // and authenticates every connection with Noise.
-            fips_config.node.discovery.nostr.policy = if config.nearby_ip_enabled {
-                NostrDiscoveryPolicy::Open
-            } else {
-                NostrDiscoveryPolicy::ConfiguredOnly
-            };
-            fips_config.transports.webrtc = TransportInstances::Single(WebRtcConfig {
-                advertise_on_nostr: Some(true),
-                auto_connect: Some(true),
-                accept_connections: Some(true),
-                // Inherit FIPS STUN defaults to discover direct routes through NAT.
-                ..WebRtcConfig::default()
-            });
-        } else {
-            fips_config.node.discovery.nostr.enabled = false;
-            fips_config.node.discovery.nostr.advertise = false;
-        }
+        let publish_adverts = configure_fips_webrtc_and_nostr(
+            &mut fips_config,
+            webrtc_enabled,
+            &config.relay_urls,
+            config.nearby_ip_enabled,
+            &discovery_scope,
+        );
         configure_fips_lan(&mut fips_config, config.nearby_ip_enabled, mdns_lan_enabled);
-        if let Some(scope) = fixture_scope {
-            fips_config.node.discovery.lan.scope = Some(scope);
-        }
+        fips_config.node.discovery.lan.scope = Some(lan_scope.clone());
         if let Some(bind_addr) = options.udp_bind_addr {
             fips_config.transports.udp = TransportInstances::Single(UdpConfig {
                 bind_addr: Some(bind_addr),
                 advertise_on_nostr: Some(false),
                 public: Some(false),
                 accept_connections: Some(true),
+                ..UdpConfig::default()
+            });
+        } else if fips_config.transports.udp.is_empty()
+            && fips_config
+                .peers
+                .iter()
+                .any(|peer| peer.addresses.iter().any(|addr| addr.transport == "udp"))
+        {
+            fips_config.transports.udp = TransportInstances::Single(UdpConfig {
+                bind_addr: Some("0.0.0.0:0".to_string()),
+                advertise_on_nostr: Some(false),
+                public: Some(false),
+                outbound_only: Some(true),
+                accept_connections: Some(false),
                 ..UdpConfig::default()
             });
         }
@@ -601,15 +592,23 @@ impl AppCore {
             &fips_config,
             public_read_peers,
         );
+        let attaching_ble = self.pending_host_ble.is_some();
+        let has_external_connectivity = !fips_config.transports.is_empty()
+            || attaching_ble
+            || fips_config.node.discovery.nostr.enabled;
         let mut builder = FipsEndpoint::builder()
             .config(fips_config)
             .identity_nsec(config.secret_hex)
-            .discovery_scope(discovery_scope)
             .without_system_tun();
+        // Passing `discovery_scope` on a transport-empty endpoint triggers
+        // fips-core's default Open Nostr + NAT UDP fallback; only attach it
+        // when an explicit transport or Nostr discovery is configured.
+        if has_external_connectivity {
+            builder = builder.discovery_scope(discovery_scope);
+        }
         if options.same_host_hashtree {
             builder = builder.local_rendezvous();
         }
-        let attaching_ble = self.pending_host_ble.is_some();
         if let Some(mut attachment) = self.pending_host_ble.take() {
             let Some(io) = attachment.take() else {
                 self.push_debug_log(
@@ -720,13 +719,16 @@ impl AppCore {
                     None
                 }
             };
-        if webrtc_enabled {
+        let advert_wake = Arc::new(tokio::sync::Notify::new());
+        if publish_adverts {
             if let (Some(pubsub), Some(login)) = (&update_pubsub, &self.logged_in) {
                 tasks.push(self.runtime.spawn(private_provider::publish_own_adverts(
                     endpoint.clone(),
                     pubsub.clone(),
                     login.client.clone(),
                     login.relay_urls.clone(),
+                    advert_wake.clone(),
+                    self.app_in_foreground_flag.clone(),
                 )));
             }
         }
@@ -892,6 +894,7 @@ impl AppCore {
             history: history::HistoryState::default(),
             nearby_enabled,
             nearby_wake,
+            advert_wake,
             nearby_bootstrap_payloads,
             nearby_outbox,
             _attachment_blobs: attachment_store,

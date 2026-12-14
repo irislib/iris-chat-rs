@@ -57,13 +57,13 @@ fn device_sync_websocket_scenario(use_relay: bool) {
         (bob_endpoint.as_ref(), &alice_peer),
     ];
     alice_core.runtime.block_on(async {
-        let advertised = alice_endpoint
-            .local_advertised_endpoints()
-            .await
-            .expect("Alice advertised endpoints");
-        assert!(advertised.iter().any(|endpoint| {
-            endpoint.transport == fips_core::discovery::nostr::OverlayTransportKind::WebRtc
-        }));
+        let advertised = alice_endpoint.local_advertised_endpoints().await.unwrap();
+        assert_eq!(
+            advertised
+                .iter()
+                .any(|e| e.transport == fips_core::discovery::nostr::OverlayTransportKind::WebRtc),
+            use_relay
+        );
         let promotion = tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 if device_sync_pair_uses_websocket(link).await {

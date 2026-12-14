@@ -459,3 +459,207 @@ async fn own_adverts_refresh_before_the_previously_published_expiration() {
         );
     }
 }
+
+#[tokio::test]
+async fn own_adverts_scheduler_stops_2s_polling_once_settled_and_parks_without_targets() {
+    let keys = Keys::generate();
+    let epoch = Timestamp::now().as_secs();
+    let start = Instant::now();
+    let mut publication = OwnAdvertPublication::default();
+
+    assert_eq!(
+        publication.next_wait(start, epoch, false, true),
+        None,
+        "0-relay idle mode with no connected peers must park without periodic timers"
+    );
+
+    let mut observed_backoff = Vec::new();
+    for _ in 0..7 {
+        publication.note_unavailable();
+        observed_backoff.push(
+            publication
+                .next_wait(start, epoch, true, true)
+                .expect("backoff while waiting for initial advert"),
+        );
+    }
+    assert_eq!(
+        observed_backoff,
+        vec![
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(32),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ]
+    );
+
+    let long_lived = signed_advert(&keys, epoch, 3_600, "203.0.113.1:9000");
+    assert!(
+        publication
+            .publish_if_due(&long_lived, start, epoch, || async {})
+            .await
+    );
+    assert_eq!(
+        publication.next_wait(start, epoch, true, true),
+        Some(ADVERT_REFRESH_INTERVAL),
+        "settled foreground advert waits until the 60s republish deadline"
+    );
+    assert_eq!(
+        publication.next_wait(start + Duration::from_secs(20), epoch + 20, true, true),
+        Some(Duration::from_secs(40)),
+        "early wake without change preserves the remaining refresh deadline"
+    );
+    assert_eq!(
+        publication.next_wait(start, epoch, true, false),
+        Some(ADVERT_BACKGROUND_REFRESH_INTERVAL),
+        "background mode uses the longer refresh cadence"
+    );
+    assert_eq!(
+        publication.next_wait(start, epoch, false, true),
+        None,
+        "dropping to 0-relay with no connected peers parks without periodic polling"
+    );
+
+    let short_lived = signed_advert(&keys, epoch, 10, "203.0.113.2:9000");
+    let mut short_pub = OwnAdvertPublication::default();
+    assert!(
+        short_pub
+            .publish_if_due(&short_lived, start, epoch, || async {})
+            .await
+    );
+    assert_eq!(
+        short_pub.next_wait(start, epoch, true, true),
+        Some(Duration::from_secs(8)),
+        "short-TTL advert still schedules refresh before expiration"
+    );
+}
+
+#[tokio::test]
+async fn run_publish_own_adverts_avoids_2s_idle_polls_and_wakes_on_peer_or_transport_change() {
+    use std::sync::atomic::AtomicUsize;
+
+    let keys = Keys::generate();
+    let endpoint_addr = Arc::new(std::sync::Mutex::new("203.0.113.1:9000".to_string()));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let publishes = Arc::new(AtomicUsize::new(0));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let in_foreground = Arc::new(AtomicBool::new(true));
+
+    let keys_fetch = keys.clone();
+    let addr_fetch = endpoint_addr.clone();
+    let fetches_clone = fetches.clone();
+    let publishes_clone = publishes.clone();
+    let settled_task = tokio::spawn(run_publish_own_adverts(
+        wake.clone(),
+        in_foreground.clone(),
+        || true,
+        move || {
+            let keys = keys_fetch.clone();
+            let addr = addr_fetch.lock().unwrap().clone();
+            let fetches = fetches_clone.clone();
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                AdvertFetchOutcome::Ready(Box::new(signed_advert(
+                    &keys,
+                    Timestamp::now().as_secs(),
+                    3_600,
+                    &addr,
+                )))
+            }
+        },
+        move |_event| {
+            let publishes = publishes_clone.clone();
+            async move {
+                publishes.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while publishes.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial advert must publish immediately");
+
+    // Wait longer than the old 2s ADVERT_POLL_INTERVAL; settled loop must stay asleep.
+    tokio::time::sleep(Duration::from_millis(2_400)).await;
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        1,
+        "settled advert loop must not poll every 2s"
+    );
+    assert_eq!(publishes.load(Ordering::SeqCst), 1);
+
+    // Transport/endpoint change + wake publishes promptly without waiting 60s.
+    *endpoint_addr.lock().unwrap() = "203.0.113.2:9000".to_string();
+    wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while publishes.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waking on transport change must publish updated advert promptly");
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    settled_task.abort();
+    let _ = settled_task.await;
+
+    // 0-relay idle mode (no connected peers) must not fetch or sign at all until woken.
+    let idle_has_targets = Arc::new(AtomicBool::new(false));
+    let idle_fetches = Arc::new(AtomicUsize::new(0));
+    let idle_publishes = Arc::new(AtomicUsize::new(0));
+    let idle_wake = Arc::new(tokio::sync::Notify::new());
+    let idle_targets_check = idle_has_targets.clone();
+    let idle_fetches_clone = idle_fetches.clone();
+    let idle_publishes_clone = idle_publishes.clone();
+    let idle_keys = keys.clone();
+    let idle_task = tokio::spawn(run_publish_own_adverts(
+        idle_wake.clone(),
+        Arc::new(AtomicBool::new(true)),
+        move || idle_targets_check.load(Ordering::SeqCst),
+        move || {
+            let keys = idle_keys.clone();
+            let fetches = idle_fetches_clone.clone();
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                AdvertFetchOutcome::Ready(Box::new(signed_advert(
+                    &keys,
+                    Timestamp::now().as_secs(),
+                    3_600,
+                    "203.0.113.3:9000",
+                )))
+            }
+        },
+        move |_event| {
+            let publishes = idle_publishes_clone.clone();
+            async move {
+                publishes.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    ));
+
+    tokio::time::sleep(Duration::from_millis(2_400)).await;
+    assert_eq!(
+        idle_fetches.load(Ordering::SeqCst),
+        0,
+        "0-relay idle mode must not fetch or sign adverts"
+    );
+    assert_eq!(idle_publishes.load(Ordering::SeqCst), 0);
+
+    idle_has_targets.store(true, Ordering::SeqCst);
+    idle_wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while idle_publishes.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connecting a peer in 0-relay mode must wake and publish promptly");
+    assert_eq!(idle_fetches.load(Ordering::SeqCst), 1);
+    idle_task.abort();
+    let _ = idle_task.await;
+}

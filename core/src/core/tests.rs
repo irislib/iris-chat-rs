@@ -67,6 +67,7 @@ mod local_message_deletion;
 mod mentions;
 mod mesh_chat;
 mod mesh_group_replay;
+mod mesh_webrtc_multihop;
 mod message_expiry;
 mod message_mutation_cleanup;
 mod message_mutation_live_privacy;

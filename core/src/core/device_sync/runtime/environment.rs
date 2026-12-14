@@ -9,6 +9,74 @@ pub(super) fn fips_client_config() -> Config {
     config
 }
 
+// Three default STUN servers reserve twelve candidate sockets per link. Eight
+// links fit fips-core's 96-socket endpoint budget; nine do not.
+pub(super) const FIPS_WEBRTC_MAX_CONNECTIONS: usize = 8;
+
+/// Configure FIPS WebRTC and Nostr overlay discovery. Returns `true` when
+/// external Nostr advert publication should be started for this endpoint.
+pub(super) fn configure_fips_webrtc_and_nostr(
+    config: &mut Config,
+    webrtc_enabled: bool,
+    relay_urls: &[String],
+    nearby_ip_enabled: bool,
+    discovery_scope: &str,
+) -> bool {
+    if !webrtc_enabled {
+        config.node.discovery.nostr.enabled = false;
+        config.node.discovery.nostr.advertise = false;
+        config.node.discovery.nostr.advert_relays.clear();
+        config.node.discovery.nostr.stun_servers.clear();
+        config.transports.webrtc = TransportInstances::default();
+        return false;
+    }
+
+    let external_nostr_discovery = !relay_urls.is_empty() || nearby_ip_enabled;
+    if external_nostr_discovery {
+        // External advert ingestion preserves in-band FIPS signaling while
+        // preventing a device-signed advert and peer query sharing a relay.
+        config.node.discovery.nostr.enabled = true;
+        config.node.discovery.nostr.peerfinding_source = NostrPeerfindingSource::External;
+        config.node.discovery.nostr.advertise = true;
+        config.node.discovery.nostr.advert_relays = relay_urls.to_vec();
+        config.node.discovery.nostr.app = discovery_scope.to_string();
+        // Nearby is an app-scoped, open service: compatible Iris peers are not
+        // necessarily in our device roster yet. FIPS still bounds open discovery
+        // and authenticates every connection with Noise.
+        config.node.discovery.nostr.policy = if nearby_ip_enabled {
+            NostrDiscoveryPolicy::Open
+        } else {
+            NostrDiscoveryPolicy::ConfiguredOnly
+        };
+        config.transports.webrtc = TransportInstances::Single(WebRtcConfig {
+            advertise_on_nostr: Some(true),
+            auto_connect: Some(true),
+            accept_connections: Some(true),
+            max_connections: Some(FIPS_WEBRTC_MAX_CONNECTIONS),
+            // Inherit FIPS STUN defaults to discover direct routes through NAT.
+            ..WebRtcConfig::default()
+        });
+        true
+    } else {
+        // Relay-free, non-nearby endpoints keep WebRTC available for in-band
+        // FIPS session negotiation without enabling Nostr discovery or public
+        // default STUN servers.
+        config.node.discovery.nostr.enabled = false;
+        config.node.discovery.nostr.advertise = false;
+        config.node.discovery.nostr.advert_relays.clear();
+        config.node.discovery.nostr.stun_servers.clear();
+        config.transports.webrtc = TransportInstances::Single(WebRtcConfig {
+            advertise_on_nostr: Some(false),
+            auto_connect: Some(true),
+            accept_connections: Some(true),
+            max_connections: Some(FIPS_WEBRTC_MAX_CONNECTIONS),
+            stun_servers: Some(Vec::new()),
+            ..WebRtcConfig::default()
+        });
+        false
+    }
+}
+
 pub(super) fn configure_fips_lan(config: &mut Config, udp_enabled: bool, mdns_enabled: bool) {
     config.node.discovery.lan.enabled = udp_enabled && mdns_enabled;
     config.transports.udp = if udp_enabled {

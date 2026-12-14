@@ -62,6 +62,7 @@ impl AppCore {
             history: history::HistoryState::default(),
             nearby_enabled: false,
             nearby_wake: Arc::new(tokio::sync::Notify::new()),
+            advert_wake: Arc::new(tokio::sync::Notify::new()),
             nearby_bootstrap_payloads: Arc::new(RwLock::new(Vec::new())),
             nearby_outbox: Arc::new(RwLock::new(
                 crate::core::fips_nearby::FipsNearbyOutbox::default(),

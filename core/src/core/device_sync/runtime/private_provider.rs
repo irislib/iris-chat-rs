@@ -1,12 +1,15 @@
 use super::*;
 use nostr_pubsub::{EventBus, EventSource, VerifiedEvent};
 
-const ADVERT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const ADVERT_INITIAL_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const ADVERT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const ADVERT_BACKGROUND_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const ADVERT_EXPIRY_LEAD_SECS: u64 = 2;
 
 #[derive(Default)]
 struct OwnAdvertPublication {
     previous: Option<(Event, Instant)>,
+    pending_backoff: Option<Duration>,
 }
 
 fn same_advert(left: &Event, right: &Event) -> bool {
@@ -38,7 +41,7 @@ impl OwnAdvertPublication {
     {
         if self.previous.as_ref().is_some_and(|(previous, at)| {
             let expires_before_next_poll = previous.tags.expiration().is_some_and(|expiration| {
-                expiration.as_secs() <= unix_now.saturating_add(ADVERT_POLL_INTERVAL.as_secs())
+                expiration.as_secs() <= unix_now.saturating_add(ADVERT_EXPIRY_LEAD_SECS)
             });
             same_advert(previous, event)
                 && now.saturating_duration_since(*at) < ADVERT_REFRESH_INTERVAL
@@ -50,7 +53,58 @@ impl OwnAdvertPublication {
         // Count from the start of publication: network waits must not extend
         // the previous advert's signed lifetime or the refresh interval.
         self.previous = Some((event.clone(), now));
+        self.pending_backoff = None;
         true
+    }
+
+    fn note_unavailable(&mut self) {
+        self.pending_backoff = Some(match self.pending_backoff {
+            None => ADVERT_INITIAL_POLL_INTERVAL,
+            Some(current) => current.saturating_mul(2).min(ADVERT_REFRESH_INTERVAL),
+        });
+    }
+
+    fn reset_backoff(&mut self) {
+        self.pending_backoff = None;
+    }
+
+    fn next_wait(
+        &self,
+        now: Instant,
+        unix_now: u64,
+        has_targets: bool,
+        in_foreground: bool,
+    ) -> Option<Duration> {
+        if !has_targets {
+            // Relay-free with no connected pubsub peers has nowhere to publish.
+            // Park until a peer connects or transport/foreground state changes.
+            return None;
+        }
+        let refresh_interval = if in_foreground {
+            ADVERT_REFRESH_INTERVAL
+        } else {
+            ADVERT_BACKGROUND_REFRESH_INTERVAL
+        };
+        let Some((previous, published_at)) = &self.previous else {
+            // Waiting for the first usable advert after bind/STUN: exponential
+            // backoff from 2s up to the refresh interval instead of fixed 2s polling.
+            return Some(
+                self.pending_backoff
+                    .unwrap_or(ADVERT_INITIAL_POLL_INTERVAL)
+                    .min(refresh_interval),
+            );
+        };
+        let refresh_remaining =
+            refresh_interval.saturating_sub(now.saturating_duration_since(*published_at));
+        let expiry_remaining = previous.tags.expiration().map(|expiration| {
+            let lead_deadline = expiration.as_secs().saturating_sub(ADVERT_EXPIRY_LEAD_SECS);
+            Duration::from_secs(lead_deadline.saturating_sub(unix_now))
+        });
+        let due = match expiry_remaining {
+            Some(expiry) => refresh_remaining.min(expiry),
+            None => refresh_remaining,
+        };
+        Some(due.max(ADVERT_INITIAL_POLL_INTERVAL))
     }
 }
 
@@ -107,43 +161,116 @@ impl AppCore {
     }
 }
 
+enum AdvertFetchOutcome {
+    Ready(Box<Event>),
+    Unavailable,
+    Stopped,
+}
+
+async fn run_publish_own_adverts<HasTargets, Fetch, FetchFut, Publish, PublishFut>(
+    wake: Arc<tokio::sync::Notify>,
+    app_in_foreground: Arc<std::sync::atomic::AtomicBool>,
+    mut has_targets: HasTargets,
+    mut fetch_advert: Fetch,
+    mut publish_advert: Publish,
+) where
+    HasTargets: FnMut() -> bool,
+    Fetch: FnMut() -> FetchFut,
+    FetchFut: std::future::Future<Output = AdvertFetchOutcome>,
+    Publish: FnMut(Event) -> PublishFut,
+    PublishFut: std::future::Future<Output = ()>,
+{
+    let mut published = OwnAdvertPublication::default();
+    loop {
+        let targets_available = has_targets();
+        if targets_available {
+            match fetch_advert().await {
+                AdvertFetchOutcome::Ready(event) => {
+                    let event = *event;
+                    published
+                        .publish_if_due(&event, Instant::now(), Timestamp::now().as_secs(), || {
+                            publish_advert(event.clone())
+                        })
+                        .await;
+                }
+                AdvertFetchOutcome::Unavailable => {
+                    published.note_unavailable();
+                }
+                AdvertFetchOutcome::Stopped => break,
+            }
+        }
+        let in_foreground = app_in_foreground.load(std::sync::atomic::Ordering::Acquire);
+        let wait = published.next_wait(
+            Instant::now(),
+            Timestamp::now().as_secs(),
+            targets_available,
+            in_foreground,
+        );
+        match wait {
+            Some(delay) => {
+                tokio::select! {
+                    _ = wake.notified() => {
+                        published.reset_backoff();
+                    }
+                    _ = sleep(delay) => {}
+                }
+            }
+            None => {
+                wake.notified().await;
+                published.reset_backoff();
+            }
+        }
+    }
+}
+
 pub(super) async fn publish_own_adverts(
     endpoint: Arc<FipsEndpoint>,
     pubsub: Arc<FipsPubsubClient>,
     public_client: Client,
     relays: Vec<RelayUrl>,
+    wake: Arc<tokio::sync::Notify>,
+    app_in_foreground: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let mut published = OwnAdvertPublication::default();
-    loop {
-        if let Ok(Some(event)) = endpoint.local_nostr_discovery_advert_event().await {
-            published
-                .publish_if_due(
-                    &event,
-                    Instant::now(),
-                    Timestamp::now().as_secs(),
-                    || async {
-                        if let Ok(verified) = VerifiedEvent::try_from(event.clone()) {
-                            let _ = pubsub
-                                .publish(
-                                    verified,
-                                    EventSource::local_index("iris-chat-live-advert"),
-                                )
-                                .await;
-                        }
-                        let _ = super::super::super::publish_helpers::publish_event_once(
-                            &public_client,
-                            &relays,
-                            &event,
-                        )
+    let pubsub_for_targets = pubsub.clone();
+    let has_relays = !relays.is_empty();
+    let endpoint_for_fetch = endpoint.clone();
+    run_publish_own_adverts(
+        wake,
+        app_in_foreground,
+        move || has_relays || pubsub_for_targets.connected_peer_count().unwrap_or(0) > 0,
+        move || {
+            let endpoint = endpoint_for_fetch.clone();
+            async move {
+                match endpoint.local_nostr_discovery_advert_event().await {
+                    Ok(Some(event)) => AdvertFetchOutcome::Ready(Box::new(event)),
+                    Ok(None) => AdvertFetchOutcome::Unavailable,
+                    Err(_) if endpoint.is_stopped().await => AdvertFetchOutcome::Stopped,
+                    Err(_) => AdvertFetchOutcome::Unavailable,
+                }
+            }
+        },
+        move |event| {
+            let pubsub = pubsub.clone();
+            let public_client = public_client.clone();
+            let relays = relays.clone();
+            async move {
+                if let Ok(verified) = VerifiedEvent::try_from(event.clone()) {
+                    let _ = pubsub
+                        .publish(verified, EventSource::local_index("iris-chat-live-advert"))
                         .await;
-                    },
-                )
-                .await;
-        }
-        // Endpoint candidates can arrive after bind/STUN, or change on mobile
-        // network handoff. Publish the first usable advert promptly.
-        sleep(ADVERT_POLL_INTERVAL).await;
-    }
+                }
+                if !relays.is_empty() {
+                    let _ = super::super::super::publish_helpers::publish_event_once(
+                        &public_client,
+                        &relays,
+                        &event,
+                    )
+                    .await;
+                }
+            }
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
