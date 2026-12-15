@@ -4,8 +4,12 @@ use std::process::Command;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use hashtree_updater::{DownloadOptions, UpdateAsset, UpdateManifest, UpdateTarget};
-use iris_chat_core::update_announcements::check_secure_update;
+use hashtree_updater::{
+    is_haps_managed_install, DownloadOptions, UpdateAsset, UpdateManifest, UpdateTarget,
+};
+use iris_chat_core::update_announcements::{
+    check_secure_update_for, HAPS_APP_UPDATE_REF, HAPS_CLI_UPDATE_REF,
+};
 use serde::{Deserialize, Serialize};
 
 mod asset_selection;
@@ -258,7 +262,12 @@ fn run_secure_update(request: &UpdateRequest) -> Result<()> {
 }
 
 async fn run_secure_update_async(request: &UpdateRequest) -> Result<()> {
-    let (updater, mut check) = check_secure_update(
+    let haps_ref = match request.mode {
+        UpdateMode::App => HAPS_APP_UPDATE_REF,
+        UpdateMode::Cli => HAPS_CLI_UPDATE_REF,
+    };
+    let (updater, mut check) = check_secure_update_for(
+        haps_ref,
         current_version().to_string(),
         UpdateTarget::new(current_target()),
     )
@@ -319,6 +328,11 @@ async fn run_secure_update_async(request: &UpdateRequest) -> Result<()> {
         UpdateOperation::Install {
             to, only_if_newer, ..
         } => {
+            if to.is_none() && is_haps_managed_install() {
+                return Err(anyhow!(
+                    "iris is managed by Haps; run `haps update iris` instead of self-updating in place"
+                ));
+            }
             if *only_if_newer && !available {
                 return print_up_to_date(
                     request.mode,
@@ -405,6 +419,11 @@ fn run_manifest_update(request: &UpdateRequest) -> Result<()> {
         UpdateOperation::Install {
             to, only_if_newer, ..
         } => {
+            if to.is_none() && is_haps_managed_install() {
+                return Err(anyhow!(
+                    "iris is managed by Haps; run `haps update iris` instead of self-updating in place"
+                ));
+            }
             if *only_if_newer && !selection.update_available {
                 return print_up_to_date(
                     request.mode,

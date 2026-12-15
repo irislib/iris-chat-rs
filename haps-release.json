@@ -11,7 +11,14 @@
       "commands": {
         "iris-chat": "Iris Chat.app/Contents/MacOS/Iris Chat"
       },
-      "app": "Iris Chat.app"
+      "app": "Iris Chat.app",
+      "installer_assets": [
+        {
+          "asset": "iris-chat-{tag}-macos-arm64.dmg",
+          "kind": "dmg",
+          "optional": true
+        }
+      ]
     },
     {
       "name": "iris-chat",
@@ -25,7 +32,14 @@
         "name": "Iris Chat",
         "command": "iris-chat",
         "icon": "usr/share/icons/hicolor/256x256/apps/iris-chat.png"
-      }
+      },
+      "installer_assets": [
+        {
+          "asset": "iris-chat-{tag}-linux-x64.deb",
+          "kind": "deb",
+          "optional": true
+        }
+      ]
     },
     {
       "name": "iris-chat",
@@ -39,7 +53,14 @@
         "name": "Iris Chat",
         "command": "iris-chat",
         "icon": "Resources/IrisChat.ico"
-      }
+      },
+      "installer_assets": [
+        {
+          "asset": "iris-chat-{tag}-windows-x64-setup.exe",
+          "kind": "installer",
+          "optional": true
+        }
+      ]
     },
     {
       "name": "iris",

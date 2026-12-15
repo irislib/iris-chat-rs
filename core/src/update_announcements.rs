@@ -6,19 +6,24 @@ pub use sources::AvailableUpdateResolver;
 #[cfg(test)]
 mod shared_tests;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use fips_core::config::{TransportInstances, WebSocketConfig};
 use hashtree_core::{HashTree, HashTreeConfig, MemoryStore, Store};
 use hashtree_updater::{
-    build_update_store, HashtreeUpdater, NostrEventSubscriber, SecurePubsubBlossomConfig,
-    UpdateCheck, UpdateCheckOptions, UpdateError, UpdateEventCache, UpdateRef, UpdateStore,
-    UpdateTarget,
+    build_update_store, pick_best_update_check, HashtreeUpdater, NostrEventSubscriber,
+    SecurePubsubBlossomConfig, UpdateCheck, UpdateCheckOptions, UpdateError, UpdateEventCache,
+    UpdateRef, UpdateStore, UpdateTarget,
 };
 use nostr::{Keys, ToBech32};
 use nostr_pubsub_fips::{FipsPubsubClient, FipsPubsubClientOptions};
 
+pub const HAPS_APP_UPDATE_REF: &str =
+    "haps://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-chat";
+pub const HAPS_CLI_UPDATE_REF: &str =
+    "haps://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris";
 pub const HTREE_UPDATE_REF: &str =
     "htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Firis-chat-rs/latest";
 const DEFAULT_BLOSSOM_READ_SERVERS: &[&str] = &[
@@ -47,7 +52,7 @@ pub(crate) fn register_update_blob_store(store: Option<Arc<dyn Store>>) {
         .unwrap_or_else(|p| p.into_inner()) = store.as_ref().map(Arc::downgrade);
 }
 
-static UPDATE_EVENTS: OnceLock<Mutex<Option<(UpdateRef, UpdateEventCache)>>> = OnceLock::new();
+static UPDATE_EVENTS: OnceLock<Mutex<HashMap<String, UpdateEventCache>>> = OnceLock::new();
 
 pub(crate) fn register_update_providers(providers: &[UpdateProvider], relay_urls: Vec<String>) {
     if let Ok(mut registered) = UPDATE_PROVIDERS.get_or_init(|| Mutex::new(None)).lock() {
@@ -82,12 +87,16 @@ pub(crate) async fn shared_update_providers(
     (providers, error)
 }
 
-pub fn secure_update_ref() -> Result<UpdateRef, UpdateError> {
-    let raw = std::env::var("IRIS_UPDATE_HTREE_REF")
+fn explicit_update_override() -> Result<Option<UpdateRef>, UpdateError> {
+    std::env::var("IRIS_UPDATE_HTREE_REF")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| HTREE_UPDATE_REF.to_string());
-    UpdateRef::parse(&raw)
+        .map(|raw| UpdateRef::parse(&raw))
+        .transpose()
+}
+
+pub fn secure_update_ref() -> Result<UpdateRef, UpdateError> {
+    Ok(explicit_update_override()?.unwrap_or(UpdateRef::parse(HTREE_UPDATE_REF)?))
 }
 
 fn secure_update_config() -> SecurePubsubBlossomConfig {
@@ -106,6 +115,16 @@ fn secure_update_config() -> SecurePubsubBlossomConfig {
 pub async fn build_secure_update_updater() -> Result<(UpdateRef, SecureUpdateUpdater), UpdateError>
 {
     let reference = secure_update_ref()?;
+    let updater = build_secure_update_updater_for(std::slice::from_ref(&reference)).await?;
+    Ok((reference, updater))
+}
+
+async fn build_secure_update_updater_for(
+    references: &[UpdateRef],
+) -> Result<SecureUpdateUpdater, UpdateError> {
+    let primary_ref = references
+        .first()
+        .ok_or_else(|| UpdateError::Announcement("no update references configured".into()))?;
     let (shared, configured_servers) = UPDATE_PROVIDERS
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -123,23 +142,24 @@ pub async fn build_secure_update_updater() -> Result<(UpdateRef, SecureUpdateUpd
         })
         .unwrap_or_default();
     let providers = if shared.is_empty() {
-        standalone_update_providers(&reference, configured_servers).await?
+        standalone_update_providers(primary_ref, configured_servers).await?
     } else {
         shared
     };
     let updater = build_update_updater(providers, secure_update_config())?;
-    let events = UPDATE_EVENTS
-        .get_or_init(|| Mutex::new(None))
+    let reference_uris: Vec<String> = references.iter().map(UpdateRef::to_uri).collect();
+    let events: Vec<_> = UPDATE_EVENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map_err(|_| UpdateError::Announcement("update event cache lock poisoned".into()))?
-        .as_ref()
-        .filter(|(cached_ref, _)| cached_ref == &reference)
-        .map(|(_, cache)| cache.resolver_events())
-        .unwrap_or_default();
+        .iter()
+        .filter(|(cached_uri, _)| reference_uris.contains(cached_uri))
+        .flat_map(|(_, cache)| cache.resolver_events())
+        .collect();
     for event in events {
         updater.resolver().ingest_event(event).await?;
     }
-    Ok((reference, updater))
+    Ok(updater)
 }
 
 fn build_update_updater(
@@ -181,23 +201,83 @@ pub async fn check_secure_update(
     current_version: String,
     target: UpdateTarget,
 ) -> Result<(SecureUpdateUpdater, UpdateCheck), UpdateError> {
-    let (reference, updater) = build_secure_update_updater().await?;
-    let result = updater
-        .check(UpdateCheckOptions {
-            reference: reference.clone(),
-            current_version: installed_release_version(&current_version).to_owned(),
-            target,
-            ..Default::default()
-        })
-        .await;
-    if let Some(event) = updater
-        .resolver()
-        .latest_event(&reference.resolver_key())
-        .await?
-    {
-        remember_update_event(&reference, event)?;
+    check_secure_update_for(HAPS_APP_UPDATE_REF, current_version, target).await
+}
+
+/// Check for a signed release, querying the unified Haps ref and legacy
+/// `htree://` ref in one parallel window unless `IRIS_UPDATE_HTREE_REF`
+/// overrides the update source.
+pub async fn check_secure_update_for(
+    haps_default_ref: &str,
+    current_version: String,
+    target: UpdateTarget,
+) -> Result<(SecureUpdateUpdater, UpdateCheck), UpdateError> {
+    let installed = installed_release_version(&current_version).to_owned();
+    if let Some(reference) = explicit_update_override()? {
+        let updater = build_secure_update_updater_for(std::slice::from_ref(&reference)).await?;
+        let key = reference.resolver_key();
+        let resolved = updater.resolver().resolve_event(&key).await;
+        if let Some(event) = updater.resolver().latest_event(&key).await? {
+            remember_update_event(&reference, event)?;
+        }
+        let event = resolved?.ok_or_else(|| UpdateError::ReleaseNotFound(reference.to_uri()))?;
+        let check = updater
+            .check_event(
+                &event,
+                &UpdateCheckOptions {
+                    reference,
+                    current_version: installed,
+                    target,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok((updater, check));
     }
-    Ok((updater, result?))
+
+    let primary = UpdateRef::parse(haps_default_ref)?;
+    let fallback = UpdateRef::parse(HTREE_UPDATE_REF)?;
+    let refs = [primary.clone(), fallback.clone()];
+    let updater = build_secure_update_updater_for(&refs).await?;
+    let primary_key = primary.resolver_key();
+    let fallback_key = fallback.resolver_key();
+    let keys = [primary_key.clone(), fallback_key.clone()];
+    let results = updater.resolver().resolve_events(&keys).await?;
+    for (reference, key) in [(&primary, &primary_key), (&fallback, &fallback_key)] {
+        if let Some(event) = updater.resolver().latest_event(key).await? {
+            remember_update_event(reference, event)?;
+        }
+    }
+
+    let mut candidates = Vec::new();
+    let mut last_err = None;
+    for (idx, (reference, result)) in refs.into_iter().zip(results).enumerate() {
+        let is_primary = idx == 0;
+        match result {
+            Ok(Some(event)) => {
+                let opts = UpdateCheckOptions {
+                    reference,
+                    current_version: installed.clone(),
+                    target: target.clone(),
+                    ..Default::default()
+                };
+                match updater.check_event(&event, &opts).await {
+                    Ok(check) => candidates.push((is_primary, check)),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            Ok(None) => {
+                last_err = Some(UpdateError::ReleaseNotFound(reference.to_uri()));
+            }
+            Err(err) => {
+                last_err = Some(UpdateError::Resolve(err));
+            }
+        }
+    }
+    let best = pick_best_update_check(candidates).ok_or_else(|| {
+        last_err.unwrap_or_else(|| UpdateError::ReleaseNotFound(primary.to_uri()))
+    })?;
+    Ok((updater, best))
 }
 
 fn installed_release_version(version: &str) -> &str {
@@ -212,17 +292,15 @@ fn remember_update_event(
     event: hashtree_resolver::Event,
 ) -> Result<(), UpdateError> {
     let id = event.id;
+    let uri = reference.to_uri();
     let mut guard = UPDATE_EVENTS
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map_err(|_| UpdateError::Announcement("update event cache lock poisoned".into()))?;
-    if guard
-        .as_ref()
-        .is_none_or(|(cached_ref, _)| cached_ref != reference)
-    {
-        *guard = Some((reference.clone(), UpdateEventCache::new(reference)?));
+    if !guard.contains_key(&uri) {
+        guard.insert(uri.clone(), UpdateEventCache::new(reference)?);
     }
-    let (_, cache) = guard.as_mut().ok_or_else(|| {
+    let cache = guard.get_mut(&uri).ok_or_else(|| {
         UpdateError::Announcement("update event cache was not initialized".into())
     })?;
     cache.ingest_event(event)?;
@@ -643,7 +721,13 @@ mod tests {
         assert!(remember_update_event(&reference, root(1)).is_err());
         let cache = UPDATE_EVENTS.get().unwrap().lock().unwrap();
         assert_eq!(
-            cache.as_ref().unwrap().1.latest().unwrap().as_event().id,
+            cache
+                .get(&reference.to_uri())
+                .unwrap()
+                .latest()
+                .unwrap()
+                .as_event()
+                .id,
             latest.id
         );
     }

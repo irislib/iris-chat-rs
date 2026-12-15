@@ -9,9 +9,9 @@ use futures_util::future::join_all;
 use hashtree_core::Cid;
 use hashtree_resolver::{nostr::NostrRootResolver, Event, ResolverError, RootResolver};
 use hashtree_updater::{
-    NostrEventSubscriber, PubsubRootResolver, UpdateError, UpdateEventCache, UpdateRef,
+    event_resolver_key, is_haps_resolver_key, NostrEventSubscriber, PubsubRootResolver,
+    UpdateError, UpdateEventCache, UpdateRef,
 };
-use nostr::ToBech32;
 use nostr_pubsub::{Filter, NostrEventHandler, NostrEventSubscription};
 use tokio::sync::mpsc;
 
@@ -40,16 +40,86 @@ impl AvailableUpdateResolver {
     }
 
     pub async fn ingest_event(&self, event: Event) -> Result<bool, ResolverError> {
-        let tree = event
-            .tags
-            .identifier()
-            .ok_or_else(|| ResolverError::Other("root event has no tree identifier".into()))?;
-        let key = format!("{}/{tree}", event.pubkey.to_bech32().map_err(network)?);
+        let key = event_resolver_key(&event).map_err(network)?;
         self.cache(&key)?
             .lock()
             .map_err(network)?
             .ingest_event(event)
             .map_err(network)
+    }
+
+    pub async fn resolve_event(&self, key: &str) -> Result<Option<Event>, ResolverError> {
+        let keys = [key.to_owned()];
+        self.resolve_events(&keys)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err(ResolverError::Network("empty update resolver keys".into())))
+    }
+
+    pub async fn resolve_events(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<Result<Option<Event>, ResolverError>>, ResolverError> {
+        let mut watermarks = Vec::with_capacity(keys.len());
+        for key in keys {
+            watermarks.push(self.cache(key)?);
+        }
+        let provider_results = join_all(self.providers.iter().map(|provider| {
+            let resolver = PubsubRootResolver::new(
+                Arc::new(MultiRecordingProvider {
+                    provider: provider.clone(),
+                    watermarks: watermarks.clone(),
+                }),
+                self.window,
+            );
+            async move { resolver.resolve_events(keys).await }
+        }))
+        .await;
+
+        let mut resolved = Vec::with_capacity(keys.len());
+        for key in keys {
+            let confirmed = if let Some(current) = self.latest_event(key).await? {
+                let is_confirmed = if is_haps_resolver_key(key) {
+                    provider_results.iter().any(|per_provider| {
+                        matches!(
+                            per_provider.as_ref().ok().and_then(|map| map.get(key)),
+                            Some(event)
+                                if event.id == current.id
+                                    || (event.kind == current.kind
+                                        && event.pubkey == current.pubkey
+                                        && event.tags == current.tags
+                                        && event.content == current.content)
+                        )
+                    })
+                } else if let Some(current_root) =
+                    NostrRootResolver::root_from_event(key, &current)?
+                {
+                    provider_results.iter().any(|per_provider| {
+                        matches!(
+                            per_provider.as_ref().ok().and_then(|map| map.get(key)),
+                            Some(event)
+                                if matches!(
+                                    NostrRootResolver::root_from_event(key, event),
+                                    Ok(Some(root)) if root == current_root
+                                )
+                        )
+                    })
+                } else {
+                    false
+                };
+                is_confirmed.then_some(current)
+            } else {
+                None
+            };
+            match confirmed {
+                Some(event) => resolved.push(Ok(Some(event))),
+                None => resolved.push(Err(ResolverError::Network(format!(
+                    "Update check inconclusive: no available source confirmed the current signed root for {key}"
+                )))),
+            }
+        }
+        Ok(resolved)
     }
 
     pub async fn latest_event(&self, key: &str) -> Result<Option<Event>, ResolverError> {
@@ -151,6 +221,35 @@ impl NostrEventSubscriber for RecordingProvider {
                     // The upstream cache enforces publisher, tree and event ordering.
                     if let Ok(mut cache) = watermark.lock() {
                         cache.ingest(incoming.event.clone());
+                    }
+                    handler(incoming);
+                }),
+            )
+            .await
+    }
+}
+
+struct MultiRecordingProvider {
+    provider: Arc<dyn NostrEventSubscriber>,
+    watermarks: Vec<Arc<Mutex<UpdateEventCache>>>,
+}
+
+#[async_trait]
+impl NostrEventSubscriber for MultiRecordingProvider {
+    async fn subscribe(
+        &self,
+        filters: Vec<Filter>,
+        handler: NostrEventHandler,
+    ) -> nostr_pubsub::Result<Box<dyn NostrEventSubscription>> {
+        let watermarks = self.watermarks.clone();
+        self.provider
+            .subscribe(
+                filters,
+                Arc::new(move |incoming| {
+                    for watermark in &watermarks {
+                        if let Ok(mut cache) = watermark.lock() {
+                            cache.ingest(incoming.event.clone());
+                        }
                     }
                     handler(incoming);
                 }),

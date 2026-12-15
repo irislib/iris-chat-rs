@@ -391,39 +391,50 @@ fn fetch_manifest(url: &str) -> Result<ReleaseManifest> {
 }
 
 fn preferred_app_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
-    assets
-        .iter()
-        .find(|asset| app_asset_name_matches_current_target(&asset.name))
-        .cloned()
+    for suffix in app_asset_suffixes_for_current_target() {
+        if let Some(asset) = assets
+            .iter()
+            .find(|asset| asset.name.to_ascii_lowercase().ends_with(suffix))
+        {
+            return Some(asset.clone());
+        }
+    }
+    None
 }
 
 fn preferred_secure_app_asset(manifest: &UpdateManifest) -> Option<UpdateAsset> {
-    manifest
-        .assets
-        .iter()
-        .find(|asset| app_asset_name_matches_current_target(&asset.name))
-        .cloned()
+    for suffix in app_asset_suffixes_for_current_target() {
+        if let Some(asset) = manifest
+            .assets
+            .iter()
+            .find(|asset| asset.name.to_ascii_lowercase().ends_with(suffix))
+        {
+            return Some(asset.clone());
+        }
+    }
+    None
 }
 
-fn app_asset_name_matches_current_target(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn app_asset_suffixes_for_current_target() -> &'static [&'static str] {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        lower.ends_with("-macos-arm64.app.tar.gz")
-            || lower.ends_with("-macos-arm64.dmg")
-            || lower.ends_with("-macos-arm64.zip")
+        &[
+            "-macos-arm64.app.tar.gz",
+            "-macos-arm64.dmg",
+            "-macos-arm64.zip",
+        ]
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        lower.ends_with("-linux-x64.deb") || lower.ends_with("-linux-x64.tar.gz")
+        &["-linux-x64.deb", "-linux-x64.tar.gz"]
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        lower.ends_with("-linux-arm64.deb") || lower.ends_with("-linux-arm64.tar.gz")
+        &["-linux-arm64.deb", "-linux-arm64.tar.gz"]
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        lower.ends_with("-windows-x64-setup.exe")
+        &["-windows-x64-setup.exe"]
     }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -432,9 +443,16 @@ fn app_asset_name_matches_current_target(name: &str) -> bool {
         all(target_os = "windows", target_arch = "x86_64"),
     )))]
     {
-        let _ = lower;
-        false
+        &[]
     }
+}
+
+#[cfg(test)]
+fn app_asset_name_matches_current_target(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    app_asset_suffixes_for_current_target()
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 fn display_manifest_tag(manifest: &UpdateManifest) -> String {
