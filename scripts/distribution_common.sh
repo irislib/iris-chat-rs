@@ -9,6 +9,7 @@ IRIS_HASHTREE_RELEASE_TREE="releases/iris-chat-rs"
 
 IRIS_HASHTREE_CONFIG_DIR="${IRIS_HASHTREE_CONFIG_DIR:-$HOME/.config/iris-chat/htree-release-config}"
 IRIS_HASHTREE_DATA_DIR="${IRIS_HASHTREE_DATA_DIR:-$HOME/.config/iris-chat/htree-release-data}"
+IRIS_HAPS_HOME="${IRIS_HAPS_HOME:-$IRIS_HASHTREE_DATA_DIR/haps}"
 IRIS_HASHTREE_NSEC_PATH="${IRIS_HASHTREE_NSEC_PATH:-$HOME/.config/iris-chat/htree-nsec}"
 IRIS_ZAPSTORE_NSEC_PATH="${IRIS_ZAPSTORE_NSEC_PATH:-$HOME/.config/iris-chat/zapstore-nsec}"
 

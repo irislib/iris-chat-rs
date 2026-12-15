@@ -219,7 +219,9 @@ build_cli_macos() {
 
 build_cli_linux_arm64() {
   echo "[local-release] cli-linux-arm64: building aarch64 Linux CLI in Docker"
-  IRIS_CLI_LINUX_DOCKER_BUILD=1 "$ROOT/scripts/cli-release" aarch64-unknown-linux-gnu
+  IRIS_CLI_LINUX_DOCKER_BUILD=1 \
+    IRIS_CLI_LINUX_BUILD_JOBS="${IRIS_CLI_LINUX_BUILD_JOBS:-1}" \
+    "$ROOT/scripts/cli-release" aarch64-unknown-linux-gnu
   local archive="$ROOT/dist/cli/iris-aarch64-unknown-linux-gnu.tar.gz"
   tar -tzf "$archive" | grep '^iris/iris$' >/dev/null
   tar -tzf "$archive" | grep '^iris/install.sh$' >/dev/null
@@ -348,6 +350,17 @@ try {
 }"
   scp -q "${WINDOWS_HOST}:AppData/Local/Temp/iris-chat-release-out-${TAG}/iris-chat-${TAG}-windows-x64-setup.exe" "$OUT_DIR/"
   scp -q "${WINDOWS_HOST}:AppData/Local/Temp/iris-chat-release-out-${TAG}/iris-chat-${TAG}-windows-x64.zip" "$OUT_DIR/"
+  python3 - "$OUT_DIR/iris-chat-${TAG}-windows-x64.zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    names = zf.namelist()
+bad = [n for n in names if "\\" in n or n.startswith("/")]
+if bad:
+    raise SystemExit(f"Windows ZIP contains non-POSIX entry paths: {bad[:5]}")
+for required in ("IrisChat.exe", "Resources/IrisChat.ico"):
+    if required not in names:
+        raise SystemExit(f"Windows ZIP is missing required entry: {required}")
+PY
   echo "[local-release] windows ($WINDOWS_HOST): OK"
 }
 

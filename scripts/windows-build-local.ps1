@@ -226,7 +226,29 @@ function Build-Zip {
     } else {
         [IO.Compression.CompressionLevel]::Optimal
     }
-    [IO.Compression.ZipFile]::CreateFromDirectory($publish, $output, $compressionLevel, $false)
+    $publishRoot = (Resolve-Path $publish).ProviderPath.TrimEnd('\', '/')
+    $prefix = "$publishRoot\"
+    $files = Get-ChildItem -Path $publishRoot -File -Recurse | Sort-Object FullName
+    $archive = [IO.Compression.ZipFile]::Open($output, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($file in $files) {
+            if (-not $file.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Unexpected file outside publish directory: $($file.FullName)"
+            }
+            $relative = $file.FullName.Substring($prefix.Length).Replace('\', '/')
+            if ([string]::IsNullOrWhiteSpace($relative) -or $relative.Contains('\') -or $relative.StartsWith('/')) {
+                throw "Invalid ZIP entry path: $relative"
+            }
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive,
+                $file.FullName,
+                $relative,
+                $compressionLevel
+            )
+        }
+    } finally {
+        $archive.Dispose()
+    }
     if (-not (Test-Path $output)) { throw "ZIP was not produced: $output" }
     Write-Output $output
 }

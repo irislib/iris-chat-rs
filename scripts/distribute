@@ -46,6 +46,7 @@ Local publishing paths:
   IRIS_HASHTREE_NSEC_PATH      ~/.config/iris-chat/htree-nsec
   IRIS_HASHTREE_CONFIG_DIR     ~/.config/iris-chat/htree-release-config
   IRIS_HASHTREE_DATA_DIR       ~/.config/iris-chat/htree-release-data
+  IRIS_HAPS_HOME               $IRIS_HASHTREE_DATA_DIR/haps (override for shared publisher Haps home)
   IRIS_HASHTREE_EXPECTED_ROOT  Verified current release-tree CID (required to publish)
   IRIS_ZAPSTORE_NSEC_PATH      ~/.config/iris-chat/zapstore-nsec
   IRIS_ANDROID_UPGRADE_RECEIPT Passing previous-release upgrade receipt (Hashtree/Zapstore)
@@ -471,7 +472,7 @@ publish_hashtree() {
   "$ROOT/scripts/release-manifest.py" "${stage_args[@]}"
   write_cli_installer "$stage_dir/install.sh" "$(hashtree_gateway_base_url "$TAG")" "$TAG"
   local haps_args=(import-release "$stage_dir" --config "$ROOT/haps-release.json" --tag "$TAG" --key-file "$IRIS_HASHTREE_NSEC_PATH")
-  HAPS_HOME="$IRIS_HASHTREE_DATA_DIR/haps" haps "${haps_args[@]}" --check
+  HAPS_HOME="$IRIS_HAPS_HOME" haps "${haps_args[@]}" --check
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     echo "Hashtree and Haps preflight passed for $TAG ($IRIS_HASHTREE_PUBLISHER_NPUB)."
     return
@@ -482,7 +483,7 @@ publish_hashtree() {
   HTREE_DATA_DIR="$IRIS_HASHTREE_DATA_DIR" \
   HTREE_PREFER_LOCAL_DAEMON=false \
   HTREE_LOCAL_DAEMON_ONLY=false \
-  HAPS_HOME="$IRIS_HASHTREE_DATA_DIR/haps" \
+  HAPS_HOME="$IRIS_HAPS_HOME" \
     env -u NOSTR_RELAYS haps "${haps_args[@]}" --publish-source
 
   ensure_hashtree_daemon
@@ -505,7 +506,7 @@ publish_hashtree() {
   HTREE_DATA_DIR="$IRIS_HASHTREE_DATA_DIR" \
   HTREE_PREFER_LOCAL_DAEMON=false \
   HTREE_LOCAL_DAEMON_ONLY=false \
-  HAPS_HOME="$IRIS_HASHTREE_DATA_DIR/haps" \
+  HAPS_HOME="$IRIS_HAPS_HOME" \
     env -u NOSTR_RELAYS haps "${haps_args[@]}" --publish
   echo "Published $TAG to Hashtree: $(hashtree_gateway_base_url "$TAG")"
 }

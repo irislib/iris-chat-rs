@@ -150,7 +150,8 @@ class DistributeTests(unittest.TestCase):
             assert pathlib.Path(args[1], 'release.json').is_file()
             assert args[args.index('--tag') + 1] == os.environ['FAKE_TAG']
             assert args[args.index('--key-file') + 1] == os.environ['IRIS_HASHTREE_NSEC_PATH']
-            assert os.environ['HAPS_HOME'] == os.environ['IRIS_HASHTREE_DATA_DIR'] + '/haps'
+            expected_haps_home = os.environ.get('IRIS_HAPS_HOME') or (os.environ['IRIS_HASHTREE_DATA_DIR'] + '/haps')
+            assert os.environ['HAPS_HOME'] == expected_haps_home, (os.environ['HAPS_HOME'], expected_haps_home)
             if os.environ.get('FAKE_REQUIRE_ASSET_LINKS') == '1':
                 supplied = pathlib.Path(os.environ['FAKE_RELEASE_DIR'])
                 staged = pathlib.Path(args[1], 'assets')
@@ -927,6 +928,13 @@ class DistributeTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("--tag must be an explicit release-date tag", result.stderr)
+
+    def test_hashtree_forwards_explicit_iris_haps_home(self) -> None:
+        env = self.environment()
+        env["IRIS_HAPS_HOME"] = str(self.root / "shared-haps-home")
+        result = self.run_distribution("hashtree", "--check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Hashtree and Haps preflight passed", result.stdout)
 
     def test_all_channel_publishes_all_targets_without_github(self) -> None:
         check = self.run_distribution("all", "--check")
