@@ -2,6 +2,31 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
+## v2026.12.15.1
+
+### GitHub
+
+- Package the Windows portable ZIP with standard forward-slash paths (`Resources/IrisChat.ico`) for Haps distribution and validate ZIP entry paths during local release builds.
+- Fix Android R8 release WebRTC calls by keeping `org.jni_zero` classes, synchronize 3-second call keyframes, render remote call video aspect-fit on Android, and mirror desktop local camera previews while auto-unmirroring rear cameras.
+- Cap FIPS WebRTC connections, gate 0-relay STUN/Nostr discovery, remove 2-second advert polling, and harden Apple BLE bootstrap retry scheduling against spin loops.
+- Keep desktop update action buttons clickable during silent background auto-checks and report missing platform assets with a **Download page** action instead of a generic check failure.
+- Upgrade `nostr-double-ratchet` to `0.0.182`, `iris-chat-protocol` to `0.3.23`, and `nostr-social-graph` to `0.2.7` with refreshed `socialGraph.bin`.
+- Includes the unpublished `v2026.12.7.2` changes: direct iOS Share Extension sending, descriptive pasted attachment names, removal of the persistent mobile offline banner, Apple BLE disconnect spin-loop fix, Hashtree `0.5.18` crates, and Sirius Business Ltd local-first publishing.
+- **Android signing key migration:** Android APKs are now signed with the Sirius Business Ltd release key. Users upgrading from `v2026.12.6.1` or earlier should back up their secret key, uninstall the previous app, and install `v2026.12.15.1`.
+
+### Apple
+
+- Send shared links, photos, and files directly from the iPhone Share sheet without having to open Iris Chat first.
+- Keep descriptive file names when pasting images and files on iPhone and Mac, and remove the persistent offline banner on iPhone while keeping pending indicators on unsent messages.
+- Mirror your own camera preview on Mac video calls and keep rear cameras unmirrored.
+- Fix Bluetooth disconnect and bootstrap retry loops on iPhone and Mac for lower battery and CPU use, and improve Mac update button responsiveness.
+
+### Zapstore
+
+- Fix video and voice calls in release builds, keep call video crisp with regular keyframes and proper aspect-fit framing, and lower background network and battery use.
+- Remove the persistent offline banner so chats stay quieter when you lose signal, while unsent messages still show a pending icon, and fix nearby badge matching.
+- Note: Android builds now use the Sirius Business Ltd signing key. If updating from `v2026.12.6.1` or earlier, back up your secret key, uninstall the old version, and install this release.
+
 ## v2026.12.15
 
 ### GitHub
