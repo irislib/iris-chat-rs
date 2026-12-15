@@ -220,6 +220,7 @@ function Build-Zip {
     New-Item -ItemType Directory -Force -Path $Dist | Out-Null
     $output = Join-Path $Dist "iris-chat-v$VersionName-windows-x64.zip"
     Remove-Item $output -Force -ErrorAction SilentlyContinue
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $compressionLevel = if ([Enum]::GetNames([IO.Compression.CompressionLevel]) -contains 'SmallestSize') {
         [IO.Compression.CompressionLevel]::SmallestSize
