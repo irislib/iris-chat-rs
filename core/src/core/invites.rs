@@ -610,7 +610,7 @@ impl AppCore {
         self.accept_invite_input(invite_input, None, None);
     }
 
-    fn accept_invite_input(
+    pub(super) fn accept_invite_input(
         &mut self,
         invite_input: &str,
         record: Option<crate::invite_record::InviteRecord>,
@@ -905,17 +905,32 @@ impl AppCore {
         {
             return true;
         }
-        let message = match value.get("status").and_then(|v| v.as_str()) {
-            Some("added" | "already-member") => "Joining group…",
-            Some("expired") => "This invite has expired.",
-            Some("full") => "This invite has reached its use limit.",
-            Some("used") => "This invite has already been used.",
-            Some("unavailable") => "This invite is no longer available.",
+        let (message, clear_pending) = match value.get("status").and_then(|v| v.as_str()) {
+            Some("added" | "already-member") => ("Joining group…", false),
+            Some("expired") => ("This invite has expired.", true),
+            Some("full") => ("This invite has reached its use limit.", true),
+            Some("used") => ("This invite has already been used.", true),
+            Some("unavailable") => ("This invite is no longer available.", true),
             _ => return true,
         };
+        if clear_pending {
+            let _ = self.take_pending_group_invite(group_id);
+        }
         self.state.toast = Some(message.to_string());
         self.emit_state();
         true
+    }
+
+    pub(super) fn take_pending_group_invite(&self, group_id: &str) -> bool {
+        let key = format!("pending-group-invite-v1/{group_id}");
+        let Ok(storage) = self.private_chat_invite_storage() else {
+            return false;
+        };
+        let exists = storage.get(&key).ok().flatten().is_some();
+        if exists {
+            let _ = storage.del(&key);
+        }
+        exists
     }
 
     pub(super) fn reset_pending_invite_acceptance(&mut self) {

@@ -1,6 +1,16 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(in crate::core) const GROUP_INVITE_JOIN_NOTICE_KIND: u32 = 10463;
+const GROUP_MEMBER_ADDED_SUFFIX: &str = " was added to the group";
+const GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX: &str = " joined via invite link";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupMemberAddSource {
+    DirectAdd,
+    InviteLink,
+}
+
 impl AppCore {
     pub(super) fn create_group(&mut self, name: &str, member_inputs: &[String]) {
         self.create_group_inner(name, member_inputs, None);
@@ -426,9 +436,24 @@ impl AppCore {
         group: GroupSnapshot,
         debug_category: &'static str,
     ) {
+        self.apply_local_group_snapshot_with_add_source(
+            previous,
+            group,
+            debug_category,
+            GroupMemberAddSource::DirectAdd,
+        );
+    }
+
+    pub(super) fn apply_local_group_snapshot_with_add_source(
+        &mut self,
+        previous: Option<&GroupSnapshot>,
+        group: GroupSnapshot,
+        debug_category: &'static str,
+        add_source: GroupMemberAddSource,
+    ) {
         self.apply_group_roster_snapshot(group.clone(), unix_now().get());
         self.push_debug_log(debug_category, group.group_id.clone());
-        self.apply_group_metadata_notice(previous, &group);
+        self.apply_group_metadata_notice_with_add_source(previous, &group, add_source);
         self.publish_group_roster_fact(&group);
         self.request_protocol_subscription_refresh();
         self.broadcast_device_sync_snapshot();
@@ -653,15 +678,153 @@ impl AppCore {
                     created_at_secs,
                 );
             }
+            GROUP_INVITE_JOIN_NOTICE_KIND => {
+                self.apply_group_invite_join_notice(chat_id, sender_owner, &runtime_rumor.content);
+            }
             _ => {}
         }
         true
+    }
+
+    pub(super) fn send_group_invite_join_notice(
+        &mut self,
+        group_id: &str,
+        member: PublicKey,
+        revision: u64,
+    ) {
+        let content = serde_json::json!({
+            "v": 1,
+            "member": member.to_hex(),
+            "revision": revision,
+        })
+        .to_string();
+        self.send_group_event(
+            &group_chat_id(group_id),
+            GROUP_INVITE_JOIN_NOTICE_KIND,
+            &content,
+            Vec::new(),
+            None,
+        );
+    }
+
+    pub(super) fn apply_group_invite_join_notice(
+        &mut self,
+        chat_id: &str,
+        sender_owner: PublicKey,
+        content: &str,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Notice {
+            v: u8,
+            member: String,
+            revision: u64,
+        }
+        if content.len() > 512 {
+            return;
+        }
+        let Ok(notice) = serde_json::from_str::<Notice>(content) else {
+            return;
+        };
+        if notice.v != 1 || notice.revision == 0 {
+            return;
+        }
+        let Ok(member_pk) = PublicKey::from_hex(&notice.member) else {
+            return;
+        };
+        let Some(group_id) = parse_group_id_from_chat_id(chat_id) else {
+            return;
+        };
+        let Some(group) = self.groups.get(&group_id) else {
+            return;
+        };
+        let sender_ndr = NdrOwnerPubkey::from_bytes(sender_owner.to_bytes());
+        let member_ndr = NdrOwnerPubkey::from_bytes(member_pk.to_bytes());
+        if !group.admins.contains(&sender_ndr)
+            || !group.members.contains(&member_ndr)
+            || notice.revision > group.revision
+        {
+            return;
+        }
+        let member_hex = member_pk.to_hex();
+        let is_local_member = self
+            .logged_in
+            .as_ref()
+            .is_some_and(|local| local.owner_pubkey == member_pk);
+        if is_local_member {
+            if group.created_by == member_ndr {
+                return;
+            }
+            if let Some(thread) = self.threads.get_mut(chat_id) {
+                if let Some(message) = thread.messages.iter_mut().find(|message| {
+                    message.kind == ChatMessageKind::System
+                        && message.author == "Iris"
+                        && message.body.starts_with("Group created: ")
+                }) {
+                    message.body = "You joined via invite link".to_string();
+                }
+            }
+            return;
+        }
+        let tracked = self
+            .group_member_add_notice_ids
+            .get(&(group_id.clone(), member_hex.clone()))
+            .cloned();
+        let member_left_notice =
+            format!("{} left the group", self.owner_display_label(&member_hex));
+        let Some(thread) = self.threads.get_mut(chat_id) else {
+            return;
+        };
+        if let Some((prev_rev, added_rev, message_id)) = tracked {
+            if prev_rev < notice.revision && notice.revision <= added_rev {
+                if let Some(message) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|message| message.id == message_id)
+                {
+                    if let Some(prefix) = message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX) {
+                        message.body = format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
+                    }
+                }
+            }
+            return;
+        }
+        for message in thread.messages.iter_mut().rev() {
+            if message.kind != ChatMessageKind::System || message.author != "Iris" {
+                continue;
+            }
+            if message.system_notice_owner_pubkey_hex.as_deref() == Some(member_hex.as_str()) {
+                if let Some(prefix) = message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX) {
+                    message.body = format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
+                }
+                break;
+            }
+            if message.body == member_left_notice
+                || message.body == "You were removed from the group"
+            {
+                break;
+            }
+        }
     }
 
     pub(super) fn apply_group_metadata_notice(
         &mut self,
         previous: Option<&GroupSnapshot>,
         group: &GroupSnapshot,
+    ) {
+        self.apply_group_metadata_notice_with_add_source(
+            previous,
+            group,
+            GroupMemberAddSource::DirectAdd,
+        );
+    }
+
+    pub(super) fn apply_group_metadata_notice_with_add_source(
+        &mut self,
+        previous: Option<&GroupSnapshot>,
+        group: &GroupSnapshot,
+        add_source: GroupMemberAddSource,
     ) {
         let chat_id = group_chat_id(&group.group_id);
         let now = unix_now().get();
@@ -670,7 +833,15 @@ impl AppCore {
                 self.push_system_notice(&chat_id, "You were removed from the group".into(), now)
             }
             None => {
-                self.push_system_notice(&chat_id, format!("Group created: {}", group.name), now)
+                let joined_via_invite = self.logged_in.as_ref().is_some_and(|local| {
+                    local.owner_pubkey.to_bytes() != group.created_by.to_bytes()
+                }) && self.take_pending_group_invite(&group.group_id);
+                let notice = if joined_via_invite {
+                    "You joined via invite link".to_string()
+                } else {
+                    format!("Group created: {}", group.name)
+                };
+                self.push_system_notice(&chat_id, notice, now)
             }
             Some(previous) => {
                 if previous.name != group.name {
@@ -699,26 +870,49 @@ impl AppCore {
                     }
                 };
                 if let Some(added_label) = added_label {
-                    let verb = if added_members.len() == 1 {
-                        "was"
+                    let body = if add_source == GroupMemberAddSource::InviteLink
+                        && added_members.len() == 1
+                    {
+                        format!("{added_label}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}")
                     } else {
-                        "were"
+                        let verb = if added_members.len() == 1 {
+                            "was"
+                        } else {
+                            "were"
+                        };
+                        format!("{added_label} {verb} added to the group")
                     };
-                    self.push_system_notice_with_profile(
+                    let single_added = match added_members.as_slice() {
+                        [owner] => Some(owner.to_string()),
+                        _ => None,
+                    };
+                    let inserted_id = self.push_system_notice_with_profile(
                         &chat_id,
-                        format!("{added_label} {verb} added to the group"),
+                        body,
                         now,
-                        match added_members.as_slice() {
-                            [owner] => Some(owner.to_string()),
-                            _ => None,
-                        },
+                        single_added.clone(),
                     );
+                    if let (GroupMemberAddSource::DirectAdd, Some(owner_hex), Some(message_id)) =
+                        (add_source, single_added, inserted_id)
+                    {
+                        self.group_member_add_notice_ids.insert(
+                            (group.group_id.clone(), owner_hex),
+                            (previous.revision, group.revision, message_id),
+                        );
+                    } else {
+                        for owner in &added_members {
+                            self.group_member_add_notice_ids
+                                .remove(&(group.group_id.clone(), owner.to_string()));
+                        }
+                    }
                 }
                 for owner in previous
                     .members
                     .iter()
                     .filter(|owner| !group.members.iter().any(|existing| existing == *owner))
                 {
+                    self.group_member_add_notice_ids
+                        .remove(&(group.group_id.clone(), owner.to_string()));
                     let notice = if self
                         .logged_in
                         .as_ref()

@@ -45,6 +45,7 @@ impl AppCore {
         self.reset_direct_chat_capability_runtime();
         self.reset_user_discovery_runtime();
         self.groups.clear();
+        self.group_member_add_notice_ids.clear();
         self.group_pictures.clear();
         self.chat_message_ttl_seconds.clear();
         self.recent_handshake_peers.clear();

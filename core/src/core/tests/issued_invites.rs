@@ -188,6 +188,15 @@ fn native_group_invite_retry_repairs_interrupted_membership_projection() {
     assert!(core.groups[&group_id]
         .members
         .contains(&NdrOwnerPubkey::from_bytes(peer.to_bytes())));
+    let chat_id = group_chat_id(&group_id);
+    assert!(
+        core.threads[&chat_id].messages.iter().any(|message| {
+            message.kind == ChatMessageKind::System
+                && message.body.ends_with(" joined via invite link")
+                && message.system_notice_owner_pubkey_hex.as_deref() == Some(peer.to_hex().as_str())
+        }),
+        "Recovered invite admission must show joined via invite link"
+    );
 }
 
 #[test]
@@ -327,4 +336,369 @@ fn native_personal_invite_rewrapped_response_cannot_reset_a_session() {
         .unwrap()
         .url
         .contains("/#/nhash1"));
+}
+
+#[test]
+fn group_invite_join_notice_propagates_privately_to_members_siblings_and_joiner() {
+    // Owner 0 = Admin (devices 0 & 1), Owner 1 = Bob (device 2), Owner 2 = Carol (devices 3 & 4).
+    let mut farm = GroupScaleFarm::new(&[2, 1, 2]);
+    let admin_owner = farm.owners[0].public_key();
+    let bob_owner = farm.owners[1].public_key();
+    let carol_owner = farm.owners[2].public_key();
+    for device in &mut farm.devices {
+        for (pk, name) in [
+            (admin_owner, "Admin"),
+            (bob_owner, "Bob"),
+            (carol_owner, "Carol"),
+        ] {
+            device.core.owner_profiles.insert(
+                pk.to_hex(),
+                OwnerProfileRecord {
+                    display_name: Some(name.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    farm.pump();
+    farm.devices[0].core.create_group("Picnic", &[]);
+    let group_id = farm.devices[0].core.groups.keys().next().unwrap().clone();
+    let chat_id = group_chat_id(&group_id);
+    farm.pump();
+    farm.retry();
+
+    // Direct add of Bob must stay "Bob was added to the group".
+    farm.add_members(&group_id, 1..2);
+    farm.retry();
+    for admin_slot in [0, 1] {
+        assert!(
+            farm.devices[admin_slot].core.threads[&chat_id]
+                .messages
+                .iter()
+                .any(|m| {
+                    m.kind == ChatMessageKind::System
+                        && m.body == "Bob was added to the group"
+                        && m.system_notice_owner_pubkey_hex.as_deref()
+                            == Some(bob_owner.to_hex().as_str())
+                }),
+            "direct add on admin device {admin_slot} must keep 'was added to the group'"
+        );
+    }
+
+    // Bob's chat is not open so unread tracking is exercised across the refinement.
+    farm.devices[2].core.active_chat_id = None;
+    let bob_unread_before = farm.devices[2].core.threads[&chat_id].unread_count;
+
+    // Issue a group invite on admin device 0 and have Carol join through the real invite flow.
+    let (_, issued) =
+        publish_issued_invite_for_test(&mut farm.devices[0].core, Some(&group_id), Some(10), None);
+    let invite_token = issued.record.token.clone().unwrap();
+    let pending_before: HashSet<String> = farm.devices[0]
+        .core
+        .pending_relay_publishes
+        .keys()
+        .cloned()
+        .collect();
+    let raw_before = farm.history.len();
+
+    // Carol records her pending invite and joins via the real invite handshake + kind 10461.
+    let invite_url = issued.record.legacy_url().unwrap();
+    farm.devices[3]
+        .core
+        .accept_invite_input(&invite_url, Some(issued.record.clone()), None);
+    assert!(matches!(
+        farm.devices[3].core.state.toast.as_deref(),
+        Some("Verifying the invite owner's device…" | "Waiting for the group admin to connect…")
+    ));
+
+    // Pump Carol's verification + invite handshake + join request to Admin, then
+    // pump Admin's admission + encrypted kind 10463 control to Bob, sibling, and Carol.
+    farm.pump();
+    farm.retry();
+    farm.pump();
+    farm.retry();
+
+    // Wire-level privacy inspection over all events published during Carol's join.
+    let admin_sender_keys = farm.devices[0]
+        .core
+        .protocol_engine
+        .as_ref()
+        .unwrap()
+        .known_group_sender_event_pubkeys();
+    let admin_device_hex = farm.devices[0].keys.public_key().to_hex();
+    let admin_owner_hex = admin_owner.to_hex();
+    let carol_owner_hex = carol_owner.to_hex();
+    let new_events = &farm.history[raw_before..];
+    assert!(
+        new_events
+            .iter()
+            .any(|event| admin_sender_keys.contains(&event.pubkey)
+                && event.kind.as_u16() as u32 == MESSAGE_EVENT_KIND),
+        "admin admission must publish the encrypted kind 10463 control under its anonymous per-group sender key"
+    );
+    for event in new_events {
+        assert_ne!(
+            event.kind.as_u16(),
+            groups::GROUP_INVITE_JOIN_NOTICE_KIND as u16,
+            "control kind 10463 must never appear unencrypted on the outer wire"
+        );
+        assert_ne!(event.kind.as_u16(), 10461);
+        assert_ne!(event.kind.as_u16(), 10462);
+        if event.kind.as_u16() as u32 == MESSAGE_EVENT_KIND {
+            let serialized = serde_json::to_string(event).unwrap();
+            assert!(
+                event.tags.public_keys().next().is_none(),
+                "kind 1060 events must never carry recipient p tags"
+            );
+            assert!(
+                !serialized.contains(&invite_token),
+                "outer event must never leak the invite token"
+            );
+            assert!(
+                !serialized.contains(&group_id),
+                "outer event must never leak the group ID"
+            );
+            if admin_sender_keys.contains(&event.pubkey) {
+                assert_ne!(event.pubkey.to_hex(), admin_owner_hex);
+                assert_ne!(event.pubkey.to_hex(), admin_device_hex);
+                assert_ne!(event.pubkey.to_hex(), carol_owner_hex);
+            }
+        }
+    }
+    assert!(farm.devices[0]
+        .core
+        .pending_relay_publishes
+        .keys()
+        .filter(|id| !pending_before.contains(*id))
+        .all(|id| {
+            let event: Event =
+                serde_json::from_str(&farm.devices[0].core.pending_relay_publishes[id].event_json)
+                    .unwrap();
+            event.kind.as_u16() != groups::GROUP_INVITE_JOIN_NOTICE_KIND as u16
+        }));
+
+    // Admin device 0, admin sibling device 1, and Bob (device 2) all show
+    // "Carol joined via invite link" with a single profile-linked system notice.
+    for slot in [0, 1, 2] {
+        let notices: Vec<_> = farm.devices[slot].core.threads[&chat_id]
+            .messages
+            .iter()
+            .filter(|m| {
+                m.kind == ChatMessageKind::System
+                    && m.system_notice_owner_pubkey_hex.as_deref() == Some(carol_owner_hex.as_str())
+            })
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "device {slot} must have exactly one join notice for Carol (no duplicates)"
+        );
+        assert_eq!(
+            notices[0].body, "Carol joined via invite link",
+            "device {slot} must show invite-link join wording"
+        );
+        farm.devices[slot].core.rebuild_state();
+        assert_eq!(
+            farm.devices[slot]
+                .core
+                .state
+                .chat_list
+                .iter()
+                .find(|chat| chat.chat_id == chat_id)
+                .unwrap()
+                .last_message_preview
+                .as_deref(),
+            Some("Carol joined via invite link"),
+            "device {slot} chat preview must reflect invite-link join wording"
+        );
+    }
+
+    // Upgrading Bob's notice in place must not double-count unread messages.
+    assert_eq!(
+        farm.devices[2].core.threads[&chat_id].unread_count,
+        bob_unread_before + 1
+    );
+
+    // Carol (both her joining device 3 and linked sibling device 4) sees
+    // "You joined via invite link" instead of "Group created: Picnic".
+    for carol_slot in [3, 4] {
+        let carol_system: Vec<_> = farm.devices[carol_slot].core.threads[&chat_id]
+            .messages
+            .iter()
+            .filter(|m| m.kind == ChatMessageKind::System)
+            .map(|m| m.body.as_str())
+            .collect();
+        assert_eq!(
+            carol_system,
+            vec!["You joined via invite link"],
+            "joiner device {carol_slot} must show 'You joined via invite link'"
+        );
+    }
+
+    // Verify SQLite persistence keeps the upgraded notice body on Bob's device.
+    farm.devices[2].core.persist_best_effort_inner();
+    let conn = farm.devices[2].core.app_store.shared();
+    let conn = conn.lock().unwrap();
+    let restored = storage::load_recent_messages(&conn, &chat_id, 50).unwrap();
+    assert!(
+        restored.iter().any(|m| {
+            m.body == "Carol joined via invite link"
+                && m.system_notice_owner_pubkey_hex.as_deref() == Some(carol_owner_hex.as_str())
+        }),
+        "upgraded invite-link notice must be persisted to SQLite"
+    );
+
+    // Verify mobile push never raises a visible alert for kind 10463.
+    let push_kind = groups::GROUP_INVITE_JOIN_NOTICE_KIND as u64;
+    let resolution = decrypt_mobile_push_notification(
+        farm.devices[2]._dir.path().to_string_lossy().into_owned(),
+        bob_owner.to_hex(),
+        farm.devices[2].keys.secret_key().to_secret_hex(),
+        serde_json::json!({
+            "event": new_events.iter().find(|e| admin_sender_keys.contains(&e.pubkey)).unwrap(),
+            "title": "Iris Chat",
+            "body": "New message",
+        })
+        .to_string(),
+    );
+    assert!(
+        !resolution.should_show,
+        "group invite join notice (kind {push_kind}) must never show a foreground mobile push"
+    );
+}
+
+#[test]
+fn group_invite_join_notice_rejects_non_admin_and_stale_revisions_and_clears_rejected_pending() {
+    let admin = Keys::generate();
+    let admin_device = Keys::generate();
+    let bob = Keys::generate();
+    let carol = Keys::generate();
+    let dave = Keys::generate();
+    let mut core = logged_in_test_core("invite-notice-guard", &bob, &Keys::generate());
+    for (pk, name) in [
+        (admin.public_key(), "Admin"),
+        (bob.public_key(), "Bob"),
+        (carol.public_key(), "Carol"),
+        (dave.public_key(), "Dave"),
+    ] {
+        core.owner_profiles.insert(
+            pk.to_hex(),
+            OwnerProfileRecord {
+                display_name: Some(name.to_string()),
+                ..Default::default()
+            },
+        );
+    }
+    let group_id = "guarded-group";
+    let chat_id = group_chat_id(group_id);
+    let rev1 = test_group_snapshot(
+        group_id,
+        "Crew",
+        admin.public_key(),
+        vec![admin.public_key(), bob.public_key()],
+        vec![admin.public_key()],
+        1,
+    );
+    core.apply_group_decrypted_event(GroupIncomingEvent::MetadataUpdated(rev1.clone()));
+
+    // Rev 2: Carol is added (manually or via invite).
+    let mut rev2 = rev1.clone();
+    rev2.revision = 2;
+    rev2.members.push(ndr_owner_pubkey(carol.public_key()));
+    core.apply_group_decrypted_event(GroupIncomingEvent::MetadataUpdated(rev2.clone()));
+
+    // Non-admin (Dave/Bob) cannot rewrite Carol's notice.
+    let forge = serde_json::json!({
+        "v": 1,
+        "member": carol.public_key().to_hex(),
+        "revision": 2,
+    })
+    .to_string();
+    core.apply_group_invite_join_notice(&chat_id, bob.public_key(), &forge);
+    assert_eq!(
+        core.threads[&chat_id].messages.last().unwrap().body,
+        "Carol was added to the group"
+    );
+
+    // Rev 3: Carol leaves. Rev 4: Carol is manually re-added.
+    let mut rev3 = rev2.clone();
+    rev3.revision = 3;
+    rev3.members
+        .retain(|m| *m != ndr_owner_pubkey(carol.public_key()));
+    core.apply_group_decrypted_event(GroupIncomingEvent::MetadataUpdated(rev3.clone()));
+    let mut rev4 = rev3.clone();
+    rev4.revision = 4;
+    rev4.members.push(ndr_owner_pubkey(carol.public_key()));
+    core.apply_group_decrypted_event(GroupIncomingEvent::MetadataUpdated(rev4));
+
+    // A stale rev-2 invite-join control from Admin must NOT rewrite rev-4's manual re-add.
+    core.apply_group_invite_join_notice(&chat_id, admin.public_key(), &forge);
+    assert_eq!(
+        core.threads[&chat_id].messages.last().unwrap().body,
+        "Carol was added to the group"
+    );
+
+    // After a restart (empty in-memory map), a valid rev-4 admin control still upgrades rev-4.
+    core.group_member_add_notice_ids.clear();
+    let rev4_notice = serde_json::json!({
+        "v": 1,
+        "member": carol.public_key().to_hex(),
+        "revision": 4,
+    })
+    .to_string();
+    core.apply_group_invite_join_notice(&chat_id, admin.public_key(), &rev4_notice);
+    assert_eq!(
+        core.threads[&chat_id].messages.last().unwrap().body,
+        "Carol joined via invite link"
+    );
+    // Earlier rev-2 manual add before Carol left must remain untouched.
+    assert!(
+        core.threads[&chat_id]
+            .messages
+            .iter()
+            .any(|m| m.body == "Carol was added to the group"),
+        "historical manual add before removal must not be rewritten"
+    );
+
+    // Rejected group invite clears pending-group-invite-v1 so a later manual add
+    // does not show "You joined via invite link".
+    let mut joiner = logged_in_test_core("invite-rejected-pending", &dave, &Keys::generate());
+    let mut admin_core = logged_in_test_core("invite-rejected-admin", &admin, &admin_device);
+    admin_core.create_group("Picnic", &[]);
+    let picnic_id = admin_core.groups.keys().next().unwrap().clone();
+    let (_, issued) =
+        publish_issued_invite_for_test(&mut admin_core, Some(&picnic_id), Some(1), None);
+    joiner
+        .private_chat_invite_storage()
+        .unwrap()
+        .put(
+            &format!("pending-group-invite-v1/{picnic_id}"),
+            serde_json::to_string(&issued.record).unwrap(),
+        )
+        .unwrap();
+    let rejected = serde_json::json!({
+        "v": 1,
+        "groupId": picnic_id,
+        "token": issued.record.token,
+        "status": "expired",
+    })
+    .to_string();
+    assert!(joiner.receive_group_invite_result(
+        admin.public_key(),
+        Some(admin_device.public_key()),
+        &rejected
+    ));
+    let manual_add = test_group_snapshot(
+        &picnic_id,
+        "Picnic",
+        admin.public_key(),
+        vec![admin.public_key(), dave.public_key()],
+        vec![admin.public_key()],
+        2,
+    );
+    joiner.apply_group_decrypted_event(GroupIncomingEvent::MetadataUpdated(manual_add));
+    assert_eq!(
+        joiner.threads[&group_chat_id(&picnic_id)].messages[0].body,
+        "Group created: Picnic"
+    );
 }

@@ -160,6 +160,7 @@ impl AppCore {
             host_ble_attached: false,
             fips_nearby_links: Vec::new(),
             nearby_group_wakes_sent: Default::default(),
+            group_member_add_notice_ids: BTreeMap::new(),
             recent_nearby_peers: BTreeMap::new(),
             native_lan_discovery_active: false,
             native_lan_peers: Arc::new(RwLock::new(BTreeMap::new())),

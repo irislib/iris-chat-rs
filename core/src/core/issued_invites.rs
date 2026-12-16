@@ -477,7 +477,21 @@ impl AppCore {
             if previous.as_ref().is_none_or(|old| {
                 (old.revision, old.updated_at) < (group.revision, group.updated_at)
             }) {
-                self.apply_local_group_snapshot(previous.as_ref(), group, "group.invite_restored");
+                let restored_invite_member =
+                    self.restored_group_invite_member(previous.as_ref(), &group);
+                self.apply_local_group_snapshot_with_add_source(
+                    previous.as_ref(),
+                    group.clone(),
+                    "group.invite_restored",
+                    if restored_invite_member.is_some() {
+                        groups::GroupMemberAddSource::InviteLink
+                    } else {
+                        groups::GroupMemberAddSource::DirectAdd
+                    },
+                );
+                if let Some(member) = restored_invite_member {
+                    self.send_group_invite_join_notice(group_id, member, group.revision);
+                }
             }
         }
         let correct_device = self.logged_in.as_ref().is_some_and(|l| {
@@ -522,8 +536,39 @@ impl AppCore {
         let result = engine.admit_group_invite_member(group_id, token, sender, record.max_uses)?;
         self.process_protocol_engine_effects(result.effects);
         if let Some(snapshot) = result.snapshot {
-            self.apply_local_group_snapshot(Some(&previous), snapshot, "group.invite_admitted");
+            let revision = snapshot.revision;
+            self.apply_local_group_snapshot_with_add_source(
+                Some(&previous),
+                snapshot,
+                "group.invite_admitted",
+                groups::GroupMemberAddSource::InviteLink,
+            );
+            self.send_group_invite_join_notice(group_id, sender, revision);
         }
         Ok("added")
+    }
+
+    fn restored_group_invite_member(
+        &self,
+        previous: Option<&GroupSnapshot>,
+        group: &GroupSnapshot,
+    ) -> Option<PublicKey> {
+        let old = previous?;
+        let added: Vec<_> = group
+            .members
+            .iter()
+            .filter(|owner| !old.members.iter().any(|existing| existing == *owner))
+            .collect();
+        let [member] = added.as_slice() else {
+            return None;
+        };
+        let member_pk = PublicKey::from_slice(&member.to_bytes()).ok()?;
+        let engine = self.protocol_engine.as_ref()?;
+        self.issued_invites
+            .values()
+            .filter(|invite| invite.record.group_id.as_deref() == Some(group.group_id.as_str()))
+            .filter_map(|invite| invite.record.token.as_deref())
+            .any(|token| engine.group_invite_used_by(&group.group_id, token, member_pk))
+            .then_some(member_pk)
     }
 }

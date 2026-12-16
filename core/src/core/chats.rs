@@ -931,7 +931,7 @@ impl AppCore {
         body: String,
         created_at_secs: u64,
         system_notice_owner_pubkey_hex: Option<String>,
-    ) {
+    ) -> Option<String> {
         let message_id = self.allocate_message_id();
         let should_count_unread = !self.is_chat_visible(chat_id);
         let thread = self
@@ -954,7 +954,7 @@ impl AppCore {
                     && message.system_notice_owner_pubkey_hex == system_notice_owner_pubkey_hex
             })
         {
-            return;
+            return None;
         }
         if should_count_unread {
             thread.unread_count = thread.unread_count.saturating_add(1);
@@ -966,7 +966,7 @@ impl AppCore {
             system_notice_owner_pubkey_hex,
             direct_transfer: None,
             call: None,
-            id: message_id,
+            id: message_id.clone(),
             chat_id: chat_id.to_string(),
             kind: ChatMessageKind::System,
             author: "Iris".to_string(),
@@ -985,6 +985,7 @@ impl AppCore {
             source_event_id: None,
         });
         self.bump_typing_floor(chat_id, created_at_secs);
+        Some(message_id)
     }
 
     #[cfg(test)]

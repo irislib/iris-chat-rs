@@ -140,9 +140,15 @@ public partial class MessageBubble : UserControl
         if (_message?.kind == ChatMessageKind.System &&
             !string.IsNullOrWhiteSpace(_message.systemNoticeOwnerPubkeyHex))
         {
-            const string suffix = " was added to the group";
-            var label = _message.body.EndsWith(suffix, StringComparison.Ordinal)
-                ? _message.body[..^suffix.Length] : "Profile";
+            var label = "Profile";
+            foreach (var suffix in new[] { " was added to the group", " joined via invite link" })
+            {
+                if (_message.body.EndsWith(suffix, StringComparison.Ordinal))
+                {
+                    label = _message.body[..^suffix.Length];
+                    break;
+                }
+            }
             PeerProfileWindow.ShowProfile(Window.GetWindow(this), App.CurrentManager,
                 _message.systemNoticeOwnerPubkeyHex, label);
         }

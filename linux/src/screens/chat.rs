@@ -963,6 +963,7 @@ fn render_message(
             let label = message
                 .body
                 .strip_suffix(" was added to the group")
+                .or_else(|| message.body.strip_suffix(" joined via invite link"))
                 .unwrap_or("Profile")
                 .to_string();
             button.connect_clicked(move |button| {

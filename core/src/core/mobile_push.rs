@@ -1367,7 +1367,11 @@ fn decrypted_mobile_push_body(kind: u64, content: &str) -> String {
             "delivered" => "Delivered".to_string(),
             _ => "Message status updated".to_string(),
         },
-        kind if kind == CHAT_SETTINGS_KIND as u64 => "Updated chat".to_string(),
+        kind if kind == CHAT_SETTINGS_KIND as u64
+            || kind == groups::GROUP_INVITE_JOIN_NOTICE_KIND as u64 =>
+        {
+            "Updated chat".to_string()
+        }
         kind if kind == APP_KEYS_EVENT_KIND as u64 => "Updated devices".to_string(),
         MOBILE_PUSH_INVITE_RESPONSE_KIND => "New chat".to_string(),
         _ => {

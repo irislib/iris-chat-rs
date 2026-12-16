@@ -61,6 +61,7 @@ impl AppCore {
                 RECEIPT_KIND
                     | TYPING_KIND
                     | CHAT_SETTINGS_KIND
+                    | groups::GROUP_INVITE_JOIN_NOTICE_KIND
                     | REACTION_KIND
                     | MESSAGE_EDIT_KIND
                     | MESSAGE_DELETE_KIND

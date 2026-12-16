@@ -735,6 +735,9 @@ pub struct AppCore {
     fips_nearby_links: Vec<crate::updates::FipsNearbyLinkSnapshot>,
     // (group data event, member) pairs already sealed for a nearby member.
     nearby_group_wakes_sent: std::collections::BTreeSet<(String, String)>,
+    // (group_id, member_hex) -> (previous_revision, added_revision, notice_message_id)
+    // for single-member add notices that a subsequent invite-join control may refine.
+    group_member_add_notice_ids: BTreeMap<(String, String), (u64, u64, String)>,
     // Presentation only. Live transport and roster decisions use fips_nearby_links.
     recent_nearby_peers: BTreeMap<(String, bool), fips_nearby::RecentNearbyPeer>,
     native_lan_discovery_active: bool,
