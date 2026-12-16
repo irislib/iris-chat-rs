@@ -801,3 +801,31 @@ fn migrates_v50_fts_trigger_to_skip_non_body_updates() {
         .unwrap();
     assert_eq!(remaining_hits, 0);
 }
+
+#[test]
+fn desktop_notification_sound_defaults_off_and_migrates_from_v51() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    ensure_schema(&mut conn).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE preferences DROP COLUMN desktop_notification_sound_enabled;
+         PRAGMA user_version = 51;",
+    )
+    .unwrap();
+    ensure_schema(&mut conn).unwrap();
+    assert_eq!(user_version(&conn), SCHEMA_VERSION);
+
+    let mut store = super::super::AppStore::new(std::sync::Arc::new(std::sync::Mutex::new(conn)));
+    let mut prefs = crate::state::PreferencesSnapshot::default();
+    assert!(
+        !prefs.desktop_notification_sound_enabled,
+        "desktop notification sound must default to off (matching Signal Desktop)"
+    );
+    store.save_preferences(&prefs).unwrap();
+    let loaded = store.load_preferences_snapshot().unwrap().unwrap();
+    assert!(!loaded.desktop_notification_sound_enabled);
+
+    prefs.desktop_notification_sound_enabled = true;
+    store.save_preferences(&prefs).unwrap();
+    let loaded = store.load_preferences_snapshot().unwrap().unwrap();
+    assert!(loaded.desktop_notification_sound_enabled);
+}

@@ -23,15 +23,19 @@ public sealed class SystemDesktopNotificationPoster : IDesktopNotificationPoster
         };
     }
 
-    public void Post(string title, string body, DesktopNotificationTarget target)
+    public void Post(string title, string body, DesktopNotificationTarget target) =>
+        Post(title, body, target, playSound: target.Kind != "message");
+
+    public void Post(string title, string body, DesktopNotificationTarget target, bool playSound)
     {
         try
         {
-            new ToastContentBuilder()
+            var builder = new ToastContentBuilder()
                 .AddArgument("target", DesktopNotificationNavigation.Encode(target))
                 .AddText(title)
-                .AddText(body)
-                .Show(toast => {
+                .AddText(body);
+            if (!playSound) builder.AddAudio(new ToastAudio { Silent = true });
+            builder.Show(toast => {
                     toast.Tag = Guid.NewGuid().ToString("N")[..16];
                     toast.Group = target.Kind == "message" ? "iris-messages" : "iris-calls";
                 });

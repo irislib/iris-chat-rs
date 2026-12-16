@@ -195,6 +195,7 @@ pub(super) fn apply_persisted_preferences(
     preferences.allow_message_deletion_by_others = persisted.allow_message_deletion_by_others;
     preferences.hide_blocked_group_messages = persisted.hide_blocked_group_messages;
     preferences.desktop_notifications_enabled = persisted.desktop_notifications_enabled;
+    preferences.desktop_notification_sound_enabled = persisted.desktop_notification_sound_enabled;
     preferences.invite_acceptance_notifications_enabled =
         persisted.invite_acceptance_notifications_enabled;
     preferences.startup_at_login_enabled = persisted.startup_at_login_enabled;

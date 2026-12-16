@@ -212,6 +212,13 @@ fn fixture_thread(kind: ChatKind, index: u32) -> ChatThreadSnapshot {
             "Fixture preview {} with searchable token needle",
             index + 1
         )),
+        last_message_author: is_group.then(|| {
+            if index.is_multiple_of(3) {
+                "You".to_string()
+            } else {
+                format!("Member {}", index + 1)
+            }
+        }),
         last_message_at_secs: Some(BASE_TIME_SECS.saturating_sub(u64::from(index) * 60)),
         last_message_is_outgoing: Some(index.is_multiple_of(3)),
         last_message_id: None,

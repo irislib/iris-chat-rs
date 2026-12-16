@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, Transaction};
 // Bump when a non-additive change to the schema lands and migrate
 // inside `ensure_schema` below. Greenfield: version 1 is the initial
 // shape and there is no previous JSON layout to migrate from.
-const SCHEMA_VERSION: u32 = 51;
+const SCHEMA_VERSION: u32 = 52;
 
 const INITIAL_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS direct_file_transfers (
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS preferences (
     send_typing_indicators INTEGER NOT NULL,
     send_read_receipts INTEGER NOT NULL,
     desktop_notifications_enabled INTEGER NOT NULL,
+    desktop_notification_sound_enabled INTEGER NOT NULL DEFAULT 0,
     invite_acceptance_notifications_enabled INTEGER NOT NULL DEFAULT 1,
     startup_at_login_enabled INTEGER NOT NULL,
     nearby_bluetooth_enabled INTEGER NOT NULL DEFAULT 0,
@@ -750,6 +751,9 @@ pub(super) fn ensure_schema(conn: &mut Connection) -> anyhow::Result<()> {
                  VALUES (new.rowid, new.body, new.chat_id, new.id);
              END;",
         )?;
+    }
+    if !column_exists(&tx, "preferences", "desktop_notification_sound_enabled")? {
+        tx.execute_batch("ALTER TABLE preferences ADD COLUMN desktop_notification_sound_enabled INTEGER NOT NULL DEFAULT 0;")?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION as i64)?;
     tx.commit()?;

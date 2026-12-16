@@ -72,6 +72,10 @@ pub struct PreferencesSnapshot {
     #[uniffi(default = false)]
     pub hide_blocked_group_messages: bool,
     pub desktop_notifications_enabled: bool,
+    /// Play an OS sound for desktop message notifications (off by default,
+    /// matching Signal Desktop's `audio-notification: false`).
+    #[uniffi(default = false)]
+    pub desktop_notification_sound_enabled: bool,
     pub invite_acceptance_notifications_enabled: bool,
     pub startup_at_login_enabled: bool,
     pub nearby_enabled: bool,
@@ -131,6 +135,7 @@ impl Default for PreferencesSnapshot {
             allow_message_deletion_by_others: true,
             hide_blocked_group_messages: false,
             desktop_notifications_enabled: true,
+            desktop_notification_sound_enabled: false,
             invite_acceptance_notifications_enabled: true,
             startup_at_login_enabled: true,
             nearby_enabled: true,
@@ -407,6 +412,11 @@ pub struct ChatThreadSnapshot {
     pub about: Option<String>,
     pub member_count: u64,
     pub last_message_preview: Option<String>,
+    /// Sender label for group chat previews (`"You"` or the sender's display
+    /// name), matching Signal Desktop/iOS. `None` for direct chats, system
+    /// notices, and empty previews.
+    #[uniffi(default = None)]
+    pub last_message_author: Option<String>,
     pub last_message_at_secs: Option<u64>,
     pub last_message_is_outgoing: Option<bool>,
     #[uniffi(default = None)]

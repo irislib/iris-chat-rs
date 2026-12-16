@@ -203,6 +203,9 @@ impl AppCore {
             AppAction::SetDesktopNotificationsEnabled { enabled } => {
                 self.set_desktop_notifications_enabled(enabled)
             }
+            AppAction::SetDesktopNotificationSoundEnabled { enabled } => {
+                self.set_desktop_notification_sound_enabled(enabled)
+            }
             AppAction::SetInviteAcceptanceNotificationsEnabled { enabled } => {
                 self.set_invite_acceptance_notifications_enabled(enabled)
             }

@@ -75,10 +75,12 @@ final class NotificationTapRoutingTests: XCTestCase {
 
     func testPostedNotificationCarriesItsOwnChatID() {
         let first = SystemDesktopNotificationPoster.content(accountID: "owner", chatID: "chat-one", title: "One", body: "First")
-        let second = SystemDesktopNotificationPoster.content(accountID: "owner", chatID: "group:two", title: "Two", body: "Second")
+        let second = SystemDesktopNotificationPoster.content(accountID: "owner", chatID: "group:two", title: "Two", body: "Second", playSound: true)
         XCTAssertEqual(first.userInfo["chatId"] as? String, "chat-one")
         XCTAssertEqual(second.userInfo["chatId"] as? String, "group:two")
         XCTAssertEqual(first.userInfo["iris_account_id"] as? String, "owner")
+        XCTAssertNil(first.sound, "Desktop message notifications are silent by default (matching Signal Desktop)")
+        XCTAssertNotNil(second.sound, "Opt-in sound attaches the default notification sound")
     }
 
     @MainActor
@@ -148,6 +150,13 @@ final class MacNotificationDelegateTests: XCTestCase {
         delegate.handleResponse(actionIdentifier: UNNotificationDefaultActionIdentifier, userInfo: [:])
         delegate.handleResponse(actionIdentifier: UNNotificationDefaultActionIdentifier, userInfo: ["chatId": "old-unscoped-chat"])
         XCTAssertEqual(activations, 2)
+    }
+
+    func testForegroundPresentationOnlyPlaysSoundWhenContentRequestsIt() {
+        let silent = SystemDesktopNotificationPoster.content(accountID: "owner", chatID: "chat", title: "One", body: "Hi")
+        let audible = SystemDesktopNotificationPoster.content(accountID: "owner", chatID: "chat", title: "One", body: "Hi", playSound: true)
+        XCTAssertEqual(MacUserNotificationDelegate.presentationOptions(for: silent), [.banner, .list])
+        XCTAssertEqual(MacUserNotificationDelegate.presentationOptions(for: audible), [.banner, .list, .sound])
     }
 }
 #endif

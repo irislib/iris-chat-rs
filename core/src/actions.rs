@@ -216,6 +216,9 @@ pub enum AppAction {
     SetDesktopNotificationsEnabled {
         enabled: bool,
     },
+    SetDesktopNotificationSoundEnabled {
+        enabled: bool,
+    },
     SetInviteAcceptanceNotificationsEnabled {
         enabled: bool,
     },

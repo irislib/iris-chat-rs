@@ -34,6 +34,7 @@ fn note_to_self_thread(account: &AccountSnapshot) -> ChatThreadSnapshot {
         about: account.about.clone(),
         member_count: 0,
         last_message_preview: None,
+        last_message_author: None,
         last_message_at_secs: None,
         last_message_is_outgoing: None,
         last_message_id: None,

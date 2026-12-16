@@ -88,6 +88,14 @@ internal static class DraftTests
         Check(Preview() == "typing…", "Typing takes precedence over the saved draft; " + PreviewDiagnostic());
         row.Chat = row.Chat! with { isTyping = false, draft = "" };
         Check(Preview() == "Earlier message", "Cleared drafts return to the message preview; " + PreviewDiagnostic());
+        row.Chat = row.Chat! with { lastMessageAuthor = "Remu", lastMessagePreview = "hi" };
+        Check(Preview() == "Remu: hi", "Group preview includes sender prefix; " + PreviewDiagnostic());
+        Check(preview.Inlines.OfType<Run>().First().FontWeight == FontWeights.Medium, "Group sender prefix uses medium weight");
+        row.Chat = row.Chat! with { draft = firstDraft };
+        Check(Preview() == "Draft: Forest walk\nBring a map", "Draft hides group sender prefix; " + PreviewDiagnostic());
+        row.Chat = row.Chat! with { isTyping = true };
+        Check(Preview() == "typing…", "Typing hides group sender prefix; " + PreviewDiagnostic());
+        row.Chat = row.Chat! with { isTyping = false, draft = "", lastMessageAuthor = null, lastMessagePreview = "Earlier message" };
         input.Clear();
         Until(() => Draft(own).Length == 0);
 

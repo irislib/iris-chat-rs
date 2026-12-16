@@ -39,6 +39,7 @@ struct ScreenshotFixture {
         let displayName: String
         let subtitle: String?
         let lastMessagePreview: String
+        var lastMessageAuthor: String? = nil
         let lastMessageAgeSecs: TimeInterval
         let lastMessageIsOutgoing: Bool
         let unreadCount: UInt64
@@ -103,7 +104,7 @@ struct ScreenshotFixture {
                    lastMessageIsOutgoing: false, unreadCount: 2, memberCount: 2, isPinned: true, isMuted: false,
                    socialConnection: following, isFavorite: true),
             Thread(chatId: "fx-chat-2", kind: .group, displayName: "Weekend crew 🌲", subtitle: "5 members",
-                   lastMessagePreview: "Blake: I'll bring the coffee", lastMessageAgeSecs: 60 * 12,
+                   lastMessagePreview: "I'll bring the coffee", lastMessageAuthor: "Blake", lastMessageAgeSecs: 60 * 12,
                    lastMessageIsOutgoing: false, unreadCount: 3, memberCount: 5, isPinned: true, isMuted: false),
             Thread(chatId: "fx-chat-3", kind: .direct, displayName: "Blake Archer", subtitle: nil,
                    lastMessagePreview: "Found a great trail for Saturday", lastMessageAgeSecs: 60 * 28,
@@ -114,7 +115,7 @@ struct ScreenshotFixture {
                    lastMessageIsOutgoing: false, unreadCount: 0, memberCount: 2, isPinned: false, isMuted: false,
                    socialConnection: trusted),
             Thread(chatId: "fx-chat-5", kind: .group, displayName: "Sunday run", subtitle: "8 members",
-                   lastMessagePreview: "Owen: Same time next week?", lastMessageAgeSecs: 60 * 60 * 3,
+                   lastMessagePreview: "Same time next week?", lastMessageAuthor: "Owen", lastMessageAgeSecs: 60 * 60 * 3,
                    lastMessageIsOutgoing: false, unreadCount: 0, memberCount: 8, isPinned: false, isMuted: false),
             Thread(chatId: "fx-chat-6", kind: .direct, displayName: "Owen Reed", subtitle: nil,
                    lastMessagePreview: "Saved you a seat 🍿", lastMessageAgeSecs: 60 * 60 * 7,
@@ -199,7 +200,8 @@ struct ScreenshotFixture {
                 kind: .group,
                 displayName: "Trip crew ✈️",
                 subtitle: "5 members",
-                lastMessagePreview: "Lena: booked the cabin",
+                lastMessagePreview: "booked the cabin",
+                lastMessageAuthor: "Lena",
                 lastMessageAgeSecs: 60 * 22,
                 lastMessageIsOutgoing: false,
                 unreadCount: 4,
@@ -240,7 +242,8 @@ struct ScreenshotFixture {
                 kind: .group,
                 displayName: "Book club",
                 subtitle: "8 members",
-                lastMessagePreview: "Theo: chapter 4 was wild",
+                lastMessagePreview: "chapter 4 was wild",
+                lastMessageAuthor: "Theo",
                 lastMessageAgeSecs: 60 * 60 * 7,
                 lastMessageIsOutgoing: false,
                 unreadCount: 0,
@@ -484,6 +487,7 @@ extension ScreenshotFixture {
             about: nil,
             memberCount: thread.memberCount,
             lastMessagePreview: thread.lastMessagePreview,
+            lastMessageAuthor: thread.lastMessageAuthor,
             lastMessageAtSecs: UInt64(max(0, timestamp.timeIntervalSince1970)),
             lastMessageIsOutgoing: thread.lastMessageIsOutgoing,
             lastMessageDelivery: thread.lastMessageIsOutgoing ? .seen : nil,

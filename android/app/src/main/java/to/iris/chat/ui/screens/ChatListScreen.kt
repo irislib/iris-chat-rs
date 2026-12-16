@@ -840,6 +840,7 @@ private fun ChatListConversationRow(
                 isMuted = chat.isMuted,
                 isPinned = chat.isPinned,
                 preview = chat.chatListPreview(),
+                previewAuthor = chat.chatListPreviewAuthor(),
                 timeLabel = formatRelativeTime(chat.lastMessageAtSecs?.toLong(), System.currentTimeMillis()),
                 imageRequest = avatarUrl,
                 imageData = avatarData,
@@ -1016,6 +1017,14 @@ internal fun ChatThreadSnapshot.chatListPreview(): String {
         draftPreview.isNotEmpty() -> "Draft: $draftPreview"
         else -> lastMessagePreview ?: subtitle.orEmpty()
     }
+}
+
+internal fun ChatThreadSnapshot.chatListPreviewAuthor(): String? {
+    if (isTyping) return null
+    val draftPreview = to.iris.chat.rust.displayMessageMentions(draft).trim()
+    if (draftPreview.isNotEmpty()) return null
+    if (lastMessagePreview.isNullOrBlank()) return null
+    return lastMessageAuthor?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 @Composable

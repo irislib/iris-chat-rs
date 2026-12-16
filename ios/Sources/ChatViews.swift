@@ -446,15 +446,6 @@ struct ChatScreen: View {
                                     .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
                                 }
 
-                                if timelineIsVisible && !chat.typingIndicators.isEmpty {
-                                    IrisTypingIndicatorRow(indicators: chat.typingIndicators)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                                        .padding(.leading, IrisLayout.usesDesktopChrome ? 22 : 16)
-                                        .padding(.trailing, 76)
-                                        .padding(.bottom, 16)
-                                        .allowsHitTesting(false)
-                                }
-
                                 if timelineReadyForDisplay,
                                    let separator = floatingSeparator {
                                     HStack {
@@ -485,6 +476,18 @@ struct ChatScreen: View {
                                 let capability = chat.kind == .direct ? chat.directChatCapability : nil
                                 let capabilityBlocked = capability != nil && capability != .available
                                 VStack(spacing: 0) {
+                                    if timelineIsVisible && !chat.typingIndicators.isEmpty
+                                        && !composerBlocked && !isRequest && !chat.isRemovedFromGroup {
+                                        HStack(spacing: 0) {
+                                            IrisTypingIndicatorRow(indicators: chat.typingIndicators)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.leading, IrisLayout.usesDesktopChrome ? 22 : 16)
+                                        .padding(.trailing, 76)
+                                        .padding(.top, 8)
+                                        .padding(.bottom, 4)
+                                        .allowsHitTesting(false)
+                                    }
                                     IrisNameChangeNotice(manager: manager, chat: chat)
                                     if editTarget != nil, !composerBlocked, !isRequest, !chat.isRemovedFromGroup {
                                         HStack {

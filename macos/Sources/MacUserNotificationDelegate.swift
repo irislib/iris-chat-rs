@@ -42,12 +42,20 @@ final class MacUserNotificationDelegate: NSObject, UNUserNotificationCenterDeleg
         activate()
     }
 
+    nonisolated static func presentationOptions(for content: UNNotificationContent) -> UNNotificationPresentationOptions {
+        var options: UNNotificationPresentationOptions = [.banner, .list]
+        if content.sound != nil {
+            options.insert(.sound)
+        }
+        return options
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound, .list])
+        completionHandler(Self.presentationOptions(for: notification.request.content))
     }
 
     nonisolated func userNotificationCenter(

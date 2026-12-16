@@ -569,6 +569,8 @@ pub(super) struct PersistedPreferences {
     pub(super) hide_blocked_group_messages: bool,
     #[serde(default = "default_true")]
     pub(super) desktop_notifications_enabled: bool,
+    #[serde(default)]
+    pub(super) desktop_notification_sound_enabled: bool,
     #[serde(default = "default_true")]
     pub(super) invite_acceptance_notifications_enabled: bool,
     #[serde(default = "default_true")]
@@ -632,6 +634,7 @@ impl Default for PersistedPreferences {
             allow_message_deletion_by_others: defaults.allow_message_deletion_by_others,
             hide_blocked_group_messages: defaults.hide_blocked_group_messages,
             desktop_notifications_enabled: defaults.desktop_notifications_enabled,
+            desktop_notification_sound_enabled: defaults.desktop_notification_sound_enabled,
             invite_acceptance_notifications_enabled: defaults
                 .invite_acceptance_notifications_enabled,
             startup_at_login_enabled: defaults.startup_at_login_enabled,

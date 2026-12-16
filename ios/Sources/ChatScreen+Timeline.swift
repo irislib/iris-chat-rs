@@ -11,10 +11,30 @@ extension ChatScreen {
         let value = maxY
 #endif
         guard !chatTimelineGeometryMatches(timelineViewportMaxY, value) else { return }
+#if !os(iOS)
+        let shrank = timelineViewportMaxY > 0 && value < timelineViewportMaxY - 1
+        let shouldRepinBottom = shrank
+            && (shouldFollowLatest || isNearBottom)
+            && !initialPlacement.isPending
+            && pendingTimelineScroll == nil
+            && manager.pendingScrollMessageId == nil
+            && pendingPrependAnchorMessageId == nil
+            && !timelineAutoFollowIsSuppressed()
+#endif
         timelineCoordinator.resizeViewport(from: timelineViewportMaxY, to: value,
                                            preservingPosition: pendingTimelineScroll == nil)
         timelineViewportMaxY = value
+#if !os(iOS)
+        if shouldRepinBottom {
+            shouldFollowLatest = true
+            isNearBottom = true
+            scrollToBottom(proxy: proxy, animated: false, settleAfterLayout: true)
+        } else {
+            updateTimelineFollowState(nearBottom: false, messageCount: chat.messages.count)
+        }
+#else
         updateTimelineFollowState(nearBottom: false, messageCount: chat.messages.count)
+#endif
         advanceInitialPlacement(proxy: proxy, chat: chat)
         recordInteractionLayout()
     }

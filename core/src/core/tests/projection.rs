@@ -372,3 +372,176 @@ fn late_blocked_intervals_invalidate_and_filter_all_visible_history_reads() {
         state.message_visibility_revision
     );
 }
+
+#[test]
+fn chat_preview_author_is_populated_for_group_user_messages_only() {
+    let owner = Keys::generate();
+    let device = Keys::generate();
+    let peer = Keys::generate();
+    let peer_hex = peer.public_key().to_hex();
+    let (mut core, _, _directory) =
+        logged_in_test_core_with_updates("preview-author", &owner, &device);
+    core.owner_profiles.insert(
+        peer_hex.clone(),
+        OwnerProfileRecord {
+            display_name: Some("Remu".into()),
+            ..OwnerProfileRecord::default()
+        },
+    );
+
+    let base_message = crate::build_large_test_app_state(1, 1, 1)
+        .current_chat
+        .unwrap()
+        .messages
+        .remove(0);
+
+    let dm_chat = peer_hex.clone();
+    let mut dm_incoming = base_message.clone();
+    dm_incoming.id = "dm-in".into();
+    dm_incoming.chat_id = dm_chat.clone();
+    dm_incoming.kind = ChatMessageKind::User;
+    dm_incoming.is_outgoing = false;
+    dm_incoming.author_owner_pubkey_hex = Some(peer_hex.clone());
+    dm_incoming.body = "on".into();
+    dm_incoming.created_at_secs = 10;
+
+    let mut dm_outgoing = dm_incoming.clone();
+    dm_outgoing.id = "dm-out".into();
+    dm_outgoing.is_outgoing = true;
+    dm_outgoing.author_owner_pubkey_hex = Some(owner.public_key().to_hex());
+    dm_outgoing.body = "reply".into();
+    dm_outgoing.created_at_secs = 20;
+
+    let group_chat = group_chat_id("iris-testers");
+    let mut group_incoming = dm_incoming.clone();
+    group_incoming.id = "grp-in".into();
+    group_incoming.chat_id = group_chat.clone();
+    group_incoming.body = "hi".into();
+    group_incoming.created_at_secs = 30;
+
+    core.threads.insert(
+        dm_chat.clone(),
+        ThreadRecord {
+            chat_id: dm_chat.clone(),
+            unread_count: 0,
+            updated_at_secs: 10,
+            messages: vec![dm_incoming.clone()],
+            draft: String::new(),
+        },
+    );
+    core.threads.insert(
+        group_chat.clone(),
+        ThreadRecord {
+            chat_id: group_chat.clone(),
+            unread_count: 0,
+            updated_at_secs: 30,
+            messages: vec![group_incoming.clone()],
+            draft: String::new(),
+        },
+    );
+
+    let preview_author = |core: &AppCore, id: &str| {
+        core.state
+            .chat_list
+            .iter()
+            .find(|chat| chat.chat_id == id)
+            .unwrap()
+            .last_message_author
+            .clone()
+    };
+
+    // Incoming DM has no author prefix; incoming group shows sender display name.
+    core.rebuild_state();
+    assert_eq!(preview_author(&core, &dm_chat), None);
+    assert_eq!(preview_author(&core, &group_chat).as_deref(), Some("Remu"));
+
+    // Updating the sender's nickname updates the group preview author dynamically.
+    core.owner_profiles.get_mut(&peer_hex).unwrap().nickname = Some("Remu K".into());
+    core.rebuild_state();
+    assert_eq!(
+        preview_author(&core, &group_chat).as_deref(),
+        Some("Remu K")
+    );
+
+    // Outgoing DM still has no author prefix.
+    core.threads
+        .get_mut(&dm_chat)
+        .unwrap()
+        .messages
+        .push(dm_outgoing);
+    core.rebuild_state();
+    assert_eq!(preview_author(&core, &dm_chat), None);
+
+    // Outgoing group message uses "You" (Signal Desktop / Signal iOS pattern).
+    let mut group_outgoing = group_incoming.clone();
+    group_outgoing.id = "grp-out".into();
+    group_outgoing.is_outgoing = true;
+    group_outgoing.author_owner_pubkey_hex = Some(owner.public_key().to_hex());
+    group_outgoing.body = "howdy".into();
+    group_outgoing.created_at_secs = 40;
+    core.threads
+        .get_mut(&group_chat)
+        .unwrap()
+        .messages
+        .push(group_outgoing);
+    core.rebuild_state();
+    assert_eq!(preview_author(&core, &group_chat).as_deref(), Some("You"));
+
+    // Attachment-only incoming group message keeps sender name alongside "Photo".
+    let mut group_photo = group_incoming.clone();
+    group_photo.id = "grp-photo".into();
+    group_photo.body = String::new();
+    group_photo.attachments = vec![MessageAttachmentSnapshot {
+        uploaded_urls: Vec::new(),
+        nhash: "nhash1test".into(),
+        filename: "pic.jpg".into(),
+        filename_encoded: "pic.jpg".into(),
+        htree_url: "htree://nhash1test/pic.jpg".into(),
+        is_image: true,
+        is_video: false,
+        is_audio: false,
+    }];
+    group_photo.created_at_secs = 50;
+    core.threads
+        .get_mut(&group_chat)
+        .unwrap()
+        .messages
+        .push(group_photo);
+    core.rebuild_state();
+    let group_snap = core
+        .state
+        .chat_list
+        .iter()
+        .find(|chat| chat.chat_id == group_chat)
+        .unwrap();
+    assert_eq!(group_snap.last_message_preview.as_deref(), Some("Photo"));
+    assert_eq!(group_snap.last_message_author.as_deref(), Some("Remu K"));
+
+    // Group system notice (e.g. member added) has no sender prefix.
+    let mut group_system = group_incoming.clone();
+    group_system.id = "grp-sys".into();
+    group_system.kind = ChatMessageKind::System;
+    group_system.body = "Remu was added to the group".into();
+    group_system.created_at_secs = 60;
+    core.threads
+        .get_mut(&group_chat)
+        .unwrap()
+        .messages
+        .push(group_system);
+    core.rebuild_state();
+    assert_eq!(preview_author(&core, &group_chat), None);
+
+    // Blank user message without attachments produces no dangling "Author: " prefix.
+    let mut group_blank = group_incoming;
+    group_blank.id = "grp-blank".into();
+    group_blank.body = "   ".into();
+    group_blank.attachments.clear();
+    group_blank.created_at_secs = 70;
+    core.threads
+        .get_mut(&group_chat)
+        .unwrap()
+        .messages
+        .push(group_blank);
+    core.rebuild_state();
+    assert_eq!(preview_author(&core, &group_chat), None);
+}

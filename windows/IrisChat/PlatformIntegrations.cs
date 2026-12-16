@@ -176,6 +176,7 @@ public static class PlatformStartupAtLogin
 public interface IDesktopNotificationPoster
 {
     void Post(string title, string body, DesktopNotificationTarget target);
+    void Post(string title, string body, DesktopNotificationTarget target, bool playSound) => Post(title, body, target);
     void Clear();
     void ClearRead(string dataDir, string owner, System.Collections.Generic.IReadOnlySet<string> fullyReadChats) { }
 }

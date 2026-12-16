@@ -169,6 +169,40 @@ impl AppCore {
         entry
     }
 
+    fn last_message_preview_author(
+        &self,
+        thread_kind: &ChatKind,
+        last_message: Option<&ChatMessageSnapshot>,
+        preview: Option<&str>,
+        local_owner_hex: Option<&str>,
+    ) -> Option<String> {
+        if *thread_kind != ChatKind::Group {
+            return None;
+        }
+        let message = last_message?;
+        if !matches!(message.kind, ChatMessageKind::User) {
+            return None;
+        }
+        if preview.is_none_or(|text| text.trim().is_empty()) {
+            return None;
+        }
+        if message.is_outgoing
+            || (local_owner_hex.is_some()
+                && message.author_owner_pubkey_hex.as_deref() == local_owner_hex)
+        {
+            return Some("You".to_string());
+        }
+        if let Some(owner_hex) = message.author_owner_pubkey_hex.as_deref() {
+            let label = self.owner_display_label(owner_hex);
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let fallback = message.author.trim();
+        (!fallback.is_empty()).then(|| fallback.to_string())
+    }
+
     fn decorate_message_snapshot(
         &self,
         message: &ChatMessageSnapshot,
@@ -412,6 +446,13 @@ impl AppCore {
                 let is_pinned = !pinned_ids.is_empty() && pinned_ids.contains(&thread.chat_id);
                 let presentation = self.thread_presentation(&thread.chat_id, group, false);
                 let is_request = self.thread_is_message_request(&thread.chat_id);
+                let last_message_preview = last_message.map(message_preview);
+                let last_message_author = self.last_message_preview_author(
+                    &thread_kind,
+                    last_message,
+                    last_message_preview.as_deref(),
+                    local_owner_hex.as_deref(),
+                );
                 ChatThreadSnapshot {
                     new_chat_notification_id: self
                         .new_chat_notifications
@@ -429,7 +470,8 @@ impl AppCore {
                     picture_url: presentation.picture_url,
                     about: presentation.about,
                     member_count: presentation.member_count,
-                    last_message_preview: last_message.map(message_preview),
+                    last_message_preview,
+                    last_message_author,
                     last_message_at_secs: last_message.map(|message| message.created_at_secs),
                     last_message_is_outgoing: last_message.map(|message| message.is_outgoing),
                     last_message_id: last_message.map(|message| message.id.clone()),
@@ -742,6 +784,13 @@ impl AppCore {
                 let last_message = thread.messages.iter().rev().find(|m| {
                     !self.is_live_call_history(m) && !self.message_is_hidden(&thread.chat_id, m)
                 });
+                let last_message_preview = last_message.map(message_preview);
+                let last_message_author = self.last_message_preview_author(
+                    &ChatKind::Group,
+                    last_message,
+                    last_message_preview.as_deref(),
+                    Some(local_owner_hex.as_str()),
+                );
                 Some(ChatThreadSnapshot {
                     new_chat_notification_id: None,
                     social_connection: None,
@@ -755,7 +804,8 @@ impl AppCore {
                     picture_url: None,
                     about: None,
                     member_count: group.members.len() as u64,
-                    last_message_preview: last_message.map(message_preview),
+                    last_message_preview,
+                    last_message_author,
                     last_message_at_secs: last_message.map(|message| message.created_at_secs),
                     last_message_is_outgoing: last_message.map(|message| message.is_outgoing),
                     last_message_id: last_message.map(|message| message.id.clone()),

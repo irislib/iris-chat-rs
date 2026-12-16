@@ -93,9 +93,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -775,6 +779,7 @@ fun IrisChatListRow(
     isMuted: Boolean = false,
     isPinned: Boolean = false,
     preview: String?,
+    previewAuthor: String? = null,
     timeLabel: String?,
     imageUrl: String? = null,
     imageRequest: ImageLoadRequest? = null,
@@ -882,8 +887,21 @@ fun IrisChatListRow(
                 if (previewLeading != null) {
                     previewLeading()
                 }
+                val previewText = preview.orEmpty()
+                val formattedPreview =
+                    if (!previewAuthor.isNullOrBlank() && previewText.isNotBlank()) {
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(fontWeight = FontWeight.Medium)) {
+                                append(previewAuthor.trim())
+                            }
+                            append(": ")
+                            append(previewText)
+                        }
+                    } else {
+                        AnnotatedString(previewText)
+                    }
                 Text(
-                    text = preview.orEmpty(),
+                    text = formattedPreview,
                     modifier = Modifier.weight(1f).height(previewHeight),
                     style = previewStyle,
                     color = palette.muted,

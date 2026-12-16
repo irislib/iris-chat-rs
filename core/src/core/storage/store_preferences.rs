@@ -55,6 +55,9 @@ macro_rules! hash_preference_fields {
             .hash(&mut hasher);
         preferences.desktop_notifications_enabled.hash(&mut hasher);
         preferences
+            .desktop_notification_sound_enabled
+            .hash(&mut hasher);
+        preferences
             .invite_acceptance_notifications_enabled
             .hash(&mut hasher);
         preferences.startup_at_login_enabled.hash(&mut hasher);
@@ -110,7 +113,7 @@ pub(super) fn load_preferences(
                     debug_logging_enabled, accept_unknown_direct_messages,
                     nearby_enabled,
                     blocked_owner_pubkeys_json, accepted_owner_pubkeys_json,
-                    nearby_mailbag_enabled, nearby_show_in_chat_list, image_proxy_fallback_enabled, voice_calls_enabled, video_calls_enabled, call_quality, call_max_bitrate_bps, timed_chat_mutes_json, allow_message_deletion_by_others, hide_blocked_group_messages, silent_mention_chat_ids_json, accept_social_graph_direct_messages, accept_overmuted_direct_messages
+                    nearby_mailbag_enabled, nearby_show_in_chat_list, image_proxy_fallback_enabled, voice_calls_enabled, video_calls_enabled, call_quality, call_max_bitrate_bps, timed_chat_mutes_json, allow_message_deletion_by_others, hide_blocked_group_messages, silent_mention_chat_ids_json, accept_social_graph_direct_messages, accept_overmuted_direct_messages, desktop_notification_sound_enabled
              FROM preferences WHERE id = 1",
             [],
             |row| {
@@ -121,6 +124,7 @@ pub(super) fn load_preferences(
                     hide_blocked_group_messages: row.get::<_, i64>(29)? != 0,
                     silent_mention_chat_ids: serde_json::from_str(&row.get::<_, String>(30)?).unwrap_or_default(),
                     desktop_notifications_enabled: row.get::<_, i64>(2)? != 0,
+                    desktop_notification_sound_enabled: row.get::<_, i64>(33)? != 0,
                     invite_acceptance_notifications_enabled: row.get::<_, i64>(3)? != 0,
                     startup_at_login_enabled: row.get::<_, i64>(4)? != 0,
                     nearby_bluetooth_enabled: row.get::<_, i64>(5)? != 0,
@@ -174,8 +178,8 @@ pub(super) fn write_preferences(
             mobile_push_server_url, muted_chat_ids_json, pinned_chat_ids_json,
             debug_logging_enabled, accept_unknown_direct_messages, nearby_enabled,
             blocked_owner_pubkeys_json, accepted_owner_pubkeys_json,
-            nearby_mailbag_enabled, nearby_show_in_chat_list, image_proxy_fallback_enabled, voice_calls_enabled, video_calls_enabled, call_quality, call_max_bitrate_bps, timed_chat_mutes_json, allow_message_deletion_by_others, hide_blocked_group_messages, silent_mention_chat_ids_json, accept_social_graph_direct_messages, accept_overmuted_direct_messages
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
+            nearby_mailbag_enabled, nearby_show_in_chat_list, image_proxy_fallback_enabled, voice_calls_enabled, video_calls_enabled, call_quality, call_max_bitrate_bps, timed_chat_mutes_json, allow_message_deletion_by_others, hide_blocked_group_messages, silent_mention_chat_ids_json, accept_social_graph_direct_messages, accept_overmuted_direct_messages, desktop_notification_sound_enabled
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
          ON CONFLICT(id) DO UPDATE SET
             voice_calls_enabled = excluded.voice_calls_enabled,
             video_calls_enabled = excluded.video_calls_enabled,
@@ -186,6 +190,7 @@ pub(super) fn write_preferences(
             allow_message_deletion_by_others = excluded.allow_message_deletion_by_others,
             hide_blocked_group_messages = excluded.hide_blocked_group_messages,
             desktop_notifications_enabled = excluded.desktop_notifications_enabled,
+            desktop_notification_sound_enabled = excluded.desktop_notification_sound_enabled,
             invite_acceptance_notifications_enabled = excluded.invite_acceptance_notifications_enabled,
             startup_at_login_enabled = excluded.startup_at_login_enabled,
             nearby_bluetooth_enabled = excluded.nearby_bluetooth_enabled,
@@ -245,6 +250,7 @@ pub(super) fn write_preferences(
         serde_json::to_string(&preferences.silent_mention_chat_ids)?,
         preferences.accept_social_graph_direct_messages as i64,
         preferences.accept_overmuted_direct_messages as i64,
+        preferences.desktop_notification_sound_enabled as i64,
     ])?;
     Ok(())
 }

@@ -183,6 +183,14 @@ impl AppCore {
         self.rebuild_persist_and_emit_state();
     }
 
+    pub(super) fn set_desktop_notification_sound_enabled(&mut self, enabled: bool) {
+        if self.preferences.desktop_notification_sound_enabled == enabled {
+            return;
+        }
+        self.preferences.desktop_notification_sound_enabled = enabled;
+        self.rebuild_persist_and_emit_state();
+    }
+
     pub(super) fn set_invite_acceptance_notifications_enabled(&mut self, enabled: bool) {
         if self.preferences.invite_acceptance_notifications_enabled == enabled {
             return;

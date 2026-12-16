@@ -265,6 +265,10 @@
                                   Checked="OnNotificationsChanged" Unchecked="OnNotificationsChanged" AutomationProperties.Name="Show notifications">
                             <TextBlock Text="Show notifications" TextWrapping="Wrap" />
                         </CheckBox>
+                        <CheckBox x:Name="NotificationSoundToggle" Margin="0,10,0,0"
+                                  Checked="OnNotificationSoundChanged" Unchecked="OnNotificationSoundChanged" AutomationProperties.Name="Notification sound">
+                            <TextBlock Text="Notification sound" TextWrapping="Wrap" />
+                        </CheckBox>
                     </StackPanel>
                 </Border>
 

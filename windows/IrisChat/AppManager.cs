@@ -522,6 +522,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
     public void SetDesktopNotificationsEnabled(bool enabled) =>
         DispatchToRust(new AppAction.SetDesktopNotificationsEnabled(enabled));
 
+    public void SetDesktopNotificationSoundEnabled(bool enabled) =>
+        DispatchToRust(new AppAction.SetDesktopNotificationSoundEnabled(enabled));
+
     public void SetStartupAtLoginEnabled(bool enabled)
     {
         try
@@ -983,13 +986,15 @@ public sealed partial class AppManager : INotifyPropertyChanged
             appForeground: appForeground,
             openChatId: openChatId
         );
+        var playSound = next.preferences.desktopNotificationSoundEnabled;
         foreach (var candidate in candidates)
         {
             if (candidate.messageId != null && Native.ReadDesktopNotificationIndexes(dataDir: _dataDir,
                 ownerPubkeyHex: next.account.publicKeyHex,
                 messages: new[] { new DesktopNotificationMessage(candidate.chatId, candidate.messageId) }).Length > 0) continue;
             try { _notifier.Post(candidate.title, candidate.body,
-                _notificationNavigation.Target(next.account.publicKeyHex, candidate.chatId) with { MessageId = candidate.messageId, Kind = "message" }); } catch { }
+                _notificationNavigation.Target(next.account.publicKeyHex, candidate.chatId) with { MessageId = candidate.messageId, Kind = "message" },
+                playSound: playSound); } catch { }
         }
     }
 
@@ -1128,6 +1133,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
             sendTypingIndicators: true,
             sendReadReceipts: true,
             desktopNotificationsEnabled: true,
+            desktopNotificationSoundEnabled: false,
             inviteAcceptanceNotificationsEnabled: true,
             startupAtLoginEnabled: true,
             nearbyEnabled: true,

@@ -1785,6 +1785,7 @@ fn thread_json(thread: &ChatThreadSnapshot) -> Value {
         "subtitle": thread.subtitle,
         "member_count": thread.member_count,
         "last_message": thread.last_message_preview,
+        "last_message_author": thread.last_message_author,
         "last_message_at_secs": thread.last_message_at_secs,
         "unread_count": thread.unread_count,
         "muted": thread.is_muted,

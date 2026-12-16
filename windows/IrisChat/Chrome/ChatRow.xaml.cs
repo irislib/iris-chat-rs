@@ -91,7 +91,20 @@ public partial class ChatRow : UserControl
             PreviewText.Inlines.Add(new Run("Draft: ") { FontStyle = FontStyles.Italic });
             PreviewText.Inlines.Add(new Run(draft));
         }
-        else PreviewText.Text = chat.isTyping ? "typing…" : chat.lastMessagePreview ?? string.Empty;
+        else if (chat.isTyping)
+        {
+            PreviewText.Text = "typing…";
+        }
+        else if (!string.IsNullOrWhiteSpace(chat.lastMessageAuthor)
+            && !string.IsNullOrWhiteSpace(chat.lastMessagePreview))
+        {
+            PreviewText.Inlines.Add(new Run(chat.lastMessageAuthor.Trim()) { FontWeight = FontWeights.Medium });
+            PreviewText.Inlines.Add(new Run(": " + chat.lastMessagePreview));
+        }
+        else
+        {
+            PreviewText.Text = chat.lastMessagePreview ?? string.Empty;
+        }
 
         if (chat.unreadCount > 0)
         {

@@ -99,6 +99,8 @@ public partial class SettingsView : UserControl
         AllowMessageDeletionToggle.IsChecked = prefs.allowMessageDeletionByOthers;
         HideBlockedGroupMessagesToggle.IsChecked = prefs.hideBlockedGroupMessages;
         NotificationsToggle.IsChecked = prefs.desktopNotificationsEnabled;
+        NotificationSoundToggle.IsChecked = prefs.desktopNotificationSoundEnabled;
+        NotificationSoundToggle.IsEnabled = prefs.desktopNotificationsEnabled;
         StartupToggle.IsChecked = prefs.startupAtLoginEnabled;
         NearbyEnabledToggle.IsChecked = prefs.nearbyEnabled;
         NearbyLanToggle.IsChecked = prefs.nearbyLanEnabled;
@@ -357,6 +359,12 @@ public partial class SettingsView : UserControl
     {
         if (_suppressToggleDispatch) return;
         App.CurrentManager.SetDesktopNotificationsEnabled(NotificationsToggle.IsChecked == true);
+    }
+
+    private void OnNotificationSoundChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressToggleDispatch) return;
+        App.CurrentManager.SetDesktopNotificationSoundEnabled(NotificationSoundToggle.IsChecked == true);
     }
 
     private void OnStartupChanged(object sender, RoutedEventArgs e)

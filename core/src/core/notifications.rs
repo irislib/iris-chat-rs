@@ -184,6 +184,7 @@ mod tests {
             about: None,
             member_count: 0,
             last_message_preview: preview.map(str::to_string),
+            last_message_author: None,
             last_message_at_secs: Some(100),
             last_message_is_outgoing: last_is_outgoing,
             last_message_id: None,

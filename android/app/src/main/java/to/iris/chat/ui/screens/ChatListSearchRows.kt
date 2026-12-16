@@ -51,6 +51,7 @@ internal fun SearchChatRow(
         isMuted = chat.isMuted,
         isPinned = chat.isPinned,
         preview = chat.chatListPreview(),
+        previewAuthor = chat.chatListPreviewAuthor(),
         timeLabel = formatRelativeTime(chat.lastMessageAtSecs?.toLong(), System.currentTimeMillis()),
         imageRequest = proxiedAvatarUrl(chat.pictureUrl, preferences),
         imageData = avatarData,

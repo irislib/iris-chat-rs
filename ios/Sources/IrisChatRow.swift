@@ -23,6 +23,37 @@ enum IrisChatListRowMetrics {
     static let muteIconSize: CGFloat = 16
 }
 
+func irisChatListPreviewAuthor(for chat: ChatThreadSnapshot) -> String? {
+    guard !chat.isTyping else { return nil }
+    let draft = displayMessageMentions(text: chat.draft).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard draft.isEmpty else { return nil }
+    guard let preview = chat.lastMessagePreview,
+          !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          let author = chat.lastMessageAuthor?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !author.isEmpty else {
+        return nil
+    }
+    return author
+}
+
+func irisChatListPreviewText(
+    preview: String,
+    previewAuthor: String? = nil,
+    draftPreview: String? = nil
+) -> Text {
+    if let draftPreview {
+        return Text("Draft: ").italic() + Text(draftPreview)
+    }
+    // Empty Text ignores reservesSpace, including at larger text sizes.
+    if preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return Text("\u{a0}")
+    }
+    if let previewAuthor, !previewAuthor.isEmpty {
+        return Text(previewAuthor).fontWeight(.medium) + Text(": \(preview)")
+    }
+    return Text(preview)
+}
+
 struct IrisChatRow: View {
     @Environment(\.irisPalette) private var palette
 
@@ -33,6 +64,7 @@ struct IrisChatRow: View {
     let isMuted: Bool
     let isPinned: Bool
     let preview: String
+    let previewAuthor: String?
     let draftPreview: String?
     let subtitle: String?
     let timeLabel: String?
@@ -52,6 +84,7 @@ struct IrisChatRow: View {
         isMuted: Bool = false,
         isPinned: Bool = false,
         preview: String,
+        previewAuthor: String? = nil,
         draftPreview: String? = nil,
         subtitle: String?,
         timeLabel: String?,
@@ -70,6 +103,7 @@ struct IrisChatRow: View {
         self.isMuted = isMuted
         self.isPinned = isPinned
         self.preview = preview
+        self.previewAuthor = previewAuthor
         self.draftPreview = draftPreview
         self.subtitle = subtitle
         self.timeLabel = timeLabel
@@ -163,11 +197,11 @@ struct IrisChatRow: View {
     }
 
     private var previewText: Text {
-        if let draftPreview {
-            return Text("Draft: ").italic() + Text(draftPreview)
-        }
-        // Empty Text ignores reservesSpace, including at larger text sizes.
-        return Text(preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "\u{a0}" : preview)
+        irisChatListPreviewText(
+            preview: preview,
+            previewAuthor: previewAuthor,
+            draftPreview: draftPreview
+        )
     }
 }
 

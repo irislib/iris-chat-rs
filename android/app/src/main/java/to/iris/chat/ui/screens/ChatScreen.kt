@@ -694,19 +694,17 @@ fun ChatScreen(
                             )
                         }
                     }
+                }
 
+                if (!composerBlocked && !isMessageRequest && !chat.isRemovedFromGroup) {
                     if (chat.typingIndicators.isNotEmpty()) {
                         TypingIndicatorBubble(
                             names = chat.typingIndicators.map { indicator -> indicator.displayName },
                             modifier =
                                 Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                                    .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 4.dp),
                         )
                     }
-                }
-
-                if (!composerBlocked && !isMessageRequest && !chat.isRemovedFromGroup) {
                     if (editTarget != null) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("chatEditingBanner"),

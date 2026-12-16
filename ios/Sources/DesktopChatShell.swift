@@ -592,8 +592,10 @@ struct DesktopSidebarChatRow: View, Equatable {
             return Text("Draft: ").italic() + Text(draft)
         }
         let message = chat.lastMessagePreview ?? chat.subtitle ?? "No messages yet"
-        // Empty Text ignores reservesSpace; a blank glyph keeps the preview slot.
-        return Text(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "\u{a0}" : message)
+        return irisChatListPreviewText(
+            preview: message,
+            previewAuthor: irisChatListPreviewAuthor(for: chat)
+        )
     }
 
     var body: some View {

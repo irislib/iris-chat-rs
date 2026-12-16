@@ -245,6 +245,14 @@ struct NotificationsSettingsSection: View {
             .irisControlTint()
             .accessibilityIdentifier("myProfileDesktopNotificationsToggle")
 
+        #if os(macOS)
+        Toggle("Notification sound", isOn: notificationSound)
+            .disabled(!manager.state.preferences.desktopNotificationsEnabled)
+            .irisHoverPointer()
+            .irisControlTint()
+            .accessibilityIdentifier("myProfileDesktopNotificationSoundToggle")
+        #endif
+
         Toggle("New chats", isOn: inviteAccepted)
         .irisHoverPointer()
             .irisControlTint()
@@ -277,6 +285,15 @@ struct NotificationsSettingsSection: View {
             set: { enabled in manager.dispatch(.setDesktopNotificationsEnabled(enabled: enabled)) }
         )
     }
+
+    #if os(macOS)
+    private var notificationSound: Binding<Bool> {
+        Binding(
+            get: { manager.state.preferences.desktopNotificationSoundEnabled },
+            set: { enabled in manager.dispatch(.setDesktopNotificationSoundEnabled(enabled: enabled)) }
+        )
+    }
+    #endif
 
     private var inviteAccepted: Binding<Bool> {
         Binding(

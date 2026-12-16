@@ -654,25 +654,41 @@ fn row_for(
 
     let draft = iris_chat_core::display_message_mentions(chat.draft.clone());
     let draft = draft.trim();
-    let subtitle = if chat.is_typing {
-        "Typing…".to_string()
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let subtitle_markup = if chat.is_typing {
+        escape("Typing…")
     } else if !draft.is_empty() {
-        format!("Draft: {draft}")
+        escape(&format!("Draft: {}", normalize(draft)))
+    } else if let Some(preview) = chat.last_message_preview.as_deref() {
+        let preview = normalize(preview);
+        if preview.is_empty() {
+            escape("\u{a0}")
+        } else if let Some(author) = chat
+            .last_message_author
+            .as_deref()
+            .map(normalize)
+            .filter(|author| !author.is_empty())
+        {
+            format!(
+                "<span weight=\"medium\">{}</span>: {}",
+                escape(&author),
+                escape(&preview)
+            )
+        } else {
+            escape(&preview)
+        }
     } else {
-        chat.last_message_preview
-            .clone()
-            .or_else(|| chat.subtitle.clone())
-            .unwrap_or_else(|| "No messages yet".to_string())
+        let fallback = normalize(chat.subtitle.as_deref().unwrap_or("No messages yet"));
+        escape(if fallback.is_empty() {
+            "\u{a0}"
+        } else {
+            &fallback
+        })
     };
     row.set_title_lines(1);
     row.set_subtitle_lines(1);
-    let subtitle = subtitle.split_whitespace().collect::<Vec<_>>().join(" ");
     // Keep the subtitle line present even for an empty/whitespace-only message.
-    row.set_subtitle(&escape(if subtitle.is_empty() {
-        "\u{a0}"
-    } else {
-        &subtitle
-    }));
+    row.set_subtitle(&subtitle_markup);
 
     let suffix = gtk::Box::new(gtk::Orientation::Vertical, 4);
     suffix.set_valign(gtk::Align::Center);

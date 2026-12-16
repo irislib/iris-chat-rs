@@ -3702,8 +3702,9 @@ final class AppManager: ObservableObject {
             appForeground: appSceneIsActive,
             openChatId: routerOpenChatId(router: nextState.router)
         )
+        let playSound = nextState.preferences.desktopNotificationSoundEnabled
         for candidate in candidates {
-            desktopNotifications.post(accountID: accountID, chatID: candidate.chatId, messageID: candidate.messageId, dataDir: dataDir.path, title: candidate.title, body: candidate.body)
+            desktopNotifications.post(accountID: accountID, chatID: candidate.chatId, messageID: candidate.messageId, dataDir: dataDir.path, title: candidate.title, body: candidate.body, playSound: playSound)
         }
     }
 

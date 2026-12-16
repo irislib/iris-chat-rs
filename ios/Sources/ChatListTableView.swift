@@ -65,6 +65,7 @@ struct ChatListRowContainer: View {
             isMuted: chat.isMuted,
             isPinned: chat.isPinned,
             preview: preview,
+            previewAuthor: irisChatListPreviewAuthor(for: chat),
             draftPreview: chat.isTyping || trimmedDraft.isEmpty ? nil : trimmedDraft,
             subtitle: nil,
             timeLabel: timeLabel,
@@ -255,6 +256,7 @@ struct ChatListTableView: UIViewRepresentable {
                 chatValues.append(chat.chatId)
                 chatValues.append(chat.displayName)
                 chatValues.append(chat.lastMessagePreview ?? "")
+                chatValues.append(chat.lastMessageAuthor ?? "")
                 chatValues.append(chat.subtitle ?? "")
                 chatValues.append(chat.draft)
                 chatValues.append(chat.lastMessageAtSecs.map(String.init) ?? "")
@@ -508,13 +510,15 @@ struct ChatListTableView: UIViewRepresentable {
         private func configureChat(_ cell: UITableViewCell, chat: ChatThreadSnapshot) {
             guard let manager else { return }
             let preview = chatListPreview(for: chat)
+            let previewAuthor = irisChatListPreviewAuthor(for: chat)
+            let accessiblePreview = previewAuthor.map { "\($0): \(preview)" } ?? preview
             let timeLabel = irisRelativeTime(chat.lastMessageAtSecs, relativeTo: relativeNow)
             cell.accessibilityIdentifier = "chatRow-\(String(chat.chatId.prefix(12)))"
             let nearby = chat.kind == .direct && irisNearbyAvatarOwners(
                 peers: manager.nearbyIris.peers, isActive: manager.nearbyIris.isNearbyActive,
                 enabled: manager.state.preferences.nearbyEnabled, localOwner: manager.state.account?.publicKeyHex
             ).contains(chat.chatId)
-            cell.accessibilityLabel = [chat.displayName, nearby ? "Nearby" : nil, preview, timeLabel].compactMap { $0 }.joined(separator: ", ")
+            cell.accessibilityLabel = [chat.displayName, nearby ? "Nearby" : nil, accessiblePreview, timeLabel].compactMap { $0 }.joined(separator: ", ")
             cell.accessibilityTraits = [.button]
             cell.selectionStyle = .default
             cell.contentConfiguration = UIHostingConfiguration {
@@ -525,6 +529,7 @@ struct ChatListTableView: UIViewRepresentable {
                     isMuted: chat.isMuted,
                     isPinned: chat.isPinned,
                     preview: preview,
+                    previewAuthor: previewAuthor,
                     draftPreview: chat.isTyping ? nil : trimmedDraftPreview(for: chat),
                     subtitle: nil,
                     timeLabel: timeLabel,
@@ -670,6 +675,7 @@ struct ChatListTableRowContent: View {
     let isMuted: Bool
     let isPinned: Bool
     let preview: String
+    let previewAuthor: String?
     let draftPreview: String?
     let subtitle: String?
     let timeLabel: String?
@@ -687,6 +693,7 @@ struct ChatListTableRowContent: View {
         isMuted: Bool = false,
         isPinned: Bool = false,
         preview: String,
+        previewAuthor: String? = nil,
         draftPreview: String? = nil,
         subtitle: String?,
         timeLabel: String?,
@@ -703,6 +710,7 @@ struct ChatListTableRowContent: View {
         self.isMuted = isMuted
         self.isPinned = isPinned
         self.preview = preview
+        self.previewAuthor = previewAuthor
         self.draftPreview = draftPreview
         self.subtitle = subtitle
         self.timeLabel = timeLabel
@@ -786,10 +794,11 @@ struct ChatListTableRowContent: View {
     }
 
     private var previewText: Text {
-        if let draftPreview {
-            return Text("Draft: ").italic() + Text(draftPreview)
-        }
-        return Text(preview)
+        irisChatListPreviewText(
+            preview: preview,
+            previewAuthor: previewAuthor,
+            draftPreview: draftPreview
+        )
     }
 
     @ViewBuilder
