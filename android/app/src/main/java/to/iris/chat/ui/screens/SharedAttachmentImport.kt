@@ -8,6 +8,7 @@ import android.net.Uri
 internal fun copySharedAttachmentToCache(
     context: Context,
     uri: Uri,
+    convertUnsupportedPhotos: Boolean = true,
 ): PickedAttachment? {
     // Never let another app use our permissions to copy a private file or one
     // of our own cached attachments into a new outgoing message.
@@ -20,9 +21,9 @@ internal fun copySharedAttachmentToCache(
         if (segments.size != 3 || segments[0] != "attachment_cache" || segments[1] != "share") return null
         val filename = segments[2]
         if (filename.isEmpty() || filename == "." || filename == ".." || '/' in filename || '\\' in filename) return null
-        return copyAttachmentToCache(context, uri)
+        return copyAttachmentToCache(context, uri, convertUnsupportedPhotos = convertUnsupportedPhotos)
     }
     val provider = context.packageManager.resolveContentProvider(authority, 0)
     if (provider?.applicationInfo?.uid == context.applicationInfo.uid) return null
-    return copyAttachmentToCache(context, uri)
+    return copyAttachmentToCache(context, uri, convertUnsupportedPhotos = convertUnsupportedPhotos)
 }

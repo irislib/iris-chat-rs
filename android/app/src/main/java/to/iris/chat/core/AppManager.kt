@@ -897,8 +897,11 @@ class AppManager(
                 )
             val data =
                 result.dataBase64
-                ?.takeIf(String::isNotBlank)
-                ?.let { encoded -> Base64.decode(encoded, Base64.NO_WRAP) }
+                    ?.takeIf(String::isNotBlank)
+                    ?.let { encoded -> Base64.decode(encoded, Base64.NO_WRAP) }
+            if (data == null && !result.error.isNullOrBlank()) {
+                Log.w(TAG, "failed to download attachment ${attachment.filename}: ${result.error}")
+            }
             AccountImageSession.ifCurrent(generation) {
                 if (data != null) cacheDownloadedAttachment(attachment, data)
                 data
@@ -1910,7 +1913,7 @@ class AppManager(
         fun attachmentCacheName(
             nhash: String,
             filename: String,
-        ): String = "${safeAttachmentCacheComponent(nhash)}-${safeAttachmentCacheComponent(filename)}"
+        ): String = to.iris.chat.ui.screens.boundedAttachmentCacheName(nhash, filename)
 
         fun safeAttachmentCacheComponent(value: String): String =
             value

@@ -212,10 +212,17 @@ fun ChatScreen(
                 if (selectedAttachments.isEmpty()) sendFilesDirectly = false
                 return@rememberLauncherForActivityResult
             }
+            val convertPhotos = !sendFilesDirectly
             coroutineScope.launch {
                 val attachments =
                     withContext(Dispatchers.IO) {
-                        uris.mapNotNull { uri -> copyAttachmentToCache(context, uri) }
+                        uris.mapNotNull { uri ->
+                            copyAttachmentToCache(
+                                context = context,
+                                uri = uri,
+                                convertUnsupportedPhotos = convertPhotos,
+                            )
+                        }
                     }
                 if (attachments.isNotEmpty()) {
                     selectedAttachments = selectedAttachments + attachments

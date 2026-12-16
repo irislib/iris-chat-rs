@@ -1,5 +1,6 @@
 package to.iris.chat.ui.screens
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -150,13 +151,23 @@ private suspend fun openDirectFile(context: Context, file: DirectFileSnapshot, s
         val saved = requireNotNull(file.localPath)
         if (saved.startsWith("content://")) {
             val uri = Uri.parse(saved)
-            val mime = withContext(Dispatchers.IO) { context.contentResolver.getType(uri) } ?: "application/octet-stream"
+            val resolvedMime = withContext(Dispatchers.IO) { context.contentResolver.getType(uri) }
+            val mime =
+                if (resolvedMime.isNullOrBlank() || resolvedMime == "application/octet-stream") {
+                    mimeTypeForFilename(file.filename)
+                } else {
+                    resolvedMime
+                }
             val intent = Intent(if (share) Intent.ACTION_SEND else Intent.ACTION_VIEW).apply {
                 if (share) { type = mime; putExtra(Intent.EXTRA_STREAM, uri) }
                 else setDataAndType(uri, mime)
+                clipData = ClipData.newRawUri(file.filename, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, file.filename).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(
+                Intent.createChooser(intent, file.filename)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            )
             return@runCatching true
         }
         val output = withContext(Dispatchers.IO) {
@@ -173,8 +184,12 @@ private suspend fun openDirectFile(context: Context, file: DirectFileSnapshot, s
                 type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
             } else setDataAndType(uri, mime)
+            clipData = ClipData.newRawUri(file.filename, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, file.filename).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        context.startActivity(
+            Intent.createChooser(intent, file.filename)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION),
+        )
         true
     }.getOrDefault(false)

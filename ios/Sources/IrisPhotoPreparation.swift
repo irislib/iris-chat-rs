@@ -6,8 +6,11 @@ import UniformTypeIdentifiers
 /// Supported containers and videos retain their original encoding. The core
 /// removes private records from the resulting JPEG before any upload.
 func irisPreparePickedPhoto(data: Data, filenameExtension: String) -> (data: Data, filenameExtension: String)? {
-    guard irisPhotoNeedsConversion(filenameExtension) else { return (data, filenameExtension) }
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let source = CGImageSourceCreateWithData(data as CFData, nil)
+    guard irisSourceNeedsConversion(source, prefix: data.prefix(16)) || irisPhotoNeedsConversion(filenameExtension) else {
+        return (data, filenameExtension)
+    }
+    guard let source else { return nil }
     let output = NSMutableData()
     guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil),
           irisWritePhotoAsJPEG(source, to: destination) else { return nil }
@@ -18,12 +21,36 @@ private func irisPhotoNeedsConversion(_ ext: String) -> Bool {
     ["heic", "heif", "avif", "tif", "tiff", "bmp", "dng"].contains(ext.lowercased())
 }
 
+private func irisIsAppleCgbiPng(_ prefix: Data) -> Bool {
+    guard prefix.count >= 16,
+          prefix.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) else { return false }
+    let start = prefix.index(prefix.startIndex, offsetBy: 12)
+    let end = prefix.index(start, offsetBy: 4)
+    return prefix[start..<end].elementsEqual([0x43, 0x67, 0x42, 0x49])
+}
+
+private func irisFilePrefix(at url: URL, count: Int = 16) -> Data {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+    defer { try? handle.close() }
+    return (try? handle.read(upToCount: count)) ?? Data()
+}
+
+private func irisSourceNeedsConversion(_ source: CGImageSource?, prefix: Data) -> Bool {
+    if irisIsAppleCgbiPng(prefix) { return true }
+    guard let source, let type = CGImageSourceGetType(source) as String? else { return false }
+    if let ext = UTType(type)?.preferredFilenameExtension, irisPhotoNeedsConversion(ext) {
+        return true
+    }
+    return ["public.heic", "public.heif", "public.avif", "public.tiff", "com.microsoft.bmp", "com.adobe.raw-image"]
+        .contains(type.lowercased())
+}
+
 // Photos can vend a temporary file with a generic or misleading name.
 func irisSharedPhotoForConversion(at url: URL, filename: String) throws -> CGImageSource? {
     let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
-    if let source, let type = CGImageSourceGetType(source) as String?,
-       let ext = UTType(type)?.preferredFilenameExtension {
-        if irisPhotoNeedsConversion(ext) { return source }
+    if irisSourceNeedsConversion(source, prefix: irisFilePrefix(at: url)) {
+        guard let source else { throw CocoaError(.fileReadCorruptFile) }
+        return source
     }
     if irisPhotoNeedsConversion((filename as NSString).pathExtension) {
         guard let source else { throw CocoaError(.fileReadCorruptFile) }
@@ -47,7 +74,8 @@ private func irisWritePhotoAsJPEG(_ source: CGImageSource, to destination: CGIma
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return false }
     // Build properties from scratch. Do not copy GPS, camera, time, author or
     // thumbnail dictionaries from the source; orientation is needed for display.
-    let orientation = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
+    let rawOrientation = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
+    let orientation = rawOrientation == 0 ? 1 : rawOrientation
     guard (1...8).contains(orientation) else { return false }
     CGImageDestinationAddImage(destination, image, [
         kCGImageDestinationLossyCompressionQuality: 0.95,

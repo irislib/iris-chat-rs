@@ -124,8 +124,11 @@ fn number(data: &[u8], at: usize, len: usize, little: bool) -> Result<usize> {
 }
 
 // Read only IFD0's orientation; never follow GPS, EXIF or thumbnail pointers.
-fn orientation(exif: &[u8]) -> Result<Option<Vec<u8>>> {
+fn orientation_value(exif: &[u8]) -> Result<Option<u8>> {
     let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+    if exif.is_empty() {
+        return Ok(None);
+    }
     let little = match exif.get(..4) {
         Some(b"II\x2a\0") => true,
         Some(b"MM\0\x2a") => false,
@@ -136,28 +139,64 @@ fn orientation(exif: &[u8]) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let count = number(exif, offset, 2, little)?;
-    let entries = slice(exif, offset + 2, count * 12)?;
-    let mut value = None;
+    let entries_start = offset.checked_add(2).ok_or(ERROR)?;
+    let entries_len = count.checked_mul(12).ok_or(ERROR)?;
+    let entries = slice(exif, entries_start, entries_len)?;
+    let mut value: Option<u8> = None;
     for entry in entries.as_chunks::<12>().0 {
         if number(entry, 0, 2, little)? != 0x112 {
             continue;
         }
-        if value.is_some() || number(entry, 2, 2, little)? != 3 || number(entry, 4, 4, little)? != 1
-        {
+        if number(entry, 4, 4, little)? != 1 {
             return Err(ERROR);
         }
-        let n = number(entry, 8, 2, little)?;
+        let field_len = match number(entry, 2, 2, little)? {
+            1 => 1, // BYTE
+            3 => 2, // SHORT
+            4 => 4, // LONG
+            _ => return Err(ERROR),
+        };
+        let n = number(entry, 8, field_len, little)?;
+        // Orientation 0 is EXIF/Android ORIENTATION_UNDEFINED (upright/unspecified).
+        if n == 0 {
+            continue;
+        }
         if !(1..=8).contains(&n) {
             return Err(ERROR);
         }
-        value = Some(n as u8);
+        let n = n as u8;
+        if value.is_some_and(|existing| existing != n) {
+            return Err(ERROR);
+        }
+        value = Some(n);
     }
-    Ok(value.map(|n| {
-        // Little-endian TIFF, one SHORT orientation entry, no next IFD.
-        let mut out = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
-        out.extend_from_slice(&[n, 0, 0, 0, 0, 0, 0, 0]);
-        out
-    }))
+    Ok(value)
+}
+
+fn orientation_tiff(n: u8) -> Vec<u8> {
+    // Little-endian TIFF, one SHORT orientation entry, no next IFD.
+    let mut out = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    out.extend_from_slice(&[n, 0, 0, 0, 0, 0, 0, 0]);
+    out
+}
+
+#[cfg(test)]
+fn orientation(exif: &[u8]) -> Result<Option<Vec<u8>>> {
+    Ok(orientation_value(exif)?.map(orientation_tiff))
+}
+
+fn next_exif_tiff(seen_orientation: &mut Option<u8>, exif: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(n) = orientation_value(exif)? else {
+        return Ok(None);
+    };
+    match *seen_orientation {
+        None => {
+            *seen_orientation = Some(n);
+            Ok(Some(orientation_tiff(n)))
+        }
+        Some(existing) if existing == n => Ok(None),
+        Some(_) => Err(ERROR),
+    }
 }
 
 fn jpeg(source: &Source) -> Result<Plan> {
@@ -165,7 +204,7 @@ fn jpeg(source: &Source) -> Result<Plan> {
     out.push(b"\xff\xd8");
     let mut at = 2;
     let mut saw_scan = false;
-    let mut saw_exif = false;
+    let mut seen_orientation = None;
     while at < source.len() {
         if byte(source, at)? != 0xff {
             return Err(ERROR);
@@ -197,11 +236,7 @@ fn jpeg(source: &Source) -> Result<Plan> {
         let body = read(source, at + 2, len - 2)?;
         match marker {
             0xe1 if body.starts_with(b"Exif\0\0") => {
-                if saw_exif {
-                    return Err(ERROR);
-                }
-                saw_exif = true;
-                if let Some(tiff) = orientation(&body)? {
+                if let Some(tiff) = next_exif_tiff(&mut seen_orientation, &body)? {
                     let mut exif = b"Exif\0\0".to_vec();
                     exif.extend_from_slice(&tiff);
                     jpeg_segment(&mut out, marker, &exif);
@@ -231,7 +266,8 @@ fn jpeg(source: &Source) -> Result<Plan> {
 }
 
 /// Find the marker ending entropy-coded data, skipping escaped FF bytes and
-/// restart markers. Parsing continues between scans in progressive JPEGs.
+/// restart markers (including any preceding FF fill bytes). Parsing continues
+/// between scans in progressive JPEGs.
 fn jpeg_scan_end(source: &Source, mut at: usize) -> Result<usize> {
     const WINDOW: usize = 64 * 1024;
     loop {
@@ -240,21 +276,45 @@ fn jpeg_scan_end(source: &Source, mut at: usize) -> Result<usize> {
         }
         let window = read(source, at, WINDOW.min(source.len() - at))?;
         let mut i = 0;
+        let mut next_window = at + window.len();
         while let Some(found) = window
             .get(i..)
             .and_then(|w| w.iter().position(|b| *b == 0xff))
         {
             i += found;
-            let next = match window.get(i + 1) {
+            let marker_start = at + i;
+            let mut next_at = marker_start + 1;
+            let mut next = match window.get(i + 1) {
                 Some(next) => *next,
-                None => byte(source, at + i + 1)?,
+                None => byte(source, next_at)?,
             };
-            if next != 0 && !(0xd0..=0xd7).contains(&next) {
-                return Ok(at + i);
+            if next == 0 {
+                if i + 2 >= window.len() {
+                    next_window = marker_start + 2;
+                    break;
+                }
+                i += 2;
+                continue;
             }
-            i += 2;
+            while next == 0xff {
+                next_at += 1;
+                next = match next_at.checked_sub(at).and_then(|off| window.get(off)) {
+                    Some(b) => *b,
+                    None => byte(source, next_at)?,
+                };
+            }
+            if (0xd0..=0xd7).contains(&next) {
+                let after = next_at + 1;
+                if after >= at + window.len() {
+                    next_window = after;
+                    break;
+                }
+                i = after - at;
+                continue;
+            }
+            return Ok(marker_start);
         }
-        at += i.max(window.len());
+        at = next_window;
     }
 }
 
@@ -270,24 +330,22 @@ fn png(source: &Source) -> Result<Plan> {
     out.copy(0, 8);
     let mut at = 8;
     let mut saw_pixels = false;
-    let mut saw_exif = false;
+    let mut seen_orientation = None;
     while at < source.len() {
         let len = read_number(source, at, 4, false)?;
+        let chunk_len = len.checked_add(12).ok_or(ERROR)?;
         if len > source.len() {
             return Err(ERROR);
         }
         let kind = read(source, at + 4, 4)?;
         let kind = kind.as_slice();
-        within(at, len + 12, source.len())?;
+        within(at, chunk_len, source.len())?;
         if at == 8 && (kind != b"IHDR" || len != 13) {
             return Err(ERROR);
         }
         if kind == b"eXIf" {
-            if saw_exif {
-                return Err(ERROR);
-            }
-            saw_exif = true;
-            if let Some(tiff) = orientation(&read(source, at + 8, len)?)? {
+            if let Some(tiff) = next_exif_tiff(&mut seen_orientation, &read(source, at + 8, len)?)?
+            {
                 png_chunk(&mut out, kind, &tiff);
             }
         } else if matches!(
@@ -311,7 +369,7 @@ fn png(source: &Source) -> Result<Plan> {
                 | b"mDCv"
                 | b"cLLi"
         ) {
-            out.copy(at, len + 12);
+            out.copy(at, chunk_len);
         } else if kind.first().ok_or(ERROR)? & 0x20 == 0 {
             return Err(ERROR); // Unknown critical chunk: cannot safely rewrite.
         }
@@ -323,7 +381,7 @@ fn png(source: &Source) -> Result<Plan> {
                 Err(ERROR)
             };
         }
-        at += len + 12;
+        at += chunk_len;
     }
     Err(ERROR)
 }
@@ -352,7 +410,7 @@ fn webp(source: &Source) -> Result<Plan> {
     let mut at = 12;
     let mut header = None;
     let mut has_exif = false;
-    let mut saw_exif = false;
+    let mut seen_orientation = None;
     let mut saw_pixels = false;
     while at < end {
         within(at, 8, end)?;
@@ -365,11 +423,7 @@ fn webp(source: &Source) -> Result<Plan> {
         within(at + 8, len + (len & 1), end)?;
         let body = at + 8;
         if kind == b"EXIF" {
-            if saw_exif {
-                return Err(ERROR);
-            }
-            saw_exif = true;
-            if let Some(tiff) = orientation(&read(source, body, len)?)? {
+            if let Some(tiff) = next_exif_tiff(&mut seen_orientation, &read(source, body, len)?)? {
                 riff_chunk(&mut out, kind, &tiff);
                 has_exif = true;
             }

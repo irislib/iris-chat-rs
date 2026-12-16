@@ -31,7 +31,7 @@ import kotlinx.coroutines.withContext
 internal class ChatAttachmentPaste(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val copyAttachment: (Context, Uri) -> PickedAttachment? = ::copySharedAttachmentToCache,
+    private val copyAttachment: ((Context, Uri) -> PickedAttachment?)? = null,
 ) {
     private var generation = 0
     private var closed = false
@@ -60,8 +60,13 @@ internal class ChatAttachmentPaste(
         }
         val listener = remember(this, expectedContext) {
             ReceiveContentListener { content ->
-                receive(content, isCurrent = { enabled && draftContext == expectedContext }, onAttachments = callback,
-                    onFailure = { Toast.makeText(context, "Couldn't paste attachment", Toast.LENGTH_SHORT).show() })
+                receive(
+                    content = content,
+                    isCurrent = { enabled && draftContext == expectedContext },
+                    convertUnsupportedPhotos = !sendDirectly,
+                    onAttachments = callback,
+                    onFailure = { Toast.makeText(context, "Couldn't paste attachment", Toast.LENGTH_SHORT).show() },
+                )
             }
         }
         return Modifier.contentReceiver(listener)
@@ -70,6 +75,7 @@ internal class ChatAttachmentPaste(
     fun receive(
         content: TransferableContent,
         isCurrent: () -> Boolean,
+        convertUnsupportedPhotos: Boolean = true,
         onAttachments: (List<PickedAttachment>) -> Unit,
         onFailure: () -> Unit,
     ): TransferableContent? {
@@ -92,7 +98,16 @@ internal class ChatAttachmentPaste(
             var delivered = false
             try {
                 withContext(Dispatchers.IO) {
-                    for (uri in uris) copyAttachment(context, uri)?.let(copies::add)
+                    for (uri in uris) {
+                        val copied =
+                            copyAttachment?.invoke(context, uri)
+                                ?: copySharedAttachmentToCache(
+                                    context = context,
+                                    uri = uri,
+                                    convertUnsupportedPhotos = convertUnsupportedPhotos,
+                                )
+                        copied?.let(copies::add)
+                    }
                 }
                 if (!closed && generation == receivingGeneration && isCurrent()) {
                     if (copies.size == uris.size) {

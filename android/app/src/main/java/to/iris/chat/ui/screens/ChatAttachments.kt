@@ -98,6 +98,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -339,6 +340,7 @@ private const val ChatAttachmentsLogTag = "IrisChat"
 internal fun copyAttachmentToCache(
     context: Context,
     uri: Uri,
+    convertUnsupportedPhotos: Boolean = true,
 ): PickedAttachment? {
     val resolver = context.contentResolver
     val outputDir = File(context.cacheDir, "attachments/outgoing").apply { mkdirs() }
@@ -353,6 +355,9 @@ internal fun copyAttachmentToCache(
                 input.copyTo(output)
             }
         } ?: return null
+        if (convertUnsupportedPhotos) {
+            convertUnsupportedPhotoIfNeeded(destination, displayName, outputDir)?.let { return@runCatching it }
+        }
         PickedAttachment(destination.absolutePath, displayName)
     }.onFailure { error ->
         outputFile?.delete()
@@ -485,37 +490,49 @@ private fun AlbumCell(
     }
     var imageLoadFailed by remember(attachment.htreeUrl) { mutableStateOf(false) }
     var imageLoading by remember(attachment.htreeUrl) { mutableStateOf(false) }
+    var inFlightLoad by remember(attachment.htreeUrl) { mutableStateOf<CompletableDeferred<ByteArray?>?>(null) }
     var actionsOpen by remember(attachment.htreeUrl) { mutableStateOf(false) }
     val interactionSource = remember(attachment.htreeUrl) { MutableInteractionSource() }
     val foreground = if (isOutgoing) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
 
     suspend fun loadImageIfNeeded(): ByteArray? {
         localImageData?.let { return it }
-        if (imageLoading) return null
+        inFlightLoad?.let { return it.await() }
+        val deferred = CompletableDeferred<ByteArray?>()
+        inFlightLoad = deferred
         imageLoading = true
         imageLoadFailed = false
-        if (localPreviewBitmap == null) {
-            localPreviewBitmap = ChatAttachmentPreviewBitmapCache.get(attachment.htreeUrl)
-        }
-        val generation = AccountImageSession.current()
-        val data = downloadAttachment(attachment)
-        if (!AccountImageSession.isCurrent(generation)) return null
-        imageLoading = false
-        if (data == null) {
-            imageLoadFailed = true
-            return null
-        }
-        if (!isAnimatedImage(data, attachment.filename) && localPreviewBitmap == null) {
-            val preview = decodeChatAttachmentPreviewBitmap(data)
-            if (preview == null) {
+        var loaded: ByteArray? = null
+        try {
+            if (localPreviewBitmap == null) {
+                localPreviewBitmap = ChatAttachmentPreviewBitmapCache.get(attachment.htreeUrl)
+            }
+            val generation = AccountImageSession.current()
+            val data = downloadAttachment(attachment)
+            if (!AccountImageSession.isCurrent(generation)) return null
+            if (data == null) {
                 imageLoadFailed = true
                 return null
             }
-            if (!ChatAttachmentPreviewBitmapCache.put(attachment.htreeUrl, preview, generation)) return null
-            localPreviewBitmap = preview
+            if (!isAnimatedImage(data, attachment.filename) && localPreviewBitmap == null) {
+                val preview = decodeChatAttachmentPreviewBitmap(data)
+                if (preview == null) {
+                    imageLoadFailed = true
+                    return null
+                }
+                if (!ChatAttachmentPreviewBitmapCache.put(attachment.htreeUrl, preview, generation)) return null
+                localPreviewBitmap = preview
+            }
+            localImageData = data
+            loaded = data
+            return data
+        } finally {
+            deferred.complete(loaded)
+            if (inFlightLoad === deferred) {
+                inFlightLoad = null
+                imageLoading = false
+            }
         }
-        localImageData = data
-        return data
     }
 
     LaunchedEffect(attachment.htreeUrl) {
@@ -616,6 +633,7 @@ internal fun AttachmentChip(
     }
     var imageLoadFailed by remember(attachment.htreeUrl) { mutableStateOf(false) }
     var imageLoading by remember(attachment.htreeUrl) { mutableStateOf(false) }
+    var inFlightLoad by remember(attachment.htreeUrl) { mutableStateOf<CompletableDeferred<ByteArray?>?>(null) }
     var attachmentOpening by remember(attachment.htreeUrl) { mutableStateOf(false) }
     var actionsOpen by remember(attachment.htreeUrl) { mutableStateOf(false) }
     val foreground =
@@ -648,33 +666,45 @@ internal fun AttachmentChip(
 
     suspend fun loadImageIfNeeded(): ByteArray? {
         localImageData?.let { return it }
-        if (!attachment.isImage || imageLoading) {
+        if (!attachment.isImage) {
             return null
         }
+        inFlightLoad?.let { return it.await() }
+        val deferred = CompletableDeferred<ByteArray?>()
+        inFlightLoad = deferred
         imageLoading = true
         imageLoadFailed = false
-        if (localPreviewBitmap == null) {
-            localPreviewBitmap = ChatAttachmentPreviewBitmapCache.get(attachment.htreeUrl)
-        }
-        val generation = AccountImageSession.current()
-        val data = downloadAttachment(attachment)
-        if (!AccountImageSession.isCurrent(generation)) return null
-        imageLoading = false
-        if (data == null) {
-            imageLoadFailed = true
-            return null
-        }
-        if (!isAnimatedImage(data, attachment.filename) && localPreviewBitmap == null) {
-            val preview = decodeChatAttachmentPreviewBitmap(data)
-            if (preview == null) {
+        var loaded: ByteArray? = null
+        try {
+            if (localPreviewBitmap == null) {
+                localPreviewBitmap = ChatAttachmentPreviewBitmapCache.get(attachment.htreeUrl)
+            }
+            val generation = AccountImageSession.current()
+            val data = downloadAttachment(attachment)
+            if (!AccountImageSession.isCurrent(generation)) return null
+            if (data == null) {
                 imageLoadFailed = true
                 return null
             }
-            if (!ChatAttachmentPreviewBitmapCache.put(attachment.htreeUrl, preview, generation)) return null
-            localPreviewBitmap = preview
+            if (!isAnimatedImage(data, attachment.filename) && localPreviewBitmap == null) {
+                val preview = decodeChatAttachmentPreviewBitmap(data)
+                if (preview == null) {
+                    imageLoadFailed = true
+                    return null
+                }
+                if (!ChatAttachmentPreviewBitmapCache.put(attachment.htreeUrl, preview, generation)) return null
+                localPreviewBitmap = preview
+            }
+            localImageData = data
+            loaded = data
+            return data
+        } finally {
+            deferred.complete(loaded)
+            if (inFlightLoad === deferred) {
+                inFlightLoad = null
+                imageLoading = false
+            }
         }
-        localImageData = data
-        return data
     }
 
     if (attachment.isImage) {
@@ -894,46 +924,58 @@ private suspend fun decodeChatAttachmentPreviewBitmap(data: ByteArray): Bitmap? 
         decodeChatAttachmentImage(data, maxPixelSize = 512)
     }
 
-private fun openDownloadedAttachment(
+private suspend fun openDownloadedAttachment(
     context: Context,
     attachment: MessageAttachmentSnapshot,
     data: ByteArray,
 ): Boolean =
     runCatching {
-        val outputDir = File(context.cacheDir, "attachments/downloaded").apply { mkdirs() }
-        val outputFile = File(outputDir, attachmentCacheName(attachment.nhash, attachment.filename))
-        outputFile.writeBytes(data)
+        val outputFile =
+            withContext(Dispatchers.IO) {
+                val outputDir = File(context.cacheDir, "attachments/downloaded").apply { mkdirs() }
+                val file = File(outputDir, boundedAttachmentCacheName(attachment.nhash, attachment.filename))
+                file.writeBytes(data)
+                file
+            }
         val uri =
             FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 outputFile,
             )
+        val mime =
+            mimeTypeForFilename(attachment.filename).let { resolved ->
+                if (resolved == "application/octet-stream") {
+                    sniffImageMimeType(data) ?: resolved
+                } else {
+                    resolved
+                }
+            }
         val intent =
             Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mimeTypeForFilename(attachment.filename))
+                setDataAndType(uri, mime)
+                clipData = ClipData.newRawUri(attachment.filename, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-        context.startActivity(Intent.createChooser(intent, attachment.filename))
+        context.startActivity(
+            Intent.createChooser(intent, attachment.filename).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+        )
         true
     }.onFailure { error ->
         Log.w(ChatAttachmentsLogTag, "failed to open attachment", error)
     }.getOrDefault(false)
 
-private fun attachmentCacheName(
-    nhash: String,
-    filename: String,
-): String = "${safeAttachmentCacheComponent(nhash)}-${safeAttachmentCacheComponent(filename)}"
-
-private fun safeAttachmentCacheComponent(value: String): String =
+internal fun safeAttachmentCacheComponent(value: String): String =
     value
         .split('/', '\\', ':')
         .joinToString("-")
         .trim()
         .ifEmpty { "attachment" }
 
-private fun mimeTypeForFilename(filename: String): String {
-    val extension = filename.substringAfterLast('.', "").lowercase()
+internal fun mimeTypeForFilename(filename: String): String {
+    val extension = filename.substringAfterLast('.', "").trim().lowercase()
     return extension
         .takeIf { it.isNotBlank() }
         ?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
@@ -971,6 +1013,7 @@ internal fun ImageViewerDialog(
 
     val loadedData = remember { mutableStateMapOf<String, ByteArray>() }
     val decodedBitmaps = remember { mutableStateMapOf<String, Bitmap>() }
+    val decodeFailed = remember { mutableStateMapOf<String, Boolean>() }
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val screenHeightPx = with(density) { configuration.screenHeightDp.dp.toPx() }
@@ -988,10 +1031,15 @@ internal fun ImageViewerDialog(
         item.attachments.getOrNull(item.initialIndex)?.let { initial ->
             loadedData[initial.htreeUrl] = item.initialData
             if (!isAnimatedImage(item.initialData, initial.filename)) {
-                withContext(Dispatchers.Default) {
-                    decodeChatAttachmentImage(item.initialData, maxPixelSize = viewerMaxPixelSize)
-                }?.let { bmp ->
+                val bmp =
+                    withContext(Dispatchers.Default) {
+                        decodeChatAttachmentImage(item.initialData, maxPixelSize = viewerMaxPixelSize)
+                    }
+                if (bmp != null) {
                     decodedBitmaps[initial.htreeUrl] = bmp
+                    decodeFailed.remove(initial.htreeUrl)
+                } else {
+                    decodeFailed[initial.htreeUrl] = true
                 }
             }
         }
@@ -1004,10 +1052,15 @@ internal fun ImageViewerDialog(
             val data = withContext(Dispatchers.IO) { downloadAttachment(attachment) } ?: continue
             loadedData[attachment.htreeUrl] = data
             if (!isAnimatedImage(data, attachment.filename) && decodedBitmaps[attachment.htreeUrl] == null) {
-                withContext(Dispatchers.Default) {
-                    decodeChatAttachmentImage(data, maxPixelSize = viewerMaxPixelSize)
-                }?.let { bmp ->
+                val bmp =
+                    withContext(Dispatchers.Default) {
+                        decodeChatAttachmentImage(data, maxPixelSize = viewerMaxPixelSize)
+                    }
+                if (bmp != null) {
                     decodedBitmaps[attachment.htreeUrl] = bmp
+                    decodeFailed.remove(attachment.htreeUrl)
+                } else {
+                    decodeFailed[attachment.htreeUrl] = true
                 }
             }
         }
@@ -1090,10 +1143,14 @@ internal fun ImageViewerDialog(
                 ) { page ->
                     val attachment = item.attachments[page]
                     val data = loadedData[attachment.htreeUrl]
-                    val bitmap = decodedBitmaps[attachment.htreeUrl]
+                    val bitmap =
+                        decodedBitmaps[attachment.htreeUrl]
+                            ?: ChatAttachmentPreviewBitmapCache.get(attachment.htreeUrl)
+                    val failed = decodeFailed[attachment.htreeUrl] == true
                     ImageViewerPage(
                         data = data,
                         bitmap = bitmap,
+                        decodeFailed = failed,
                         filename = attachment.filename,
                         onCopy = {
                             if (data != null) scope.launch {
@@ -1277,6 +1334,7 @@ private fun formatImageViewerDate(secs: Long): String =
 private fun ImageViewerPage(
     data: ByteArray?,
     bitmap: Bitmap?,
+    decodeFailed: Boolean,
     filename: String,
     onCopy: () -> Unit,
     onTap: () -> Unit,
@@ -1320,6 +1378,12 @@ private fun ImageViewerPage(
                     .padding(18.dp),
                 contentScale = ContentScale.Fit,
             )
+            decodeFailed -> Icon(
+                imageVector = Icons.Rounded.Warning,
+                contentDescription = "Could not display image",
+                tint = Color.White.copy(alpha = 0.72f),
+                modifier = Modifier.size(36.dp),
+            )
             else -> CircularProgressIndicator(color = Color.White)
         }
     }
@@ -1341,13 +1405,26 @@ internal fun imageAttachmentShareUri(context: Context, item: DownloadedImageAtta
 private fun shareImageAttachment(context: Context, item: DownloadedImageAttachment) {
     runCatching {
         val uri = imageAttachmentShareUri(context, item) ?: return
+        val mime =
+            mimeTypeForFilename(item.filename).let { resolved ->
+                if (resolved == "application/octet-stream") {
+                    sniffImageMimeType(item.data) ?: resolved
+                } else {
+                    resolved
+                }
+            }
         val intent =
             Intent(Intent.ACTION_SEND).apply {
-                type = mimeTypeForFilename(item.filename)
+                type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(item.filename, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-        context.startActivity(Intent.createChooser(intent, item.filename))
+        context.startActivity(
+            Intent.createChooser(intent, item.filename).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+        )
     }.onFailure { error ->
         Log.w(ChatAttachmentsLogTag, "failed to share image", error)
     }

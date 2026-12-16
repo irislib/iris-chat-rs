@@ -752,8 +752,12 @@ struct ChatScreen: View {
     private func stageAttachments(_ loadURLs: () async -> [URL]) async {
         guard editTarget == nil, canAttachToCurrentChat else { return }
         let generation = composerState.attachmentGeneration
+        let convertUnsupportedPhotos = !sendFilesDirectly
         do {
-            let staged = try await manager.stageOutgoingAttachmentsAsync(loadURLs)
+            let staged = try await manager.stageOutgoingAttachmentsAsync(
+                convertUnsupportedPhotos: convertUnsupportedPhotos,
+                loadURLs
+            )
             guard !Task.isCancelled, generation == composerState.attachmentGeneration, canAttachToCurrentChat else {
                 await manager.discardOutgoingAttachments(staged)
                 return

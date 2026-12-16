@@ -2739,7 +2739,7 @@ final class AppManager: ObservableObject {
 
     func stageGroupPicture(loadFile: () async -> URL?) async -> StagedAttachment? {
         do {
-            let staged = try await stageOutgoingAttachmentsAsync {
+            let staged = try await stageOutgoingAttachmentsAsync(convertUnsupportedPhotos: true) {
                 guard let url = await loadFile() else { return [] }
                 return [url]
             }
@@ -2786,11 +2786,17 @@ final class AppManager: ObservableObject {
         dispatchToRust(.uploadProfilePicture(filePath: staged.path))
     }
 
-    func stageOutgoingAttachmentsAsync(_ sourceURLs: [URL]) async throws -> [StagedAttachment] {
-        try await stageOutgoingAttachmentsAsync { sourceURLs }
+    func stageOutgoingAttachmentsAsync(
+        _ sourceURLs: [URL],
+        convertUnsupportedPhotos: Bool = false
+    ) async throws -> [StagedAttachment] {
+        try await stageOutgoingAttachmentsAsync(convertUnsupportedPhotos: convertUnsupportedPhotos) { sourceURLs }
     }
 
-    func stageOutgoingAttachmentsAsync(_ loadSourceURLs: () async -> [URL]) async throws -> [StagedAttachment] {
+    func stageOutgoingAttachmentsAsync(
+        convertUnsupportedPhotos: Bool = false,
+        _ loadSourceURLs: () async -> [URL]
+    ) async throws -> [StagedAttachment] {
         let generation = reconciliationGeneration
         try Task.checkCancellation()
         let sourceURLs = await loadSourceURLs()
@@ -2798,7 +2804,8 @@ final class AppManager: ObservableObject {
         guard generation == reconciliationGeneration else { throw CancellationError() }
         let staged: [StagedAttachment]
         do {
-            staged = try await IrisAttachmentStaging(dataDir: dataDir, fileManager: fileManager).stageAsync(sourceURLs)
+            staged = try await IrisAttachmentStaging(dataDir: dataDir, fileManager: fileManager)
+                .stageAsync(sourceURLs, convertUnsupportedPhotos: convertUnsupportedPhotos)
         } catch {
             try Task.checkCancellation()
             guard generation == reconciliationGeneration else { throw CancellationError() }

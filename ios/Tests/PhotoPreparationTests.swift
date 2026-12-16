@@ -79,4 +79,39 @@ final class PhotoPreparationTests: XCTestCase {
             XCTAssertNil(irisPreparePickedPhoto(data: Data("private invalid image".utf8), filenameExtension: ext))
         }
     }
+
+    func testPickedHeicWithMisleadingPngExtensionStillConvertsToCleanJpeg() throws {
+        let prepared = try XCTUnwrap(irisPreparePickedPhoto(data: heicWithPrivateProperties(), filenameExtension: "png"))
+        XCTAssertEqual(prepared.filenameExtension, "jpg")
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(prepared.data as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.jpeg.identifier)
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertNil(properties[kCGImagePropertyGPSDictionary])
+    }
+
+    func testFileStagingConvertsUnsupportedPhotoUnlessPreservingDirectFile() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+
+        let heicBytes = try heicWithPrivateProperties()
+        let source = folder.appendingPathComponent("Screenshot.png")
+        try heicBytes.write(to: source)
+        let staging = IrisAttachmentStaging(dataDir: folder, fileManager: fm)
+
+        let convertedList = try await staging.stageAsync([source], convertUnsupportedPhotos: true)
+        let converted = try XCTUnwrap(convertedList.first)
+        XCTAssertEqual(converted.filename, "Screenshot.jpg")
+        let jpeg = try XCTUnwrap(CGImageSourceCreateWithURL(URL(fileURLWithPath: converted.path) as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetType(jpeg) as String?, UTType.jpeg.identifier)
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(jpeg, 0, nil) as? [CFString: Any])
+        XCTAssertNil(properties[kCGImagePropertyGPSDictionary])
+        XCTAssertEqual(properties[kCGImagePropertyOrientation] as? Int, 6)
+
+        let directList = try await staging.stageAsync([source], convertUnsupportedPhotos: false)
+        let direct = try XCTUnwrap(directList.first)
+        XCTAssertEqual(direct.filename, "Screenshot.png")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: direct.path)), heicBytes)
+    }
 }

@@ -11,10 +11,11 @@ struct IrisAttachmentStaging: @unchecked Sendable {
     private struct Source: Sendable {
         let url: URL
         let sharedFilename: String?
+        let convertUnsupportedPhotos: Bool
     }
 
-    func stage(_ url: URL) throws -> StagedAttachment {
-        try stage(Source(url: url, sharedFilename: nil))
+    func stage(_ url: URL, convertUnsupportedPhotos: Bool = false) throws -> StagedAttachment {
+        try stage(Source(url: url, sharedFilename: nil, convertUnsupportedPhotos: convertUnsupportedPhotos))
     }
 
     private func stage(_ input: Source) throws -> StagedAttachment {
@@ -33,8 +34,13 @@ struct IrisAttachmentStaging: @unchecked Sendable {
             ? sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
             : (sharedName as NSString).lastPathComponent
         var displayName = filename.isEmpty ? "attachment" : filename
-        let photo = input.sharedFilename == nil ? nil : try irisSharedPhotoForConversion(at: sourceURL, filename: displayName)
-        if photo != nil { displayName = (displayName as NSString).deletingPathExtension + ".jpg" }
+        let photo = input.convertUnsupportedPhotos
+            ? try irisSharedPhotoForConversion(at: sourceURL, filename: displayName)
+            : nil
+        if photo != nil {
+            let baseName = (displayName as NSString).deletingPathExtension
+            displayName = (baseName.isEmpty ? "photo" : baseName) + ".jpg"
+        }
         let destination = directory.appendingPathComponent("\(UUID().uuidString)-\(displayName)")
         guard !fileManager.fileExists(atPath: destination.path) else {
             throw CocoaError(.fileWriteFileExists)
@@ -52,8 +58,15 @@ struct IrisAttachmentStaging: @unchecked Sendable {
         }
     }
 
-    func stage(_ sourceURLs: [URL], checkingCancellation: Bool = false) throws -> [StagedAttachment] {
-        try stage(sourceURLs.map { Source(url: $0, sharedFilename: nil) }, checkingCancellation: checkingCancellation)
+    func stage(
+        _ sourceURLs: [URL],
+        checkingCancellation: Bool = false,
+        convertUnsupportedPhotos: Bool = false
+    ) throws -> [StagedAttachment] {
+        try stage(
+            sourceURLs.map { Source(url: $0, sharedFilename: nil, convertUnsupportedPhotos: convertUnsupportedPhotos) },
+            checkingCancellation: checkingCancellation
+        )
     }
 
     private func stage(_ sources: [Source], checkingCancellation: Bool) throws -> [StagedAttachment] {
@@ -71,12 +84,18 @@ struct IrisAttachmentStaging: @unchecked Sendable {
         }
     }
 
-    func stageAsync(_ sourceURLs: [URL]) async throws -> [StagedAttachment] {
-        try await stageAsync(sourceURLs.map { Source(url: $0, sharedFilename: nil) })
+    func stageAsync(_ sourceURLs: [URL], convertUnsupportedPhotos: Bool = false) async throws -> [StagedAttachment] {
+        try await stageAsync(
+            sourceURLs.map { Source(url: $0, sharedFilename: nil, convertUnsupportedPhotos: convertUnsupportedPhotos) }
+        )
     }
 
     func stageAsync(shared attachments: [PendingShareAttachment]) async throws -> [StagedAttachment] {
-        try await stageAsync(attachments.map { Source(url: URL(fileURLWithPath: $0.path), sharedFilename: $0.filename) })
+        try await stageAsync(
+            attachments.map {
+                Source(url: URL(fileURLWithPath: $0.path), sharedFilename: $0.filename, convertUnsupportedPhotos: true)
+            }
+        )
     }
 
     private func stageAsync(_ sources: [Source]) async throws -> [StagedAttachment] {

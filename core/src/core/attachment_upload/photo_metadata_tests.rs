@@ -274,3 +274,120 @@ fn photo_metadata_rejects_truncation_bad_lengths_and_malformed_exif() {
     assert!(orientation(b"not exif").is_err());
     assert!(orientation(&exif(9, true)).is_err());
 }
+
+#[test]
+fn photo_metadata_handles_undefined_typed_empty_and_duplicate_exif() {
+    // Orientation 0 (ORIENTATION_UNDEFINED) is written by Android ExifInterface and editors.
+    for little in [false, true] {
+        let mut data = PNG[..33].to_vec();
+        png_chunk(&mut data, b"eXIf", &exif(0, little));
+        data.extend_from_slice(&PNG[33..]);
+        let out = png(&data).unwrap();
+        assert_private_removed(&out);
+        assert!(!out.windows(4).any(|s| s == b"eXIf"));
+        assert_eq!(out, png(PNG).unwrap());
+    }
+
+    // Empty eXIf / Exif\0\0 records carry no orientation and are dropped.
+    let mut empty_exif_png = PNG[..33].to_vec();
+    png_chunk(&mut empty_exif_png, b"eXIf", b"");
+    png_chunk(&mut empty_exif_png, b"eXIf", b"Exif\0\0");
+    empty_exif_png.extend_from_slice(&PNG[33..]);
+    assert_eq!(png(&empty_exif_png).unwrap(), png(PNG).unwrap());
+
+    // Orientation encoded as BYTE (1) or LONG (4) in LE/BE TIFF.
+    let long_le = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x04\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let long_be = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x04\0\0\0\x01\0\0\0\x06\0\0\0\0";
+    let byte_le = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x01\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let byte_be = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x01\0\0\0\x01\x06\0\0\0\0\0\0\0";
+    for raw in [
+        long_le.as_slice(),
+        long_be.as_slice(),
+        byte_le.as_slice(),
+        byte_be.as_slice(),
+    ] {
+        let tiff = orientation(raw).unwrap().unwrap();
+        assert_eq!(tiff[18], 6);
+    }
+
+    // Duplicate EXIF chunks/segments: agreeing or orientation-free collapse to one; conflicts fail.
+    let mut dup_png = PNG[..33].to_vec();
+    png_chunk(&mut dup_png, b"eXIf", &exif(0, true));
+    png_chunk(&mut dup_png, b"eXIf", &exif(6, true));
+    png_chunk(&mut dup_png, b"eXIf", &exif(6, false));
+    dup_png.extend_from_slice(&PNG[33..]);
+    let cleaned_dup_png = png(&dup_png).unwrap();
+    assert_private_removed(&cleaned_dup_png);
+    assert_eq!(
+        cleaned_dup_png
+            .windows(4)
+            .filter(|w| *w == b"eXIf")
+            .count(),
+        1
+    );
+
+    let mut conflict_png = PNG[..33].to_vec();
+    png_chunk(&mut conflict_png, b"eXIf", &exif(6, true));
+    png_chunk(&mut conflict_png, b"eXIf", &exif(8, true));
+    conflict_png.extend_from_slice(&PNG[33..]);
+    assert!(png(&conflict_png).is_err());
+
+    let mut dup_jpg = b"\xff\xd8".to_vec();
+    let mut first = b"Exif\0\0".to_vec();
+    first.extend_from_slice(&exif(0, false));
+    let mut second = b"Exif\0\0".to_vec();
+    second.extend_from_slice(&exif(3, true));
+    jpeg_segment(&mut dup_jpg, 0xe1, &first);
+    jpeg_segment(&mut dup_jpg, 0xe1, &second);
+    jpeg_segment(&mut dup_jpg, 0xe1, &second);
+    dup_jpg.extend_from_slice(&jpeg_fixture()[2..]);
+    let cleaned_dup_jpg = jpeg(&dup_jpg).unwrap();
+    assert_private_removed(&cleaned_dup_jpg);
+    assert_eq!(
+        cleaned_dup_jpg
+            .windows(6)
+            .filter(|w| *w == b"Exif\0\0")
+            .count(),
+        1
+    );
+    let exif_at = cleaned_dup_jpg
+        .windows(6)
+        .position(|s| s == b"Exif\0\0")
+        .unwrap();
+    assert_eq!(cleaned_dup_jpg[exif_at + 6 + 18], 3);
+}
+
+#[test]
+fn photo_metadata_cleans_macos_screenshot_png_and_jpeg_fill_restart_markers() {
+    // macOS Display P3 screenshot structure: iCCP, cICP, iDOT, big-endian eXIf without orientation, iTXt.
+    let macos_exif = b"MM\0\x2a\0\0\0\x08\0\x01\x87\x69\0\x04\0\0\0\x01\0\0\0\x1a\0\0\0\0\0\x01\x92\x86\0\x07\0\0\0\x12\0\0\0\x2c\0\0\0\0ASCII\0\0\0Screenshot";
+    let mut screenshot = PNG[..33].to_vec();
+    png_chunk(&mut screenshot, b"iCCP", b"Display P3\0\0profile");
+    png_chunk(&mut screenshot, b"cICP", b"\x0c\x0d\x00\x01");
+    png_chunk(&mut screenshot, b"iDOT", &[0; 28]);
+    png_chunk(&mut screenshot, b"eXIf", macos_exif);
+    png_chunk(&mut screenshot, b"iTXt", PRIVATE);
+    screenshot.extend_from_slice(&PNG[33..]);
+    let cleaned = png(&screenshot).unwrap();
+    assert_private_removed(&cleaned);
+    assert!(cleaned.windows(4).any(|s| s == b"iCCP"));
+    assert!(cleaned.windows(4).any(|s| s == b"cICP"));
+    assert!(!cleaned.windows(4).any(|s| s == b"iDOT"));
+    assert!(!cleaned.windows(4).any(|s| s == b"eXIf"));
+    assert!(!cleaned.windows(4).any(|s| s == b"iTXt"));
+    assert_eq!(png(&cleaned).unwrap(), cleaned);
+
+    // JPEG scan with 0xFF fill bytes before RST0..RST7 across 64 KiB window boundaries.
+    let fill_scan: Vec<u8> = b"\x5a\x5a\xff\xff\xd0\xff\0"
+        .iter()
+        .cycle()
+        .take(7 * 20_000)
+        .copied()
+        .collect();
+    let mut jpg = jpeg_fixture();
+    let at = jpg.windows(6).position(|s| s == b"pixels").unwrap();
+    jpg.splice(at..at, fill_scan.iter().copied());
+    let cleaned_jpg = jpeg(&jpg).unwrap();
+    assert_private_removed(&cleaned_jpg);
+    assert!(cleaned_jpg.windows(fill_scan.len()).any(|s| s == fill_scan));
+}
