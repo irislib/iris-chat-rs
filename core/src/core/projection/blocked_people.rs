@@ -1,22 +1,62 @@
 use super::*;
 
 impl AppCore {
-    pub(super) fn group_message_is_hidden(
+    pub(in crate::core) fn message_is_hidden(
         &self,
         chat_id: &str,
         message: &ChatMessageSnapshot,
     ) -> bool {
-        is_group_chat_id(chat_id)
-            && matches!(message.kind, ChatMessageKind::User)
-            && !message.is_outgoing
-            && message
-                .author_owner_pubkey_hex
-                .as_deref()
-                .is_some_and(|owner| {
-                    !self.block_allows_history(chat_id, owner, message.created_at_secs)
-                        || (self.preferences.hide_blocked_group_messages
-                            && self.is_owner_blocked(owner))
-                })
+        if !matches!(message.kind, ChatMessageKind::User) || message.is_outgoing {
+            return false;
+        }
+        let author_hidden = message
+            .author_owner_pubkey_hex
+            .as_deref()
+            .is_some_and(|owner| {
+                !self.block_allows_history(chat_id, owner, message.created_at_secs)
+                    || (is_group_chat_id(chat_id)
+                        && self.preferences.hide_blocked_group_messages
+                        && self.is_owner_blocked(owner))
+            });
+        author_hidden
+            || (!is_group_chat_id(chat_id)
+                && !self.block_allows_history(chat_id, chat_id, message.created_at_secs))
+    }
+
+    pub(in crate::core) fn thread_visible_updated_at_secs(&self, thread: &ThreadRecord) -> u64 {
+        let last_visible = thread.messages.iter().rev().find(|message| {
+            !self.is_live_call_history(message) && !self.message_is_hidden(&thread.chat_id, message)
+        });
+        let has_hidden = thread
+            .messages
+            .iter()
+            .any(|message| self.message_is_hidden(&thread.chat_id, message));
+        let direct_timestamp_blocked = !is_group_chat_id(&thread.chat_id)
+            && !self.block_allows_history(&thread.chat_id, &thread.chat_id, thread.updated_at_secs);
+        if has_hidden || direct_timestamp_blocked {
+            last_visible.map_or(0, |message| message.created_at_secs)
+        } else {
+            thread.updated_at_secs
+        }
+    }
+
+    pub(in crate::core) fn thread_visible_unread_count(&self, thread: &ThreadRecord) -> u64 {
+        if !is_group_chat_id(&thread.chat_id) && self.is_owner_blocked(&thread.chat_id) {
+            return 0;
+        }
+        if thread.unread_count == 0 {
+            return 0;
+        }
+        let hidden_unread = thread
+            .messages
+            .iter()
+            .filter(|message| {
+                !message.is_outgoing
+                    && message.delivery != DeliveryState::Seen
+                    && self.message_is_hidden(&thread.chat_id, message)
+            })
+            .count() as u64;
+        thread.unread_count.saturating_sub(hidden_unread)
     }
 
     pub(super) fn message_visibility_revision(&self) -> u64 {

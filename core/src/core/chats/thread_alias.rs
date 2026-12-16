@@ -110,10 +110,15 @@ impl AppCore {
                 continue;
             }
             message.chat_id = to_chat_id.to_string();
-            if !message.is_outgoing
-                && (message.author == from_chat_id || message.author == from_label)
-            {
-                message.author = to_label.clone();
+            if !message.is_outgoing {
+                if message.author == from_chat_id || message.author == from_label {
+                    message.author = to_label.clone();
+                }
+                if message.author_owner_pubkey_hex.is_none()
+                    || message.author_owner_pubkey_hex.as_deref() == Some(from_chat_id)
+                {
+                    message.author_owner_pubkey_hex = Some(to_chat_id.to_string());
+                }
             }
             for delivery in &mut message.recipient_deliveries {
                 if delivery.owner_pubkey_hex == from_chat_id {
@@ -130,6 +135,22 @@ impl AppCore {
         target.unread_count = migrated.unread_count;
         target.updated_at_secs = migrated.updated_at_secs;
         target.draft = migrated.draft;
+        let visible_updated_at = self
+            .threads
+            .get(to_chat_id)
+            .map(|thread| self.thread_visible_updated_at_secs(thread));
+        let visible_unread = self
+            .threads
+            .get(to_chat_id)
+            .map(|thread| self.thread_visible_unread_count(thread));
+        if let Some(target) = self.threads.get_mut(to_chat_id) {
+            if let Some(updated_at) = visible_updated_at {
+                target.updated_at_secs = updated_at;
+            }
+            if let Some(unread) = visible_unread {
+                target.unread_count = target.unread_count.min(unread);
+            }
+        }
 
         if self.active_chat_id.as_deref() == Some(from_chat_id) {
             self.active_chat_id = Some(to_chat_id.to_string());

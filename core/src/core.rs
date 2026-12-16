@@ -459,16 +459,12 @@ fn load_chat_messages(
         _ => shared.try_lock().ok()?,
     };
     let preferences = &state.preferences;
-    let intervals_json = if is_group_chat_id(chat_id) {
-        state
-            .account
-            .as_ref()
-            .map(|account| storage::blocked_message_intervals(&conn, &account.public_key_hex))
-            .transpose()
-            .ok()?
-    } else {
-        None
-    };
+    let intervals_json = state
+        .account
+        .as_ref()
+        .map(|account| storage::blocked_message_intervals(&conn, &account.public_key_hex))
+        .transpose()
+        .ok()?;
     let intervals = intervals_json.as_deref();
     let hidden_authors_json = (preferences.hide_blocked_group_messages
         && is_group_chat_id(chat_id))

@@ -19,7 +19,7 @@ pub(super) fn restart_block_history_core(owner: &Keys, device: &Keys, data_dir: 
 }
 
 #[test]
-fn private_block_keeps_existing_direct_history_including_same_second_and_late_sync() {
+fn private_block_keeps_pre_block_direct_history_and_hides_blocked_interval_messages() {
     let owner = Keys::generate();
     let device = Keys::generate();
     let chat = Keys::generate().public_key().to_hex();
@@ -28,8 +28,8 @@ fn private_block_keeps_existing_direct_history_including_same_second_and_late_sy
     core.app_store.bind_account(owner.public_key()).unwrap();
     for (id, at) in [
         ("before", 50),
-        ("same-second", 100),
-        ("already-received", 150),
+        ("at-block-start", 100),
+        ("during-block", 150),
     ] {
         core.push_incoming_message_from(
             &chat,
@@ -51,16 +51,34 @@ fn private_block_keeps_existing_direct_history_including_same_second_and_late_sy
     core.preferences.muted_chat_ids.push(chat.clone());
     core.rebuild_persist_and_emit_state();
     // Legacy events carry deletedAt=100. Receiving one must no longer turn
-    // blocking into deletion. Previously received history stays readable even
-    // if a linked device learns the block later or timestamps share one second.
+    // blocking into deletion: pre-block history stays readable and chat metadata
+    // stays intact, while messages timestamped in the blocked interval [100, 200)
+    // are hidden from views, previews, pagination, and search (even on late sync).
     for (revision, at, blocked) in [(1, 100, true), (2, 200, false)] {
         assert!(core.apply_private_block_event(signed_block_transition(
             &owner, &device, &chat, revision, at, 100, blocked
         )));
         core.rebuild_persist_and_emit_state();
         assert!(!core.chat_deletions.contains_key(&chat));
-        assert_eq!(core.state.current_chat.as_ref().unwrap().messages.len(), 3);
-        assert!(core.state.chat_list.iter().any(|item| item.chat_id == chat));
+        let visible_ids = core
+            .state
+            .current_chat
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(visible_ids, ["before"]);
+        let list_entry = core
+            .state
+            .chat_list
+            .iter()
+            .find(|item| item.chat_id == chat)
+            .expect("blocked chat remains in chat list");
+        assert_eq!(list_entry.last_message_id.as_deref(), Some("before"));
+        assert_eq!(list_entry.last_message_at_secs, Some(50));
+        assert_eq!(list_entry.unread_count, 0);
         assert_eq!(
             core.state.current_chat.as_ref().unwrap().draft,
             "unsent draft"
@@ -68,25 +86,31 @@ fn private_block_keeps_existing_direct_history_including_same_second_and_late_sy
         assert!(core.preferences.pinned_chat_ids.contains(&chat));
         assert!(core.preferences.muted_chat_ids.contains(&chat));
         for scope in [None, Some(chat.as_str())] {
-            assert_eq!(
-                core.app_store
-                    .search_messages_fts("preserveneedle", scope, 10)
-                    .unwrap()
-                    .len(),
-                3
-            );
+            let hits = core
+                .app_store
+                .search_messages_fts("preserveneedle", scope, 10)
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].message_id, "before");
         }
         let mut state = core.state.clone();
         state.current_chat = None;
         let db = core.app_store.shared();
         let recent =
             crate::core::chat_snapshot_from_state_and_db(&state, Some(&db), &chat, 10).unwrap();
-        assert_eq!(recent.messages.len(), 3);
+        assert_eq!(
+            recent
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["before"]
+        );
         let older = crate::core::chat_snapshot_before_from_state_and_db(
             &state,
             Some(&db),
             &chat,
-            "already-received",
+            "during-block",
             10,
         )
         .unwrap();
@@ -96,18 +120,25 @@ fn private_block_keeps_existing_direct_history_including_same_second_and_late_sy
                 .iter()
                 .map(|m| m.id.as_str())
                 .collect::<Vec<_>>(),
-            ["before", "same-second"]
+            ["before"]
         );
         let around = crate::core::chat_snapshot_around_message_from_state_and_db(
             &state,
             Some(&db),
             &chat,
-            "same-second",
+            "at-block-start",
             1,
             1,
         )
         .unwrap();
-        assert_eq!(around.messages.len(), 3);
+        assert_eq!(
+            around
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["before"]
+        );
     }
     core.persist_best_effort_inner();
     drop(core);
@@ -115,7 +146,14 @@ fn private_block_keeps_existing_direct_history_including_same_second_and_late_sy
         restart_block_history_core(&owner, &device, dir.path().to_string_lossy().into_owned());
     restarted.restore_device_sync_record_projection().unwrap();
     restarted.rebuild_state();
-    assert_eq!(restarted.threads[&chat].messages.len(), 3);
+    assert_eq!(
+        restarted.threads[&chat]
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["before"]
+    );
     assert!(!restarted.chat_deletions.contains_key(&chat));
 }
 

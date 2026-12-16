@@ -164,6 +164,9 @@ impl AppCore {
         if rumor.kind != GROUP_WAKE_KIND {
             return None;
         }
+        if self.is_owner_blocked(&sender.to_hex()) {
+            return Some(true);
+        }
         let Some(event) = decode(&rumor.content) else {
             return Some(true);
         };

@@ -327,7 +327,9 @@ impl AppCore {
             let (body, attachments) = extract_message_attachments(&message.body);
             let already_seen = !is_outgoing
                 && self.message_was_seen_on_own_device(&chat_id, message.created_at, &message.id);
-            let count_unread = !is_outgoing && !already_seen && !self.is_chat_visible(&chat_id);
+            let direct_blocked = !is_group_chat_id(&chat_id) && self.is_owner_blocked(&chat_id);
+            let count_unread =
+                !is_outgoing && !direct_blocked && !already_seen && !self.is_chat_visible(&chat_id);
             if is_outgoing {
                 self.observe_chat_engagement(
                     &chat_id,

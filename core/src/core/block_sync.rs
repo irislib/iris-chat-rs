@@ -251,6 +251,12 @@ impl AppCore {
                 .blocked_owner_pubkeys
                 .push(state.target.clone());
             self.preferences.blocked_owner_pubkeys.sort();
+            self.typing_indicators
+                .retain(|_, indicator| indicator.author_owner_hex != state.target);
+            self.new_chat_notifications.remove(&state.target);
+            if let Some(thread) = self.threads.get_mut(&state.target) {
+                thread.unread_count = 0;
+            }
             self.cancel_direct_files_for_chat(&state.target);
             if self.calls.active.is_some()
                 && self
@@ -261,6 +267,9 @@ impl AppCore {
             {
                 self.finish_call("Call ended");
             }
+        }
+        if policy_changed || changed {
+            self.reconcile_threads_after_block_change(&state.target);
         }
         if changed {
             self.bump_user_discovery_revision();
@@ -309,10 +318,22 @@ impl AppCore {
             previous.as_ref().map_or(1, |state| state.revision + 1)
         };
         anyhow::ensure!(revision <= MAX_REVISION, "Block revision exhausted");
-        let now = unix_now().get().max(
+        let mut now = unix_now().get().max(
             self.private_block_event(target)
                 .map_or(0, |event| event.created_at.as_secs()),
         );
+        if blocked && !legacy {
+            let has_same_second_incoming = self.threads.get(target).is_some_and(|thread| {
+                thread.messages.iter().any(|message| {
+                    !message.is_outgoing
+                        && matches!(message.kind, ChatMessageKind::User)
+                        && message.created_at_secs == now
+                })
+            });
+            if has_same_second_incoming {
+                now = now.saturating_add(1);
+            }
+        }
         let state = BlockState {
             v: 1,
             owner: owner.to_hex(),
@@ -367,6 +388,49 @@ impl AppCore {
                 if let Err(error) = self.write_private_block(&target, true, true) {
                     self.push_debug_log("block.migrate_failed", error.to_string());
                 }
+            }
+        }
+    }
+
+    fn reconcile_threads_after_block_change(&mut self, target: &str) {
+        let affected_chats: Vec<String> =
+            self.threads
+                .iter()
+                .filter_map(|(chat_id, thread)| {
+                    let touches_target = chat_id == target
+                        || thread.messages.iter().any(|message| {
+                            message.author_owner_pubkey_hex.as_deref() == Some(target)
+                        });
+                    touches_target.then(|| chat_id.clone())
+                })
+                .collect();
+        for chat_id in affected_chats {
+            let (all_hidden, visible_updated_at, visible_unread) = {
+                let Some(thread) = self.threads.get(&chat_id) else {
+                    continue;
+                };
+                let all_hidden = !thread.messages.is_empty()
+                    && thread
+                        .messages
+                        .iter()
+                        .all(|message| self.message_is_hidden(&chat_id, message));
+                (
+                    all_hidden,
+                    self.thread_visible_updated_at_secs(thread),
+                    self.thread_visible_unread_count(thread),
+                )
+            };
+            if all_hidden {
+                self.hydrate_thread_from_storage(&chat_id);
+            }
+            let final_updated_at = self
+                .threads
+                .get(&chat_id)
+                .map(|thread| self.thread_visible_updated_at_secs(thread))
+                .unwrap_or(visible_updated_at);
+            if let Some(thread) = self.threads.get_mut(&chat_id) {
+                thread.updated_at_secs = final_updated_at;
+                thread.unread_count = thread.unread_count.min(visible_unread);
             }
         }
     }

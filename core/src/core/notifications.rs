@@ -57,6 +57,11 @@ pub fn decide_notifications(
     let mut out = Vec::new();
     for chat in next_chats {
         if chat.kind == crate::state::ChatKind::Direct
+            && preferences.blocked_owner_pubkeys.contains(&chat.chat_id)
+        {
+            continue;
+        }
+        if chat.kind == crate::state::ChatKind::Direct
             && chat.is_request
             && chat
                 .social_connection

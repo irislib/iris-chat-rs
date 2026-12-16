@@ -374,7 +374,7 @@ impl AppCore {
             .issued_invites
             .get(&pending.invite_key)
             .is_some_and(|issued| issued.record.kind == "group");
-        if !is_group_invite {
+        if !is_group_invite && !self.is_owner_blocked(&pending.claimed_owner.to_hex()) {
             self.cache_invite_acceptance_preview(&event_id, &pending.claimed_owner.to_hex());
         }
         if let Err(error) = self.consume_private_chat_invite_after_response(&pending.invite_key) {

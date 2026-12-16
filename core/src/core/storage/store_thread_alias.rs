@@ -124,6 +124,11 @@ impl AppStore {
         tx.execute(
             "UPDATE messages SET chat_id=?2,
             author=CASE WHEN is_outgoing=0 AND author IN (?1,?3) THEN ?4 ELSE author END,
+            author_owner_pubkey_hex=CASE
+                WHEN is_outgoing=0 AND (author_owner_pubkey_hex IS NULL OR author_owner_pubkey_hex=?1)
+                    THEN ?2
+                ELSE author_owner_pubkey_hex
+            END,
             recipient_deliveries_json=(SELECT json_group_array(json(CASE
                 WHEN json_extract(value,'$.owner_pubkey_hex')=?1
                     THEN json_set(value,'$.owner_pubkey_hex',?2) ELSE value END))

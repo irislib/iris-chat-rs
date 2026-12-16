@@ -243,7 +243,7 @@ impl AppCore {
         self.restore_device_sync_chat_reactions(chat_id);
     }
 
-    fn hydrate_thread_from_storage(&mut self, chat_id: &str) -> bool {
+    pub(super) fn hydrate_thread_from_storage(&mut self, chat_id: &str) -> bool {
         let persisted = match self
             .app_store
             .load_thread(chat_id, OPEN_CHAT_MESSAGES_PER_PAGE)
@@ -1062,13 +1062,23 @@ impl AppCore {
                     conversation_owner,
                 )
             });
-            if !self
-                .should_accept_direct_runtime_message(effective_sender_owner, chat_id.as_deref())
+            let sender_hex = sender_owner.to_hex();
+            let effective_hex = effective_sender_owner.to_hex();
+            let direct_target_blocked = self.logged_in.as_ref().is_some_and(|logged_in| {
+                effective_sender_owner != logged_in.owner_pubkey
+                    && (self.is_owner_blocked(&sender_hex)
+                        || chat_id
+                            .as_deref()
+                            .is_some_and(|id| !is_group_chat_id(id) && self.is_owner_blocked(id)))
+            });
+            if direct_target_blocked
+                || !self.should_accept_direct_runtime_message(
+                    effective_sender_owner,
+                    chat_id.as_deref(),
+                )
                 || !self.block_allows_history(
-                    chat_id
-                        .as_deref()
-                        .unwrap_or(&effective_sender_owner.to_hex()),
-                    &effective_sender_owner.to_hex(),
+                    chat_id.as_deref().unwrap_or(&effective_hex),
+                    &effective_hex,
                     outer_created_at_secs,
                 )
             {
@@ -1159,6 +1169,8 @@ impl AppCore {
             conversation_owner,
             runtime_rumor.tags.iter(),
         );
+        let sender_hex = sender_owner.to_hex();
+        let effective_hex = effective_sender_owner.to_hex();
         let is_outgoing = effective_sender_owner == local_owner;
         if !is_outgoing
             && (!is_group_chat_id(&chat_id)
@@ -1171,17 +1183,16 @@ impl AppCore {
                         | MESSAGE_EDIT_KIND
                         | MESSAGE_DELETE_KIND
                 ))
-            && (self.is_owner_blocked(&effective_sender_owner.to_hex())
-                || !self.block_allows_history(
-                    &chat_id,
-                    &effective_sender_owner.to_hex(),
-                    created_at_secs,
-                )
+            && (self.is_owner_blocked(&effective_hex)
+                || self.is_owner_blocked(&sender_hex)
+                || !self.block_allows_history(&chat_id, &effective_hex, created_at_secs)
                 || (!is_group_chat_id(&chat_id)
-                    && !self.should_accept_direct_runtime_message(
-                        effective_sender_owner,
-                        Some(&chat_id),
-                    )))
+                    && (self.is_owner_blocked(&chat_id)
+                        || !self.block_allows_history(&chat_id, &chat_id, created_at_secs)
+                        || !self.should_accept_direct_runtime_message(
+                            effective_sender_owner,
+                            Some(&chat_id),
+                        ))))
         {
             return true;
         }
@@ -1444,6 +1455,15 @@ impl AppCore {
                 expires_at_secs,
                 DeliveryState::Sent,
             );
+            return;
+        }
+        let sender_hex = sender_owner.to_hex();
+        if self.is_owner_blocked(&sender_hex)
+            || !self.block_allows_history(&chat_id, &sender_hex, created_at_secs)
+            || (!is_group_chat_id(&chat_id)
+                && (self.is_owner_blocked(&chat_id)
+                    || !self.block_allows_history(&chat_id, &chat_id, created_at_secs)))
+        {
             return;
         }
         if !is_group_chat_id(&chat_id) && !self.prepare_direct_request_message(&chat_id, &body) {

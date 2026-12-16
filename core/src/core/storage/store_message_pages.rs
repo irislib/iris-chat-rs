@@ -28,9 +28,10 @@ pub(crate) fn load_recent_messages_with_visibility(
 	             WHERE chat_id = ?1
                      AND (?3 IS NULL OR kind != 'user' OR is_outgoing != 0 OR author_owner_pubkey_hex IS NULL
                           OR author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?3)))
-                   AND (kind != 'user' OR is_outgoing != 0 OR NOT EXISTS (
+                   AND (?4 IS NULL OR kind != 'user' OR is_outgoing != 0 OR NOT EXISTS (
                        SELECT 1 FROM json_each(?4) AS blocked
-                       WHERE json_extract(blocked.value, '$.author') = author_owner_pubkey_hex
+                       WHERE (json_extract(blocked.value, '$.author') = author_owner_pubkey_hex
+                              OR (chat_id NOT LIKE 'group:%' AND json_extract(blocked.value, '$.author') = chat_id))
                          AND created_at_secs >= json_extract(blocked.value, '$.since')
                          AND (json_extract(blocked.value, '$.until') IS NULL
                               OR created_at_secs < json_extract(blocked.value, '$.until'))))
@@ -97,9 +98,10 @@ pub(crate) fn load_messages_before_with_visibility(
 	             WHERE m.chat_id = ?1
                    AND (?4 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR m.author_owner_pubkey_hex IS NULL
                         OR m.author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?4)))
-                   AND (m.kind != 'user' OR m.is_outgoing != 0 OR NOT EXISTS (
+                   AND (?5 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR NOT EXISTS (
                        SELECT 1 FROM json_each(?5) AS blocked
-                       WHERE json_extract(blocked.value, '$.author') = m.author_owner_pubkey_hex
+                       WHERE (json_extract(blocked.value, '$.author') = m.author_owner_pubkey_hex
+                              OR (m.chat_id NOT LIKE 'group:%' AND json_extract(blocked.value, '$.author') = m.chat_id))
                          AND m.created_at_secs >= json_extract(blocked.value, '$.since')
                          AND (json_extract(blocked.value, '$.until') IS NULL
                               OR m.created_at_secs < json_extract(blocked.value, '$.until'))))
@@ -183,9 +185,10 @@ pub(crate) fn load_messages_around_with_visibility(
          WHERE m.chat_id = ?1
                    AND (?4 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR m.author_owner_pubkey_hex IS NULL
                         OR m.author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?4)))
-                   AND (m.kind != 'user' OR m.is_outgoing != 0 OR NOT EXISTS (
+                   AND (?5 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR NOT EXISTS (
                        SELECT 1 FROM json_each(?5) AS blocked
-                       WHERE json_extract(blocked.value, '$.author') = m.author_owner_pubkey_hex
+                       WHERE (json_extract(blocked.value, '$.author') = m.author_owner_pubkey_hex
+                              OR (m.chat_id NOT LIKE 'group:%' AND json_extract(blocked.value, '$.author') = m.chat_id))
                          AND m.created_at_secs >= json_extract(blocked.value, '$.since')
                          AND (json_extract(blocked.value, '$.until') IS NULL
                               OR m.created_at_secs < json_extract(blocked.value, '$.until'))))

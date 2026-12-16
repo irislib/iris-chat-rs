@@ -23,7 +23,7 @@ impl AppCore {
                     && !message.deleted_for_everyone
                     && message.kind == ChatMessageKind::User
                     && message.delivery != DeliveryState::Seen
-                    && !self.group_message_is_hidden(&thread.chat_id, message)
+                    && !self.message_is_hidden(&thread.chat_id, message)
                     && !message
                         .author_owner_pubkey_hex
                         .as_deref()

@@ -385,14 +385,15 @@ impl AppCore {
         }
         let social_ctx = self.social_connection_context();
 
-        // Blocking keeps the conversation readable; sending is gated separately.
+        // Blocking keeps pre-block history readable; sending and post-block messages stay gated.
         let mut threads: Vec<&ThreadRecord> = self.threads.values().collect();
         threads.sort_by(|left, right| {
             let left_pinned = !pinned_ids.is_empty() && pinned_ids.contains(&left.chat_id);
             let right_pinned = !pinned_ids.is_empty() && pinned_ids.contains(&right.chat_id);
-            right_pinned
-                .cmp(&left_pinned)
-                .then_with(|| right.updated_at_secs.cmp(&left.updated_at_secs))
+            right_pinned.cmp(&left_pinned).then_with(|| {
+                self.thread_visible_updated_at_secs(right)
+                    .cmp(&self.thread_visible_updated_at_secs(left))
+            })
         });
 
         let local_owner_hex = self
@@ -403,8 +404,7 @@ impl AppCore {
             .iter()
             .map(|thread| {
                 let last_message = thread.messages.iter().rev().find(|m| {
-                    !self.is_live_call_history(m)
-                        && !self.group_message_is_hidden(&thread.chat_id, m)
+                    !self.is_live_call_history(m) && !self.message_is_hidden(&thread.chat_id, m)
                 });
                 let thread_kind = chat_kind_for_id(&thread.chat_id);
                 let group = self.group_for_chat_id(&thread.chat_id);
@@ -437,7 +437,7 @@ impl AppCore {
                     last_message_delivery: last_message
                         .filter(|message| message.call.is_none())
                         .map(|message| message.delivery.clone()),
-                    unread_count: thread.unread_count,
+                    unread_count: self.thread_visible_unread_count(thread),
                     is_typing: self.thread_has_typing_indicator(&thread.chat_id),
                     is_muted,
                     is_pinned,
@@ -494,7 +494,7 @@ impl AppCore {
                         .iter()
                         .filter(|message| {
                             !self.is_live_call_history(message)
-                                && !self.group_message_is_hidden(&thread.chat_id, message)
+                                && !self.message_is_hidden(&thread.chat_id, message)
                         })
                         .map(|message| {
                             self.decorate_message_snapshot(
@@ -556,6 +556,7 @@ impl AppCore {
         let latest_message_secs = self.latest_message_secs_for_chat(chat_id);
         self.typing_indicators.values().any(|indicator| {
             indicator.chat_id == chat_id
+                && !self.is_owner_blocked(&indicator.author_owner_hex)
                 && indicator.expires_at_secs > now
                 && indicator.last_event_secs > latest_message_secs
         })
@@ -572,6 +573,7 @@ impl AppCore {
             .values()
             .filter(|indicator| {
                 indicator.chat_id == chat_id
+                    && !self.is_owner_blocked(&indicator.author_owner_hex)
                     && indicator.expires_at_secs > now
                     && indicator.last_event_secs > latest_message_secs
             })
@@ -738,8 +740,7 @@ impl AppCore {
                 let chat_id = group_chat_id(&group.group_id);
                 let thread = self.threads.get(&chat_id)?;
                 let last_message = thread.messages.iter().rev().find(|m| {
-                    !self.is_live_call_history(m)
-                        && !self.group_message_is_hidden(&thread.chat_id, m)
+                    !self.is_live_call_history(m) && !self.message_is_hidden(&thread.chat_id, m)
                 });
                 Some(ChatThreadSnapshot {
                     new_chat_notification_id: None,
@@ -762,7 +763,7 @@ impl AppCore {
                     last_message_delivery: last_message
                         .filter(|message| message.call.is_none())
                         .map(|message| message.delivery.clone()),
-                    unread_count: thread.unread_count,
+                    unread_count: self.thread_visible_unread_count(thread),
                     is_typing: false,
                     is_muted: self.is_chat_muted(&thread.chat_id),
                     is_pinned: self.is_chat_pinned(&thread.chat_id),

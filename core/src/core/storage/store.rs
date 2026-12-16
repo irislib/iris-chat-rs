@@ -1110,6 +1110,30 @@ fn write_groups_diff(
     Ok(())
 }
 
+fn load_visibility_filters(
+    conn: &rusqlite::Connection,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'account_owner_pubkey_hex'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let intervals_json = owner
+        .as_deref()
+        .map(|owner| super::blocked_message_intervals(conn, owner))
+        .transpose()?;
+    let hidden_group_authors_json: Option<String> = conn
+        .query_row(
+            "SELECT blocked_owner_pubkeys_json FROM preferences WHERE id = 1 AND hide_blocked_group_messages != 0",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok((hidden_group_authors_json, intervals_json))
+}
+
 /// Load one preview message per inactive thread plus the newest page
 /// for the active thread. Use the per-chat recent-message index so
 /// restart cost follows chat count instead of total stored messages.
@@ -1117,6 +1141,7 @@ fn load_threads(
     conn: &rusqlite::Connection,
     active_chat_id: Option<&str>,
 ) -> anyhow::Result<Vec<PersistedThread>> {
+    let (hidden_group_authors_json, intervals_json) = load_visibility_filters(conn)?;
     let mut threads_stmt =
         conn.prepare("SELECT chat_id, unread_count, updated_at_secs, draft FROM threads")?;
     let thread_rows = threads_stmt.query_map([], |row| {
@@ -1153,7 +1178,17 @@ fn load_threads(
         } else {
             1
         };
-        let messages = load_recent_messages(conn, chat_id, limit)?;
+        let hidden = chat_id
+            .starts_with("group:")
+            .then_some(hidden_group_authors_json.as_deref())
+            .flatten();
+        let messages = load_recent_messages_with_visibility(
+            conn,
+            chat_id,
+            limit,
+            hidden,
+            intervals_json.as_deref(),
+        )?;
         if let Some(thread) = by_chat.get_mut(chat_id) {
             thread.messages = messages;
         }
@@ -1170,6 +1205,7 @@ fn load_thread(
     chat_id: &str,
     limit: usize,
 ) -> anyhow::Result<Option<PersistedThread>> {
+    let (hidden_group_authors_json, intervals_json) = load_visibility_filters(conn)?;
     let metadata = conn
         .query_row(
             "SELECT unread_count, updated_at_secs, draft FROM threads WHERE chat_id = ?1",
@@ -1183,7 +1219,17 @@ fn load_thread(
             },
         )
         .optional()?;
-    let messages = load_recent_messages(conn, chat_id, limit)?;
+    let hidden = chat_id
+        .starts_with("group:")
+        .then_some(hidden_group_authors_json.as_deref())
+        .flatten();
+    let messages = load_recent_messages_with_visibility(
+        conn,
+        chat_id,
+        limit,
+        hidden,
+        intervals_json.as_deref(),
+    )?;
     let Some((unread_count, updated_at_secs, draft)) = metadata else {
         if messages.is_empty() {
             return Ok(None);
@@ -1287,9 +1333,10 @@ pub(crate) fn search_messages_fts(
          )
          AND NOT EXISTS (
              SELECT 1 FROM json_each(?4) AS blocked
-             WHERE messages.chat_id LIKE 'group:%' AND messages.kind = 'user'
+             WHERE messages.kind = 'user'
                AND messages.is_outgoing = 0
-               AND json_extract(blocked.value, '$.author') = messages.author_owner_pubkey_hex
+               AND (json_extract(blocked.value, '$.author') = messages.author_owner_pubkey_hex
+                    OR (messages.chat_id NOT LIKE 'group:%' AND json_extract(blocked.value, '$.author') = messages.chat_id))
                AND messages.created_at_secs >= json_extract(blocked.value, '$.since')
                AND (json_extract(blocked.value, '$.until') IS NULL
                     OR messages.created_at_secs < json_extract(blocked.value, '$.until'))
