@@ -553,6 +553,10 @@ impl Updater {
     }
 
     fn run_install(self: Arc<Self>, version: String, attempt: u64) {
+        if self.config.manifest_url.is_none() && hashtree_updater::current_haps_install().is_some() {
+            self.run_haps_install(version, attempt);
+            return;
+        }
         let is_default_subdir = self.config.download_dir == self.config.state_dir.join("downloads");
         ensure_download_dir(&self.config.download_dir, is_default_subdir);
         let Some((result, total)) = self.download(&version) else {
@@ -639,6 +643,86 @@ impl Updater {
         self.show(DesktopUpdateStage::Restarting {
             version: version.clone(),
             installer_path,
+        });
+        self.spawn_close_watchdog(attempt, version);
+    }
+
+    fn run_haps_install(self: Arc<Self>, version: String, attempt: u64) {
+        let fail = |failure, cause: String| self.fail(Some(version.clone()), failure, cause);
+        let release_id = super::cached_haps_release_id();
+        let limit = self.config.fetch_timeout + self.config.stall_timeout;
+        let applied = match run_with_limit("iris-update-haps", limit, move || {
+            hashtree_updater::apply_haps_managed_update(release_id.as_deref())
+                .map_err(anyhow::Error::from)
+        }) {
+            Waited::Done(Ok(applied)) => applied,
+            Waited::Done(Err(error)) => {
+                return fail(DesktopUpdateFailure::InstallFailed, format!("{error:#}"));
+            }
+            Waited::TimedOut => {
+                return fail(
+                    DesktopUpdateFailure::FetchTimedOut,
+                    "timed out waiting for Haps update".into(),
+                );
+            }
+        };
+        let Some(launch_target) = applied
+            .app_path
+            .clone()
+            .or_else(|| applied.command_path(Some("iris-chat")).map(Path::to_path_buf))
+        else {
+            return fail(
+                DesktopUpdateFailure::InstallFailed,
+                "Haps update succeeded but reported no launchable app path".into(),
+            );
+        };
+        self.show(DesktopUpdateStage::Verifying {
+            version: version.clone(),
+        });
+        let app_path = self.config.app_path.clone();
+        let check_target = launch_target.clone();
+        match run_with_limit("iris-update-haps-verify", PREPARE_TIMEOUT, move || {
+            #[cfg(target_os = "macos")]
+            {
+                install::check_existing_bundle_signature(app_path.as_deref(), &check_target)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = app_path;
+                anyhow::ensure!(
+                    check_target.is_file(),
+                    "updated executable missing at {}",
+                    check_target.display()
+                );
+                Ok(())
+            }
+        }) {
+            Waited::Done(Ok(())) => {}
+            Waited::Done(Err(error)) => {
+                return fail(DesktopUpdateFailure::VerifyFailed, format!("{error:#}"));
+            }
+            Waited::TimedOut => {
+                return fail(
+                    DesktopUpdateFailure::VerifyFailed,
+                    "checking the updated app took too long".into(),
+                );
+            }
+        }
+        self.show(DesktopUpdateStage::Installing {
+            version: version.clone(),
+        });
+        if let Err(error) = install::relaunch_haps_target(&self.config.relaunch, &launch_target) {
+            return fail(DesktopUpdateFailure::InstallFailed, format!("{error:#}"));
+        }
+        self.store.mark_pending(&PendingUpdate {
+            version: version.clone(),
+            from_version: self.config.current_version.clone(),
+            started_at: unix_timestamp(),
+            download_path: Some(launch_target.display().to_string()),
+        });
+        self.show(DesktopUpdateStage::Restarting {
+            version: version.clone(),
+            installer_path: None,
         });
         self.spawn_close_watchdog(attempt, version);
     }

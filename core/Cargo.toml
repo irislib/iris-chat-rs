@@ -69,7 +69,7 @@ hashtree-index = "=0.3.10"
 hashtree-lmdb = "=0.3.11"
 hashtree-network = "=0.4.7"
 hashtree-resolver = { version = "=0.3.7", features = ["nostr"] }
-hashtree-updater = { version = "=0.3.12", features = ["peer-storage"] }
+hashtree-updater = { version = "=0.3.13", features = ["peer-storage"] }
 hmac = "0.12"
 iris-chat-protocol = { version = "=0.3.23", path = "../chat-protocol" }
 nostr = { version = "0.44.7", default-features = false, features = ["std", "nip44"] }

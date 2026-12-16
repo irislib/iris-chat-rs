@@ -27,6 +27,19 @@ static VERIFIED_APP_UPDATE: OnceLock<
     Mutex<Option<(UpdateRef, AvailableUpdateResolver, UpdateCheck)>>,
 > = OnceLock::new();
 
+pub(super) fn cached_haps_release_id() -> Option<String> {
+    let reference = secure_update_ref().ok()?;
+    let guard = VERIFIED_APP_UPDATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()?;
+    guard
+        .as_ref()
+        .filter(|(key, _, _)| key == &reference)
+        .and_then(|(_, _, check)| hashtree_updater::haps_release_event_id(check))
+        .map(str::to_owned)
+}
+
 const HTREE_MANIFEST_URL: &str = "https://upload.iris.to/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Firis-chat-rs/latest/release.json";
 const UPDATE_CONNECT_TIMEOUT_SECS: &str = "4";
 const UPDATE_MANIFEST_TIMEOUT_SECS: &str = "8";

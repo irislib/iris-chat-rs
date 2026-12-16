@@ -199,6 +199,17 @@ pub(super) fn check_signature(running_app: Option<&Path>, prepared: &Prepared) -
     let (Some(running_app), Prepared::AppBundle { bundle, .. }) = (running_app, prepared) else {
         return Ok(());
     };
+    check_existing_bundle_signature(Some(running_app), bundle)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_existing_bundle_signature(
+    running_app: Option<&Path>,
+    bundle: &Path,
+) -> Result<()> {
+    let Some(running_app) = running_app else {
+        return Ok(());
+    };
     // Development builds are not signed by a team; nothing to compare.
     let Some((team, identifier)) = signing_identity(running_app) else {
         return Ok(());
@@ -237,6 +248,14 @@ fn verify_bundle_signature(bundle: &Path, team: &str, identifier: &str) -> Resul
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn check_signature(_running_app: Option<&Path>, _prepared: &Prepared) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn check_existing_bundle_signature(
+    _running_app: Option<&Path>,
+    _bundle: &Path,
+) -> Result<()> {
     Ok(())
 }
 
@@ -415,6 +434,116 @@ exec "$program" "$app""#;
 #[cfg(not(unix))]
 fn spawn_relaunch(_relaunch: &Relaunch, _app: &Path, _previous: &Path) -> Result<()> {
     Err(anyhow!("relaunching is only supported on macOS"))
+}
+
+/// Wait for the running process to exit, then launch a newly installed Haps
+/// slot target without deleting any directory.
+#[cfg(unix)]
+pub(super) fn relaunch_haps_target(relaunch: &Relaunch, target: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if skip_open() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const SCRIPT: &str = r#"pid="$1"; app="$2"; program="$3"
+tries=0
+while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+exec "$program" "$app""#;
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg("iris-chat-haps-relaunch")
+            .arg(relaunch.wait_pid.to_string())
+            .arg(target)
+            .arg(&relaunch.program)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(drop)
+            .context("start the relaunch helper")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        const SCRIPT: &str = r#"pid="$1"; app="$2"
+tries=0
+while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+exec "$app""#;
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg("iris-chat-haps-relaunch")
+            .arg(relaunch.wait_pid.to_string())
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(drop)
+            .context("start the relaunch helper")
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn relaunch_haps_target(relaunch: &Relaunch, target: &Path) -> Result<()> {
+    if skip_open() {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const SCRIPT: &str = r"param([int]$AppPid, [string]$App)
+$deadline = (Get-Date).AddSeconds(60)
+while (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
+  if ((Get-Date) -gt $deadline) { exit 1 }
+  Start-Sleep -Milliseconds 200
+}
+Start-Process -FilePath $App
+";
+        let script = std::env::temp_dir().join(format!(
+            "iris-chat-haps-relaunch-{}.ps1",
+            std::process::id()
+        ));
+        fs::write(&script, SCRIPT).context("write relaunch helper")?;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script)
+            .arg("-AppPid")
+            .arg(std::process::id().to_string())
+            .arg("-App")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map(drop)
+            .context("start the relaunch helper")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (relaunch, target);
+        Err(anyhow!("relaunching is not supported on this platform"))
+    }
 }
 
 #[cfg(unix)]

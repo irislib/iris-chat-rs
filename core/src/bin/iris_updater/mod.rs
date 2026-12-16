@@ -5,6 +5,7 @@ use std::process::Command;
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use hashtree_updater::{
+    apply_haps_managed_update, current_haps_install, haps_release_event_id,
     is_haps_managed_install, DownloadOptions, UpdateAsset, UpdateManifest, UpdateTarget,
 };
 use iris_chat_core::update_announcements::{
@@ -328,11 +329,6 @@ async fn run_secure_update_async(request: &UpdateRequest) -> Result<()> {
         UpdateOperation::Install {
             to, only_if_newer, ..
         } => {
-            if to.is_none() && is_haps_managed_install() {
-                return Err(anyhow!(
-                    "iris is managed by Haps; run `haps update iris` instead of self-updating in place"
-                ));
-            }
             if *only_if_newer && !available {
                 return print_up_to_date(
                     request.mode,
@@ -341,6 +337,41 @@ async fn run_secure_update_async(request: &UpdateRequest) -> Result<()> {
                     true,
                     request.json,
                 );
+            }
+            if to.is_none() {
+                if current_haps_install().is_some() {
+                    let applied = apply_haps_managed_update(haps_release_event_id(&check))
+                        .context("failed to apply Haps-managed iris update")?;
+                    let installed_path = applied
+                        .command_path(Some("iris"))
+                        .unwrap_or(&applied.install_dir);
+                    if request.json {
+                        return print_downloaded(
+                            DownloadedUpdate {
+                                available,
+                                tag: &applied.tag,
+                                asset: &asset.name,
+                                source: SECURE_SOURCE_NAME,
+                                verified: true,
+                                url: None,
+                                path: installed_path,
+                            },
+                            true,
+                        );
+                    }
+                    println!(
+                        "updated iris via Haps at {} from {} to {}",
+                        installed_path.display(),
+                        current_version(),
+                        applied.tag
+                    );
+                    return Ok(());
+                }
+                if is_haps_managed_install() {
+                    return Err(anyhow!(
+                        "iris is managed by Haps; run `haps update iris` instead of self-updating in place"
+                    ));
+                }
             }
             let temp_dir = create_temp_dir("iris-update")?;
             let destination =
@@ -419,11 +450,6 @@ fn run_manifest_update(request: &UpdateRequest) -> Result<()> {
         UpdateOperation::Install {
             to, only_if_newer, ..
         } => {
-            if to.is_none() && is_haps_managed_install() {
-                return Err(anyhow!(
-                    "iris is managed by Haps; run `haps update iris` instead of self-updating in place"
-                ));
-            }
             if *only_if_newer && !selection.update_available {
                 return print_up_to_date(
                     request.mode,
@@ -432,6 +458,41 @@ fn run_manifest_update(request: &UpdateRequest) -> Result<()> {
                     false,
                     request.json,
                 );
+            }
+            if to.is_none() {
+                if current_haps_install().is_some() {
+                    let applied = apply_haps_managed_update(None)
+                        .context("failed to apply Haps-managed iris update")?;
+                    let installed_path = applied
+                        .command_path(Some("iris"))
+                        .unwrap_or(&applied.install_dir);
+                    if request.json {
+                        return print_downloaded(
+                            DownloadedUpdate {
+                                available: selection.update_available,
+                                tag: &applied.tag,
+                                asset: &selection.asset.name,
+                                source: MANIFEST_SOURCE_NAME,
+                                verified: true,
+                                url: Some(&selection.asset_url),
+                                path: installed_path,
+                            },
+                            true,
+                        );
+                    }
+                    println!(
+                        "updated iris via Haps at {} from {} to {}",
+                        installed_path.display(),
+                        current_version(),
+                        applied.tag
+                    );
+                    return Ok(());
+                }
+                if is_haps_managed_install() {
+                    return Err(anyhow!(
+                        "iris is managed by Haps; run `haps update iris` instead of self-updating in place"
+                    ));
+                }
             }
             let temp_dir = create_temp_dir("iris-update")?;
             let destination =
