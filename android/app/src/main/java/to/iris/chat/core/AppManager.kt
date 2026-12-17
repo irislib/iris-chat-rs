@@ -1116,6 +1116,7 @@ class AppManager(
                 }
             }
             is AppUpdate.CallMedia -> callMediaReceiver?.invoke(update)
+            is AppUpdate.GroupCallMedia -> Unit
             is AppUpdate.NearbyPublishedEvent -> Unit
             is AppUpdate.NearbyPeersChanged -> {
                 fipsNearbyPeersPublisher?.invoke(

@@ -418,4 +418,26 @@ pub enum AppAction {
         nickname: String,
         note: String,
     },
+    /// Join or start an IC04 E2EE group call for a group chat (appended at end to preserve UniFFI tags).
+    JoinGroupCall {
+        chat_id: String,
+        video: bool,
+    },
+    LeaveGroupCall,
+    SetGroupCallMuted {
+        muted: bool,
+    },
+    SetGroupCallVideoEnabled {
+        enabled: bool,
+    },
+    SetGroupCallFocusedPeer {
+        owner_pubkey_hex: Option<String>,
+    },
+    SendGroupCallMedia {
+        track_id: u8,
+        timestamp_us: u64,
+        key_frame: bool,
+        discardable: bool,
+        data: Vec<u8>,
+    },
 }

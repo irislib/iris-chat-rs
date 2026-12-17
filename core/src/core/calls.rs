@@ -3,6 +3,10 @@
 use super::*;
 use crate::state::CallSnapshot;
 use std::time::Instant as Clock;
+pub(crate) mod group;
+pub(crate) mod group_signal;
+#[cfg(test)]
+mod group_tests;
 mod history;
 mod media;
 pub(super) mod push;
@@ -50,6 +54,7 @@ pub(super) struct ActiveCall {
 #[derive(Default)]
 pub(super) struct CallRuntime {
     pub(super) active: Option<ActiveCall>,
+    pub(super) group: group::GroupCallRuntime,
     ended: VecDeque<(String, Clock)>,
     dispositions: VecDeque<(String, Vec<String>, Signal, Clock)>,
 }
@@ -262,6 +267,10 @@ impl AppCore {
         });
     }
     pub(super) fn start_call(&mut self, owner: &str, video: bool) {
+        if self.calls.group.active.is_some() {
+            self.report_call_start_error("Leave your group call first.");
+            return;
+        }
         if self.calls.active.is_some() {
             // Recover the current call screen if a shell missed its snapshot.
             self.has_emitted_state = false;
@@ -401,6 +410,9 @@ impl AppCore {
         self.persist_call_history(None);
     }
     pub(super) fn answer_call(&mut self, id: &str, voice_only: bool) {
+        if self.calls.group.active.is_some() {
+            self.leave_group_call();
+        }
         let (Some(active), Some(snapshot)) = (&mut self.calls.active, &mut self.state.call) else {
             return;
         };

@@ -635,6 +635,8 @@ public sealed partial class AppManager : INotifyPropertyChanged
             case AppUpdate.CallMedia frame:
                 Calls.Receive(frame);
                 break;
+            case AppUpdate.GroupCallMedia:
+                break;
             case AppUpdate.FullState f:
                 // Updates queued before Logout must not revive calls or post
                 // notifications while waiting for its logged-out acknowledgement.

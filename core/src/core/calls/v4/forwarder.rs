@@ -1,8 +1,8 @@
 //! Embedded pure-P2P selective forwarding state machine for encrypted IC04 datagrams.
 //! Runs inside eligible foreground desktop participants without decrypting or transcoding relayed media.
 use super::wire::{
-    is_valid_track_id, peek_header, sender_tag_from_peer, CallV4Nack, FLAG_DISCARDABLE,
-    FLAG_ENCRYPTED, FLAG_KEYFRAME, TRACK_AUDIO,
+    encode_v4_bundle, is_valid_track_id, peek_header, sender_tag_from_peer, CallV4Nack,
+    FLAG_DISCARDABLE, FLAG_ENCRYPTED, FLAG_KEYFRAME, MAX_BUNDLE_V4_BYTES, TRACK_AUDIO,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,8 @@ const MAX_TRACKS_PER_ENTRY: usize = 8;
 const MAX_NACK_MISSING_PER_PACKET: usize = 64;
 const MAX_KEYFRAME_TRACKS: usize = 256;
 const MAX_NACK_PACKETS_PER_SEC: usize = 128;
+const DEFAULT_AUDIO_SPEAKER_TTL: Duration = Duration::from_millis(600);
+const DEFAULT_OVERLOAD_RECOVERY: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,9 +29,16 @@ pub struct CallForwarderStats {
     pub nacks_served_locally: u64,
     pub dropped_discardable: u64,
     pub dropped_backpressure: u64,
+    pub dropped_audio_backpressure: u64,
+    pub dropped_audio_speaker_cap: u64,
+    pub audio_bundles_sent: u64,
+    pub audio_frames_bundled: u64,
     pub keyframes_coalesced: u64,
     pub cache_packets: usize,
     pub cache_bytes: usize,
+    pub overloaded: bool,
+    pub out_bytes_per_sec: u64,
+    pub out_packets_per_sec: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -58,17 +67,37 @@ struct NackWindow {
 }
 
 /// Pure, zero-key participant selective forwarder core (sans-IO state machine).
+/// Supports bounded audio AQM backpressure, concurrent speaker capping, overload
+/// detection with hysteresis, and blind cross-speaker IC4B tick bundling.
 pub struct CallForwarder {
     room_tag: [u8; 8],
     cache_ttl: Duration,
     max_cache_bytes: usize,
     max_cache_packets: usize,
     max_subscriber_queue: usize,
+    max_audio_queue: usize,
+    max_concurrent_audio_speakers: usize,
+    audio_speaker_ttl: Duration,
+    max_audio_bundle_bytes: usize,
+    max_out_bytes_per_sec: u64,
+    max_out_packets_per_sec: u64,
+    overload_recovery: Duration,
     keyframe_cooldown: Duration,
 
     subscriber_wants: BTreeMap<String, BTreeMap<u32, BTreeSet<u8>>>,
     routes: BTreeMap<(u32, u8), BTreeSet<String>>,
     upstream: BTreeMap<u32, Vec<u8>>,
+    bundle_capable: BTreeSet<String>,
+    audio_bundles: BTreeMap<String, Vec<Vec<u8>>>,
+    active_audio_speakers: BTreeMap<u32, Instant>,
+
+    rate_window_start: Option<Instant>,
+    rate_window_bytes: u64,
+    rate_window_packets: u64,
+    last_out_bytes_per_sec: u64,
+    last_out_packets_per_sec: u64,
+    overloaded: bool,
+    overloaded_until: Option<Instant>,
 
     cache: BTreeMap<CacheKey, CachedDatagram>,
     cache_order: VecDeque<CacheKey>,
@@ -87,10 +116,27 @@ impl CallForwarder {
             max_cache_bytes: 2 * 1024 * 1024,
             max_cache_packets: 2048,
             max_subscriber_queue: 128,
+            max_audio_queue: 24,
+            max_concurrent_audio_speakers: 0,
+            audio_speaker_ttl: DEFAULT_AUDIO_SPEAKER_TTL,
+            max_audio_bundle_bytes: MAX_BUNDLE_V4_BYTES,
+            max_out_bytes_per_sec: 0,
+            max_out_packets_per_sec: 0,
+            overload_recovery: DEFAULT_OVERLOAD_RECOVERY,
             keyframe_cooldown: Duration::from_millis(500),
             subscriber_wants: BTreeMap::new(),
             routes: BTreeMap::new(),
             upstream: BTreeMap::new(),
+            bundle_capable: BTreeSet::new(),
+            audio_bundles: BTreeMap::new(),
+            active_audio_speakers: BTreeMap::new(),
+            rate_window_start: None,
+            rate_window_bytes: 0,
+            rate_window_packets: 0,
+            last_out_bytes_per_sec: 0,
+            last_out_packets_per_sec: 0,
+            overloaded: false,
+            overloaded_until: None,
             cache: BTreeMap::new(),
             cache_order: VecDeque::new(),
             cache_bytes: 0,
@@ -100,11 +146,152 @@ impl CallForwarder {
         }
     }
 
+    /// Configures large-room audio AQM guards (concurrent speaker cap, egress budgets).
+    pub fn set_audio_guards(
+        &mut self,
+        max_concurrent_audio_speakers: usize,
+        max_audio_queue: usize,
+        max_out_bytes_per_sec: u64,
+        max_out_packets_per_sec: u64,
+    ) {
+        self.max_concurrent_audio_speakers = max_concurrent_audio_speakers;
+        self.max_audio_queue = max_audio_queue.max(2);
+        self.max_out_bytes_per_sec = max_out_bytes_per_sec;
+        self.max_out_packets_per_sec = max_out_packets_per_sec;
+    }
+
+    pub fn set_subscriber_bundle_support(&mut self, subscriber_peer: &str, supported: bool) {
+        if supported {
+            self.bundle_capable.insert(subscriber_peer.to_string());
+        } else {
+            self.bundle_capable.remove(subscriber_peer);
+            self.audio_bundles.remove(subscriber_peer);
+        }
+    }
+
+    pub fn is_overloaded(&mut self, now: Instant) -> bool {
+        self.roll_rate_window(now);
+        self.overloaded
+    }
+
     pub fn stats(&self) -> CallForwarderStats {
         let mut s = self.stats.clone();
         s.cache_packets = self.cache.len();
         s.cache_bytes = self.cache_bytes;
+        s.overloaded = self.overloaded;
+        s.out_bytes_per_sec = self.last_out_bytes_per_sec;
+        s.out_packets_per_sec = self.last_out_packets_per_sec;
         s
+    }
+
+    fn roll_rate_window(&mut self, now: Instant) {
+        let Some(start) = self.rate_window_start else {
+            self.rate_window_start = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f64().max(1.0);
+            self.last_out_bytes_per_sec = (self.rate_window_bytes as f64 / secs) as u64;
+            self.last_out_packets_per_sec = (self.rate_window_packets as f64 / secs) as u64;
+            self.rate_window_start = Some(now);
+            self.rate_window_bytes = 0;
+            self.rate_window_packets = 0;
+            if self.overloaded
+                && self.overloaded_until.is_some_and(|until| now >= until)
+                && !self.rate_exceeds_budget()
+            {
+                self.overloaded = false;
+                self.overloaded_until = None;
+            }
+        }
+    }
+
+    fn rate_exceeds_budget(&self) -> bool {
+        (self.max_out_bytes_per_sec > 0
+            && (self.rate_window_bytes > self.max_out_bytes_per_sec
+                || self.last_out_bytes_per_sec > self.max_out_bytes_per_sec))
+            || (self.max_out_packets_per_sec > 0
+                && (self.rate_window_packets > self.max_out_packets_per_sec
+                    || self.last_out_packets_per_sec > self.max_out_packets_per_sec))
+    }
+
+    fn record_out(&mut self, bytes: usize, now: Instant) {
+        self.roll_rate_window(now);
+        self.stats.out_packets += 1;
+        self.stats.out_bytes += bytes as u64;
+        self.rate_window_packets += 1;
+        self.rate_window_bytes += bytes as u64;
+        if self.rate_exceeds_budget() {
+            self.overloaded = true;
+            self.overloaded_until = Some(now + self.overload_recovery);
+        }
+    }
+
+    fn allow_audio_speaker(&mut self, sender_tag: u32, now: Instant) -> bool {
+        if self.max_concurrent_audio_speakers == 0 {
+            return true;
+        }
+        let ttl = self.audio_speaker_ttl;
+        self.active_audio_speakers
+            .retain(|_, &mut last| now.saturating_duration_since(last) <= ttl);
+        if self.active_audio_speakers.contains_key(&sender_tag) {
+            self.active_audio_speakers.insert(sender_tag, now);
+            return true;
+        }
+        if self.active_audio_speakers.len() < self.max_concurrent_audio_speakers {
+            self.active_audio_speakers.insert(sender_tag, now);
+            return true;
+        }
+        self.stats.dropped_audio_speaker_cap += 1;
+        false
+    }
+
+    /// Flushes queued cross-speaker opaque IC04 audio frames as IC4B bundles
+    /// (or raw IC04 when only 1 frame is pending for a subscriber).
+    pub fn flush_audio_bundles(&mut self, now: Instant) -> Vec<ForwarderDecision> {
+        let mut out = Vec::new();
+        let pending = std::mem::take(&mut self.audio_bundles);
+        for (dst, frames) in pending {
+            if frames.is_empty() {
+                continue;
+            }
+            if frames.len() == 1 {
+                if let Some(pkt) = frames.into_iter().next() {
+                    self.record_out(pkt.len(), now);
+                    out.push(ForwarderDecision {
+                        dst,
+                        packet: pkt,
+                        priority_audio: true,
+                    });
+                }
+                continue;
+            }
+            let frame_count = frames.len() as u64;
+            let bundles = encode_v4_bundle(&self.room_tag, &frames, self.max_audio_bundle_bytes);
+            if bundles.is_empty() {
+                for pkt in frames {
+                    self.record_out(pkt.len(), now);
+                    out.push(ForwarderDecision {
+                        dst: dst.clone(),
+                        packet: pkt,
+                        priority_audio: true,
+                    });
+                }
+            } else {
+                self.stats.audio_frames_bundled += frame_count;
+                for bundle in bundles {
+                    self.stats.audio_bundles_sent += 1;
+                    self.record_out(bundle.len(), now);
+                    out.push(ForwarderDecision {
+                        dst: dst.clone(),
+                        packet: bundle,
+                        priority_audio: true,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn upstream_tracks(&self, sender_tag: u32) -> Vec<u8> {
@@ -133,6 +320,9 @@ impl CallForwarder {
                         subs.remove(subscriber_peer);
                         if subs.is_empty() {
                             self.routes.remove(&(sender_tag, track_id));
+                            if track_id == TRACK_AUDIO {
+                                self.active_audio_speakers.remove(&sender_tag);
+                            }
                         }
                     }
                 }
@@ -195,6 +385,8 @@ impl CallForwarder {
 
     pub fn remove_subscriber(&mut self, subscriber_peer: &str) -> Vec<(u32, Vec<u8>)> {
         self.nack_windows.remove(subscriber_peer);
+        self.bundle_capable.remove(subscriber_peer);
+        self.audio_bundles.remove(subscriber_peer);
         self.set_subscriptions(subscriber_peer, &[])
     }
 
@@ -344,21 +536,38 @@ impl CallForwarder {
             );
         }
 
-        let Some(subs) = self.routes.get(&(h.sender_tag, h.track_id)) else {
-            return Vec::new();
-        };
         let is_audio = h.track_id == TRACK_AUDIO;
+        let subs: Vec<String> = match self.routes.get(&(h.sender_tag, h.track_id)) {
+            Some(set) => set.iter().cloned().collect(),
+            None => return Vec::new(),
+        };
+        if is_audio && !self.allow_audio_speaker(h.sender_tag, now) {
+            return Vec::new();
+        }
         let is_keyframe = (h.flags & FLAG_KEYFRAME) != 0;
         let is_discardable = (h.flags & FLAG_DISCARDABLE) != 0;
         let aqm_threshold = (self.max_subscriber_queue * 6) / 10;
-
         let mut decisions = Vec::with_capacity(subs.len());
         for dst in subs {
             if dst == from_peer {
                 continue;
             }
-            if !is_audio {
-                let depth = queue_depth(dst);
+            let depth = queue_depth(&dst);
+            if is_audio {
+                if depth >= self.max_audio_queue {
+                    self.stats.dropped_audio_backpressure += 1;
+                    continue;
+                }
+                if self.bundle_capable.contains(&dst) {
+                    let q = self.audio_bundles.entry(dst).or_default();
+                    if q.len() < self.max_audio_queue {
+                        q.push(packet.to_vec());
+                    } else {
+                        self.stats.dropped_audio_backpressure += 1;
+                    }
+                    continue;
+                }
+            } else {
                 if is_discardable && depth >= aqm_threshold {
                     self.stats.dropped_discardable += 1;
                     continue;
@@ -370,10 +579,9 @@ impl CallForwarder {
                     continue;
                 }
             }
-            self.stats.out_packets += 1;
-            self.stats.out_bytes += packet.len() as u64;
+            self.record_out(packet.len(), now);
             decisions.push(ForwarderDecision {
-                dst: dst.clone(),
+                dst,
                 packet: packet.to_vec(),
                 priority_audio: is_audio,
             });

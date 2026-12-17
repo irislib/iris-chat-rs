@@ -5,11 +5,137 @@ use std::{
     sync::{Arc, Mutex},
 };
 const SAMPLES: usize = 960;
+const SAMPLES_40MS: usize = 1920;
 const MAX_PACKET: usize = 1275;
 /// RFC 6716 / libopus DTX emits a 1-byte TOC (or <=2B comfort-noise stub) on suppressed silence frames.
 #[inline]
 pub fn is_dtx_packet(data: &[u8]) -> bool {
     data.len() <= 2
+}
+
+/// Speech Opus profile for IC04 group calls (matches `@iris/calls 0.1.4` `AUDIO_PROFILES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupVoiceProfile {
+    /// 20 ms / 24 kbps (50 pkt/s) for small direct-mesh calls (<= 4 peers).
+    Interactive,
+    /// 40 ms / 16 kbps (25 pkt/s) for large rooms (> 4 peers) to halve packet overhead.
+    LargeRoom,
+}
+
+impl GroupVoiceProfile {
+    pub(crate) fn for_peer_count(total_peers: usize) -> Self {
+        if total_peers > 4 {
+            Self::LargeRoom
+        } else {
+            Self::Interactive
+        }
+    }
+
+    pub(crate) fn samples_per_frame(self) -> usize {
+        match self {
+            Self::Interactive => SAMPLES,
+            Self::LargeRoom => SAMPLES_40MS,
+        }
+    }
+
+    pub(crate) fn bitrate_bps(self) -> i32 {
+        match self {
+            Self::Interactive => 24_000,
+            Self::LargeRoom => 16_000,
+        }
+    }
+}
+
+/// Rust group-call Opus codec supporting both 20 ms interactive and 40 ms / 16 kbps large-room profiles
+/// with automatic DTX silence suppression.
+pub(crate) struct GroupVoiceCodec {
+    profile: GroupVoiceProfile,
+    encoder: opus::Encoder,
+    decoder: opus::Decoder,
+}
+
+impl GroupVoiceCodec {
+    pub(crate) fn new(profile: GroupVoiceProfile) -> Result<Self, CallAudioError> {
+        let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(profile.bitrate_bps()))
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        encoder
+            .set_vbr(true)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        encoder
+            .set_inband_fec(true)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        encoder
+            .set_packet_loss_perc(10)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        encoder
+            .set_dtx(true)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        encoder
+            .set_complexity(5)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        let decoder = opus::Decoder::new(48000, opus::Channels::Mono)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        Ok(Self {
+            profile,
+            encoder,
+            decoder,
+        })
+    }
+
+    pub(crate) fn profile(&self) -> GroupVoiceProfile {
+        self.profile
+    }
+
+    pub(crate) fn set_profile(&mut self, profile: GroupVoiceProfile) -> Result<(), CallAudioError> {
+        if self.profile == profile {
+            return Ok(());
+        }
+        self.encoder
+            .set_bitrate(opus::Bitrate::Bits(profile.bitrate_bps()))
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        self.profile = profile;
+        Ok(())
+    }
+
+    /// Encodes one 20 ms (960) or 40 ms (1920) mono PCM frame.
+    /// Returns `Ok(None)` when libopus DTX suppresses silence (<= 2B stub).
+    pub(crate) fn encode_frame(&mut self, samples: &[i16]) -> Result<Option<Vec<u8>>, CallAudioError> {
+        if samples.len() != self.profile.samples_per_frame() {
+            return Err(CallAudioError::InvalidSamples);
+        }
+        let encoded = self
+            .encoder
+            .encode_vec(samples, MAX_PACKET)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        if is_dtx_packet(&encoded) {
+            return Ok(None);
+        }
+        Ok(Some(encoded))
+    }
+
+    /// Decodes a 20 ms or 40 ms Opus packet into mono 48 kHz PCM samples.
+    pub(crate) fn decode_frame(&mut self, packet: &[u8]) -> Result<Vec<i16>, CallAudioError> {
+        if packet.is_empty() || packet.len() > MAX_PACKET {
+            return Err(CallAudioError::InvalidSamples);
+        }
+        let nb_samples = self
+            .decoder
+            .get_nb_samples(packet)
+            .map_err(|_| CallAudioError::InvalidSamples)?;
+        if nb_samples != SAMPLES && nb_samples != SAMPLES_40MS {
+            return Err(CallAudioError::InvalidSamples);
+        }
+        let mut pcm = vec![0i16; nb_samples];
+        let decoded = self
+            .decoder
+            .decode(packet, &mut pcm, false)
+            .map_err(|_| CallAudioError::CodecUnavailable)?;
+        pcm.truncate(decoded);
+        Ok(pcm)
+    }
 }
 #[derive(Debug, uniffi::Error)]
 pub enum CallAudioError {
@@ -246,6 +372,45 @@ mod tests {
             codec.playout();
         }
         assert!(codec.playout().iter().any(|v| v.abs() > 20));
+    }
+
+    #[test]
+    fn group_voice_codec_encodes_40ms_16kbps_with_dtx_and_decodes_both_profiles() {
+        let mut codec = GroupVoiceCodec::new(GroupVoiceProfile::for_peer_count(64)).unwrap();
+        assert_eq!(codec.profile(), GroupVoiceProfile::LargeRoom);
+        let speech_40ms: Vec<i16> = (0..1920)
+            .map(|i| ((i as f32 * 0.05).sin() * 10000.0) as i16)
+            .collect();
+        let pkt = codec
+            .encode_frame(&speech_40ms)
+            .unwrap()
+            .expect("speech packet");
+        assert!(
+            pkt.len() <= 120,
+            "40 ms @ 16 kbps frame should stay compact (~80B), got {}",
+            pkt.len()
+        );
+        let decoded = codec.decode_frame(&pkt).unwrap();
+        assert_eq!(decoded.len(), 1920);
+        assert!(decoded.iter().any(|v| v.abs() > 20));
+
+        // Silence frames are suppressed via DTX (returns Ok(None)).
+        let silence_40ms = vec![0i16; 1920];
+        let mut suppressed = 0usize;
+        for _ in 0..80 {
+            if codec.encode_frame(&silence_40ms).unwrap().is_none() {
+                suppressed += 1;
+            }
+        }
+        assert!(suppressed > 40, "expected DTX suppression on 40 ms silence");
+
+        // Switch dynamically to 20 ms interactive mode for small rooms.
+        codec.set_profile(GroupVoiceProfile::for_peer_count(4)).unwrap();
+        let pkt20 = codec
+            .encode_frame(&speech_40ms[..960])
+            .unwrap()
+            .expect("20 ms speech packet");
+        assert_eq!(codec.decode_frame(&pkt20).unwrap().len(), 960);
     }
 }
 

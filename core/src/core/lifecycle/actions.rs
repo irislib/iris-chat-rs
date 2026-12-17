@@ -39,6 +39,20 @@ impl AppCore {
             } => self.set_call_quality(quality, max_bitrate_bps),
             AppAction::SetVoiceCallsEnabled { enabled } => self.set_calls_enabled(false, enabled),
             AppAction::SetVideoCallsEnabled { enabled } => self.set_calls_enabled(true, enabled),
+            AppAction::JoinGroupCall { chat_id, video } => self.join_group_call(&chat_id, video),
+            AppAction::LeaveGroupCall => self.leave_group_call(),
+            AppAction::SetGroupCallMuted { muted } => self.set_group_call_muted(muted),
+            AppAction::SetGroupCallVideoEnabled { enabled } => self.set_group_call_video(enabled),
+            AppAction::SetGroupCallFocusedPeer { owner_pubkey_hex } => {
+                self.set_group_call_focused_peer(owner_pubkey_hex)
+            }
+            AppAction::SendGroupCallMedia {
+                track_id,
+                timestamp_us,
+                key_frame,
+                discardable,
+                data,
+            } => self.send_group_call_media(track_id, timestamp_us, key_frame, discardable, data),
             AppAction::CreateAccount { name } => self.create_account(&name),
             AppAction::UpdateProfileMetadata {
                 name,
@@ -98,12 +112,14 @@ impl AppCore {
                     device_sync.nearby_wake.notify_one();
                     device_sync.advert_wake.notify_one();
                 }
+                self.set_group_call_background(false);
                 self.handle_app_foregrounded();
             }
             AppAction::AppBackgrounded => {
                 self.app_in_foreground = false;
                 self.app_in_foreground_flag
                     .store(false, std::sync::atomic::Ordering::Release);
+                self.set_group_call_background(true);
             }
             AppAction::Logout => self.logout(),
             AppAction::CreateChat { peer_input } => self.create_chat(&peer_input),

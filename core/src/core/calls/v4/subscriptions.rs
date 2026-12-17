@@ -73,6 +73,28 @@ pub fn compute_viewport_subscriptions(
     degraded_peers: &BTreeSet<String>,
     overrides: Option<&BTreeMap<String, PeerSubscription>>,
 ) -> BTreeMap<String, PeerSubscription> {
+    compute_viewport_subscriptions_with_audio(
+        peers,
+        focused_peer,
+        max_video_decoders,
+        degraded_peers,
+        overrides,
+        true,
+        None,
+    )
+}
+
+/// Computes receiver-driven track subscriptions with optional deafen (`audio_enabled = false`)
+/// and receiver-selected top-K `active_audio_peers` (computed locally after E2EE decrypt).
+pub fn compute_viewport_subscriptions_with_audio(
+    peers: &[ViewportPeer],
+    focused_peer: Option<&str>,
+    max_video_decoders: usize,
+    degraded_peers: &BTreeSet<String>,
+    overrides: Option<&BTreeMap<String, PeerSubscription>>,
+    audio_enabled: bool,
+    active_audio_peers: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, PeerSubscription> {
     let mut result = BTreeMap::new();
     let small_room = peers.len() < 4;
 
@@ -117,10 +139,18 @@ pub fn compute_viewport_subscriptions(
             decoders_used += 1;
         }
 
+        let audio = if !audio_enabled {
+            false
+        } else if let Some(active) = active_audio_peers {
+            active.is_empty() || active.contains(&item.peer)
+        } else {
+            true
+        };
+
         result.insert(
             item.peer.clone(),
             PeerSubscription {
-                audio: true,
+                audio,
                 video,
                 screen,
             },
@@ -128,6 +158,165 @@ pub fn compute_viewport_subscriptions(
     }
 
     result
+}
+
+/// Compute RMS amplitude `[0..1]` of a mono PCM frame (used strictly locally / E2EE, never cleartext).
+pub fn compute_audio_rms(pcm: &[f32]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for &s in pcm {
+        let v = f64::from(s);
+        sum += v * v;
+    }
+    ((sum / pcm.len() as f64).sqrt() as f32).min(1.0)
+}
+
+/// Compact logarithmic 1-byte energy quantization `[0..255]` matching `@iris/calls 0.1.4`.
+pub fn quantize_energy_byte(rms: f32) -> u8 {
+    if !rms.is_finite() || rms <= 0.0005 {
+        return 0;
+    }
+    let clamped = rms.min(1.0);
+    let db = 20.0 * clamped.log10();
+    (((db + 66.0) / 66.0) * 255.0).round().clamp(1.0, 255.0) as u8
+}
+
+pub fn dequantize_energy_byte(level: u8) -> f32 {
+    if level == 0 {
+        return 0.0;
+    }
+    let db = (f32::from(level) / 255.0) * 66.0 - 66.0;
+    10.0f32.powf(db / 20.0)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpeakerActivity {
+    energy: f32,
+    priority: i32,
+    last_active_ms: u64,
+}
+
+/// Receiver-side top-K active audio selector (zero cleartext VAD exposed to forwarders).
+/// Fed strictly by locally decrypted audio RMS or E2EE energy/priority beacons.
+pub struct ActiveAudioSelector {
+    max_speakers: usize,
+    hold_ms: u64,
+    energy_floor: f32,
+    switch_margin: f32,
+    speakers: BTreeMap<String, SpeakerActivity>,
+    selected: BTreeSet<String>,
+}
+
+impl Default for ActiveAudioSelector {
+    fn default() -> Self {
+        Self::new(4, 1500, 0.004, 1.25)
+    }
+}
+
+impl ActiveAudioSelector {
+    pub fn new(max_speakers: usize, hold_ms: u64, energy_floor: f32, switch_margin: f32) -> Self {
+        Self {
+            max_speakers: max_speakers.max(1),
+            hold_ms: hold_ms.max(100),
+            energy_floor: energy_floor.max(0.0),
+            switch_margin: switch_margin.max(1.0),
+            speakers: BTreeMap::new(),
+            selected: BTreeSet::new(),
+        }
+    }
+
+    pub fn max_speakers(&self) -> usize {
+        self.max_speakers
+    }
+
+    pub fn set_max_speakers(&mut self, max_speakers: usize) {
+        self.max_speakers = max_speakers.max(1);
+    }
+
+    pub fn report_activity(&mut self, peer: &str, energy: f32, priority: i32, now_ms: u64) {
+        if !energy.is_finite() || energy < self.energy_floor {
+            return;
+        }
+        let smoothed = self.speakers.get(peer).map_or(energy, |prev| {
+            if energy > prev.energy {
+                energy
+            } else {
+                prev.energy * 0.65 + energy * 0.35
+            }
+        });
+        self.speakers.insert(
+            peer.to_string(),
+            SpeakerActivity {
+                energy: smoothed,
+                priority,
+                last_active_ms: now_ms,
+            },
+        );
+    }
+
+    pub fn remove_peer(&mut self, peer: &str) {
+        self.speakers.remove(peer);
+        self.selected.remove(peer);
+    }
+
+    pub fn clear(&mut self) {
+        self.speakers.clear();
+        self.selected.clear();
+    }
+
+    pub fn select(&mut self, now_ms: u64) -> BTreeSet<String> {
+        let expire_ms = self.hold_ms.saturating_mul(2);
+        let expired: Vec<String> = self
+            .speakers
+            .iter()
+            .filter_map(|(peer, state)| {
+                (now_ms.saturating_sub(state.last_active_ms) > expire_ms).then_some(peer.clone())
+            })
+            .collect();
+        for peer in expired {
+            self.speakers.remove(&peer);
+            self.selected.remove(&peer);
+        }
+
+        let mut candidates: Vec<(String, SpeakerActivity, f32)> = self
+            .speakers
+            .iter()
+            .map(|(peer, &state)| {
+                let held = self.selected.contains(peer)
+                    && now_ms.saturating_sub(state.last_active_ms) <= self.hold_ms;
+                let effective = if held {
+                    state.energy * self.switch_margin
+                } else {
+                    state.energy
+                };
+                (peer.clone(), state, effective)
+            })
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            b.1.priority
+                .cmp(&a.1.priority)
+                .then_with(|| {
+                    let diff = b.2 - a.2;
+                    if diff.abs() > 1e-6 {
+                        b.2.total_cmp(&a.2)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| b.1.last_active_ms.cmp(&a.1.last_active_ms))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut next = BTreeSet::new();
+        for (peer, _, _) in candidates.into_iter().take(self.max_speakers) {
+            next.insert(peer);
+        }
+        self.selected = next.clone();
+        next
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -135,6 +135,7 @@ fn nearby_published_events_wait_behind_latest_state_in_drained_batch() {
             AppUpdate::ClearPendingDeviceLink => "clear-pending-link".to_string(),
             AppUpdate::FullState(state) => format!("state:{}", state.rev),
             AppUpdate::CallMedia { .. } => "call-media".to_string(),
+            AppUpdate::GroupCallMedia { .. } => "group-call-media".to_string(),
             AppUpdate::NearbyPublishedEvent { .. } => "nearby".to_string(),
             AppUpdate::NearbyPeersChanged { .. } => "nearby-peers".to_string(),
             AppUpdate::NearbyLanAdvertisementChanged { .. } => "nearby-lan-advert".to_string(),

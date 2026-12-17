@@ -1014,6 +1014,7 @@ impl FfiApp {
                     {
                         let kind = match &update {
                             AppUpdate::CallMedia { .. } => "CallMedia",
+                            AppUpdate::GroupCallMedia { .. } => "GroupCallMedia",
                             AppUpdate::FullState(_) => "FullState",
                             AppUpdate::PersistAccountBundle { .. } => "PersistAccountBundle",
                             AppUpdate::PersistPendingDeviceLink { .. } => {

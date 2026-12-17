@@ -6,9 +6,12 @@
 //! and `iris-chat` web while keeping 1:1 `IC03` calls on port `39511` intact.
 pub mod crypto;
 pub mod forwarder;
+pub mod session;
 pub mod subscriptions;
 pub mod topology;
 pub mod wire;
 
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;

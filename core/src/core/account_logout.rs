@@ -7,6 +7,7 @@ impl AppCore {
         self.stop_remote_signer();
         self.stop_device_link_signer();
         self.pending_signer_login = None;
+        self.leave_group_call();
         self.finish_call("Call ended");
         self.calls = calls::CallRuntime::default();
         self.push_debug_log("session.logout", "clearing runtime state");

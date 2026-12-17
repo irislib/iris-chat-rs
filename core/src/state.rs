@@ -786,9 +786,43 @@ pub struct DeviceHistorySyncSnapshot {
 }
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct GroupCallParticipantSnapshot {
+    pub owner_pubkey_hex: String,
+    pub display_name: String,
+    pub video: bool,
+    pub screen: bool,
+    pub muted: bool,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct GroupCallSnapshot {
+    pub call_id: String,
+    pub group_id: String,
+    pub chat_id: String,
+    pub group_name: String,
+    pub video: bool,
+    pub muted: bool,
+    pub mode: String,
+    pub started_at_secs: u64,
+    pub participants: Vec<GroupCallParticipantSnapshot>,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct ActiveGroupCallSnapshot {
+    pub group_id: String,
+    pub chat_id: String,
+    pub call_id: String,
+    pub participant_count: u32,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct AppState {
     pub rev: u64,
     pub call: Option<CallSnapshot>,
+    #[uniffi(default = None)]
+    pub group_call: Option<GroupCallSnapshot>,
+    #[uniffi(default = [])]
+    pub active_group_calls: Vec<ActiveGroupCallSnapshot>,
     pub router: Router,
     pub account: Option<AccountSnapshot>,
     pub device_roster: Option<DeviceRosterSnapshot>,
@@ -818,6 +852,8 @@ impl AppState {
         Self {
             rev: 0,
             call: None,
+            group_call: None,
+            active_group_calls: Vec::new(),
             router: Router {
                 default_screen: Screen::Welcome,
                 screen_stack: Vec::new(),

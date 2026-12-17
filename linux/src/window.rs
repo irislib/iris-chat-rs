@@ -142,6 +142,7 @@ pub fn build_ui(app: &adw::Application, present_on_create: bool) -> Option<Rc<Ap
                 AppUpdate::SignerLoginSignEvent { request_id, .. } => {
                     manager_for_updates.dispatch(AppAction::CancelSignerLogin { request_id });
                 }
+                AppUpdate::GroupCallMedia { .. } => {}
                 AppUpdate::PersistPendingDeviceLink { .. } | AppUpdate::ClearPendingDeviceLink => {}
             }
         }

@@ -3054,6 +3054,8 @@ final class AppManager: ObservableObject {
         switch update {
         case .callMedia(let id, let kind, let sequence, let timestamp, let key, let data):
             calls.receiveMedia(callID: id, kind: kind, sequence: sequence, timestampUs: timestamp, keyFrame: key, data: Data(data))
+        case .groupCallMedia:
+            break
         case .persistAccountBundle(_, let ownerNsec, let ownerPubkeyHex, let deviceNsec):
             // Secure persistence is a shell side effect and must be applied even if snapshot revs race.
             let bundle = StoredAccountBundle(

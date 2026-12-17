@@ -474,7 +474,10 @@ impl AppCore {
             return false;
         }
         self.apply_group_snapshot_to_threads(&group, updated_at_secs);
-        self.groups.insert(group.group_id.clone(), group);
+        let group_id = group.group_id.clone();
+        let members = group.members.clone();
+        self.groups.insert(group_id.clone(), group);
+        self.handle_group_call_roster_changed(&group_id, &members);
         self.discard_removed_group_publications();
         true
     }
@@ -680,6 +683,14 @@ impl AppCore {
             }
             GROUP_INVITE_JOIN_NOTICE_KIND => {
                 self.apply_group_invite_join_notice(chat_id, sender_owner, &runtime_rumor.content);
+            }
+            calls::group::GROUP_CALL_SIGNAL_KIND => {
+                self.handle_group_call_signal(
+                    chat_id,
+                    sender_owner,
+                    &runtime_rumor.content,
+                    expires_at_secs,
+                );
             }
             _ => {}
         }

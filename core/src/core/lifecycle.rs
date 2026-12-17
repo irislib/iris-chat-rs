@@ -239,6 +239,10 @@ impl AppCore {
                 InternalEvent::CallMediaBatch { .. } => "CallMediaBatch",
                 InternalEvent::CallTick { .. } => "CallTick",
                 InternalEvent::CallRecoveryTick { .. } => "CallRecoveryTick",
+                InternalEvent::GroupCallTransportReady { .. }
+                | InternalEvent::GroupCallPacket { .. }
+                | InternalEvent::GroupCallDirectPeers { .. }
+                | InternalEvent::GroupCallTick { .. } => "GroupCall",
                 InternalEvent::SignerLoginFetched { .. } => "SignerLoginFetched",
                 InternalEvent::SignerLoginPublished { .. } => "SignerLoginPublished",
                 InternalEvent::SignerLoginTimedOut { .. } => "SignerLoginTimedOut",
@@ -493,6 +497,7 @@ impl AppCore {
 
     pub(super) fn shutdown(&mut self) {
         self.stop_remote_signer();
+        self.leave_group_call();
         self.finish_call("Call ended");
         self.push_debug_log("app.shutdown", "stopping core");
         self.pause_pending_linked_device();
@@ -602,6 +607,10 @@ impl AppCore {
             }
             InternalEvent::CallTick { call_id } => self.call_tick(&call_id),
             InternalEvent::CallRecoveryTick { call_id } => self.call_recovery_tick(&call_id),
+            ev @ (InternalEvent::GroupCallTransportReady { .. }
+            | InternalEvent::GroupCallPacket { .. }
+            | InternalEvent::GroupCallDirectPeers { .. }
+            | InternalEvent::GroupCallTick { .. }) => self.handle_group_call_internal(ev),
             InternalEvent::SignerLoginFetched { request_id, result } => {
                 self.handle_signer_login_fetched(&request_id, result)
             }

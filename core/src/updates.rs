@@ -46,6 +46,15 @@ pub enum AppUpdate {
     NearbyLanAdvertisementChanged {
         advertisement: Option<NearbyLanAdvertisement>,
     },
+    GroupCallMedia {
+        call_id: String,
+        sender_owner_pubkey_hex: String,
+        track_id: u8,
+        sequence: u32,
+        timestamp_us: u64,
+        key_frame: bool,
+        data: Vec<u8>,
+    },
 }
 
 pub(crate) fn enqueue_update_for_delivery(
@@ -57,6 +66,7 @@ pub(crate) fn enqueue_update_for_delivery(
     match update {
         full @ AppUpdate::FullState(_) => *latest_full_state = Some(full),
         nearby @ (AppUpdate::CallMedia { .. }
+        | AppUpdate::GroupCallMedia { .. }
         | AppUpdate::NearbyPublishedEvent { .. }
         | AppUpdate::NearbyPeersChanged { .. }
         | AppUpdate::NearbyLanAdvertisementChanged { .. }) => after_full_state.push(nearby),
@@ -213,6 +223,24 @@ pub(crate) enum InternalEvent {
         call_id: String,
     },
     CallTick {
+        call_id: String,
+    },
+    GroupCallTransportReady {
+        call_id: String,
+        endpoint: crate::core::calls::group::GroupCallEndpointHandle,
+        send_tx: Sender<crate::core::calls::v4::session::GroupCallOutbox>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    },
+    GroupCallPacket {
+        call_id: String,
+        source_peer_hex: String,
+        data: Vec<u8>,
+    },
+    GroupCallDirectPeers {
+        call_id: String,
+        direct_peers: Vec<String>,
+    },
+    GroupCallTick {
         call_id: String,
     },
     SignerLoginFetched {

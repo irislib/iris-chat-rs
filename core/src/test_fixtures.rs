@@ -71,6 +71,8 @@ pub fn build_large_test_app_state(
 
     AppState {
         call: None,
+        group_call: None,
+        active_group_calls: Vec::new(),
         rev: 1,
         router: Router {
             default_screen: Screen::ChatList,
