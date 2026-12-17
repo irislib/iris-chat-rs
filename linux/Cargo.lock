@@ -435,26 +435,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags 2.13.2",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "log",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 2.1.3",
- "shlex 1.3.0",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "bip39"
 version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2243,7 +2223,7 @@ dependencies = [
  "futures-util",
  "glib",
  "gstreamer-sys",
- "itertools 0.14.0",
+ "itertools",
  "libc",
  "muldiv",
  "num-integer",
@@ -2454,9 +2434,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-blossom"
-version = "0.3.6"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d14f6ee52b0d82b6eda21d547a6b63f1cd7bb2e6cfcc9fd6690869e788109278"
+checksum = "7bcb3f8405eb07991197e7b14406f14bc8cc0da3c05fbfbd11bfe103a85cd62d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2476,9 +2456,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-config"
-version = "0.2.86"
+version = "0.2.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98823c171947f0729e54af2c08d7bdb39cf95e123186ba54e181aad5c59abdf2"
+checksum = "44dffd18370a25036e6c016e83198aa93aa0324ac6904cb150a1201b35f8088b"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2509,9 +2489,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-transport"
-version = "0.5.10"
+version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e312b3686e00096580b8c35ed372d023dbe228d1e7b137e82d2ae1e9c40d56d"
+checksum = "eeccda864934ab5abbd45622c0238ef8784a2d871042bb1bea651093c949e1e6"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -2544,9 +2524,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-index"
-version = "0.3.8"
+version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d90b37dcea67b8f04f5f9d743433d10431fcc480ca923fdc6ba3f8e43d06716"
+checksum = "4a9479e8c206e85ce7948324764b4004021b9aced42ac5b471b7326373ceff7f"
 dependencies = [
  "async-trait",
  "futures",
@@ -2561,9 +2541,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-lmdb"
-version = "0.3.9"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfb39e775e51f028b79f537457518889459ef12dbeb5f681c7a244dfc8469f83"
+checksum = "c78cb6c399275233ab9c1a5a1fd331281d895682bdaceecf9c1f0d30e3853e32"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -2572,6 +2552,7 @@ dependencies = [
  "page_size",
  "rmp-serde",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "uuid",
 ]
@@ -2589,9 +2570,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-network"
-version = "0.4.4"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b2a85bc70e061e2885b6e20ac5ba203de48b6d88a0567af1b22da14340a0ae6"
+checksum = "6703a076f73d39140554d2fbbe3978ca17f10cb24880b6f8443ea61e169ccd85"
 dependencies = [
  "async-trait",
  "futures",
@@ -2601,9 +2582,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-resolver"
-version = "0.3.5"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb6fb4d83b0bc90e6aabbdf9103ac5eb89abe85dc83ef5113480c671dd46d98b"
+checksum = "a97af6c113282bebdce8f4ff6c9c90e8ef615cffbddca1ac1f8765c6f0328afc"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -2618,9 +2599,9 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.7"
+version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "260ba81d5ee7eb9f47881f7c4876c4b8452a227149d2ccc8ce124788b671248a"
+checksum = "e572124d933ff7ed6fd29050d6688a29e7bd1e3b5d82b19ce77ba0c27fcc3035"
 dependencies = [
  "async-trait",
  "flate2",
@@ -2628,6 +2609,7 @@ dependencies = [
  "hashtree-core",
  "hashtree-network",
  "hashtree-resolver",
+ "nostr",
  "nostr-pubsub",
  "semver",
  "serde",
@@ -3075,10 +3057,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
-name = "ipnetwork"
-version = "0.21.1"
+name = "iris-calls"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+checksum = "9d8a2629480bd5afa711bc99841bb3c8ee80d2a66cbe240b65f3941f75c93b8f"
+dependencies = [
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "rand 0.8.8",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "iris-chat"
@@ -3107,6 +3098,7 @@ dependencies = [
  "hmac 0.12.1",
  "image",
  "interprocess",
+ "iris-calls",
  "iris-chat-protocol",
  "libc",
  "lightning-invoice",
@@ -3198,15 +3190,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
 
 [[package]]
 name = "itertools"
@@ -3769,7 +3752,6 @@ dependencies = [
  "cfg-if 1.0.5",
  "cfg_aliases",
  "libc",
- "memoffset 0.9.1",
 ]
 
 [[package]]
@@ -3952,9 +3934,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-fips"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfce3e8d06c2ebcc53a1fb4c5f5d604e8dd3dbe93f4765592e6d02ded771a688"
+checksum = "4c632eaa0204320826786de050f8f408254dcc498423a7a87f611169cebedfcc"
 dependencies = [
  "async-trait",
  "nostr",
@@ -4164,9 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-core"
-version = "0.4.134"
+version = "0.4.135"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "151d1408487f7f6c5863ea1e40e9afc4329c248beaf4d9ae4de5ee1290e2e421"
+checksum = "5e7e6dd79d1de98fed2a8db844cac437b3a0a1a7629faa0706dbb473fd04079a"
 dependencies = [
  "async-wsocket",
  "base64 0.22.1",
@@ -4191,7 +4173,6 @@ dependencies = [
  "rand 0.10.3",
  "ring",
  "rtnetlink",
- "rustables",
  "rustls",
  "secp256k1 0.30.0",
  "serde",
@@ -4215,9 +4196,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-endpoint"
-version = "0.4.134"
+version = "0.4.135"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "befee410fe9569efd78a5d2959c9848e667eda161893cc7bc50455242ad8c944"
+checksum = "bdc22ca8cb2bba519aa8adcb7f20e5aed21e70c01e8f3bf61023e5c8705504f8"
 dependencies = [
  "nvpn-fips-core",
 ]
@@ -4245,9 +4226,9 @@ checksum = "653a04169fbdbe996d8a0980da0a2ea4ef7d0685f3b4a90569acf5efca41b2f6"
 
 [[package]]
 name = "nvpn-fips-tcp-endpoint"
-version = "0.2.68"
+version = "0.2.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38f77ffd4d8412978c919d21adede5417ef5e7fce7bda3eed24776e2eb49a110"
+checksum = "1cffd3339bb2c4054e6caa776a600f643ebeada63531eb406209a5421fd7e210"
 dependencies = [
  "nvpn-fips-core",
  "nvpn-fips-tcp",
@@ -4927,19 +4908,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro2-diagnostics"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af066a9c399a26e020ada66a034357a868728e72cd426f3adcd35f80d88d88c8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "version_check",
- "yansi",
-]
-
-[[package]]
 name = "procfs"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5426,36 +5394,6 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
-]
-
-[[package]]
-name = "rustables"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dcec6ec717f4e94e85d1a576e9ed696d933f4a89aff3d33d8363703ac97bc7d"
-dependencies = [
- "bindgen 0.72.1",
- "bitflags 2.13.2",
- "ipnetwork",
- "libc",
- "log",
- "nix 0.31.3",
- "regex",
- "rustables-macros",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rustables-macros"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb3b540e7f94a3cb9de71a788fbd40b8e8dac360e4120c7c9986901002787847"
-dependencies = [
- "once_cell",
- "proc-macro2",
- "proc-macro2-diagnostics",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -6976,7 +6914,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6779878362b9bacadc7893eac76abe69612e8837ef746573c4a5239daf11990b"
 dependencies = [
- "bindgen 0.65.1",
+ "bindgen",
 ]
 
 [[package]]
@@ -7782,12 +7720,6 @@ dependencies = [
  "libc",
  "rustix 1.1.5",
 ]
-
-[[package]]
-name = "yansi"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yasna"

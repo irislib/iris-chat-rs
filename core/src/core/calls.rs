@@ -13,7 +13,7 @@ pub(super) mod push;
 mod receive;
 #[cfg(test)]
 mod tests;
-pub mod v4;
+pub use iris_calls as v4;
 mod wire;
 use wire::PORT;
 use wire::{Assembler, Signal};

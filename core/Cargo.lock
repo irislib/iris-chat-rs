@@ -2563,6 +2563,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
+name = "iris-calls"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d8a2629480bd5afa711bc99841bb3c8ee80d2a66cbe240b65f3941f75c93b8f"
+dependencies = [
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "rand 0.8.8",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "iris-chat"
 version = "0.1.71"
 dependencies = [
@@ -2589,6 +2604,7 @@ dependencies = [
  "hmac 0.12.1",
  "image",
  "interprocess",
+ "iris-calls",
  "iris-chat-protocol",
  "libc",
  "lightning-invoice",
