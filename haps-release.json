@@ -15,7 +15,7 @@
       "installer_assets": [
         {
           "asset": "iris-chat-{tag}-macos-arm64.dmg",
-          "kind": "dmg",
+          "kind": "archive",
           "optional": true
         }
       ]
@@ -57,7 +57,7 @@
       "installer_assets": [
         {
           "asset": "iris-chat-{tag}-windows-x64-setup.exe",
-          "kind": "installer",
+          "kind": "nsis",
           "optional": true
         }
       ]
