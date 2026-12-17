@@ -146,8 +146,11 @@ internal static class NotificationNavigationTests
 
         var apply = typeof(AppManager).GetMethod("Apply", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var rev = manager.State.rev;
+        var mainWindow = Application.Current?.MainWindow;
         var wasVisible = window.IsVisible;
+        var mainWasVisible = mainWindow is { IsVisible: true };
         window.Hide();
+        if (mainWindow != null && !ReferenceEquals(mainWindow, window)) mainWindow.Hide();
         try
         {
             notifications.Clear();
@@ -187,6 +190,7 @@ internal static class NotificationNavigationTests
         }
         finally
         {
+            if (mainWindow != null && !ReferenceEquals(mainWindow, window) && mainWasVisible) mainWindow.Show();
             if (wasVisible) window.Show();
         }
     }
