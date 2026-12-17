@@ -324,14 +324,15 @@ public sealed partial class AppManager : INotifyPropertyChanged
         }
     }
 
-    public bool CanMarkActiveChatSeen
+    public bool CanMarkActiveChatSeen =>
+        IsMainWindowForeground() &&
+        DateTimeOffset.UtcNow - _lastUserActivityUtc <= ActiveChatSeenIdleLimit;
+
+    private static bool IsMainWindowForeground()
     {
-        get
-        {
-            var mainWindow = Application.Current?.MainWindow;
-            return mainWindow?.IsActive == true &&
-                   DateTimeOffset.UtcNow - _lastUserActivityUtc <= ActiveChatSeenIdleLimit;
-        }
+        var mainWindow = Application.Current?.MainWindow;
+        return mainWindow is { IsVisible: true, IsActive: true } &&
+               mainWindow.WindowState != WindowState.Minimized;
     }
 
     // ───────────────────────── linked devices ─────────────────────────────────
@@ -720,7 +721,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
                 _state = next;
                 ReconcileOutgoingAttachments(prev, next);
                 Calls.Update(next.account != null ? next.call : null);
-                var isAppForeground = Application.Current?.MainWindow?.IsActive ?? false;
+                var isAppForeground = IsMainWindowForeground();
                 if (ShouldPostIncomingCallNotification(prev, next, isAppForeground))
                 {
                     try
@@ -1117,8 +1118,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
             next.chatList.Where(chat => chat.unreadCount == 0).Select(chat => chat.chatId).ToHashSet()); } catch { }
         if (old.account == null || old.account.publicKeyHex != next.account.publicKeyHex) return;
 
-        var mainWindow = Application.Current?.MainWindow;
-        var appForeground = mainWindow?.IsActive ?? false;
+        var appForeground = IsMainWindowForeground();
         var openChatId = Native.RouterOpenChatId(next.router);
 
         var candidates = Native.DecidePendingNotifications(
