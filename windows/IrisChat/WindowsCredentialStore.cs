@@ -11,6 +11,19 @@ namespace IrisChat;
 /// store: secrets stay outside the Rust plaintext app snapshot.
 public sealed class WindowsCredentialStore
 {
+    public enum CredentialLoadStatus
+    {
+        Found,
+        Missing,
+        Unavailable,
+    }
+
+    public sealed record CredentialLoadResult<T>(
+        CredentialLoadStatus Status,
+        T? Value,
+        int ErrorCode = 0
+    ) where T : class;
+
     public sealed record StoredAccountBundle(
         string? OwnerNsec,
         string OwnerPubkeyHex,
@@ -33,27 +46,74 @@ public sealed class WindowsCredentialStore
     }
 
     public StoredAccountBundle? Load()
-        => LoadValue<StoredAccountBundle>();
+        => LoadResult().Value;
+
+    public CredentialLoadResult<StoredAccountBundle> LoadResult()
+        => LoadValueResult<StoredAccountBundle>(IsValidBundle);
 
     public StoredPendingDeviceLink? LoadPendingDeviceLink()
-        => LoadValue<StoredPendingDeviceLink>();
+        => LoadPendingDeviceLinkResult().Value;
 
-    private T? LoadValue<T>() where T : class
+    public CredentialLoadResult<StoredPendingDeviceLink> LoadPendingDeviceLinkResult()
+        => LoadValueResult<StoredPendingDeviceLink>(IsValidPendingLink);
+
+    private static bool IsValidBundle(StoredAccountBundle? bundle)
+        => bundle is not null
+            && !string.IsNullOrWhiteSpace(bundle.OwnerPubkeyHex)
+            && !string.IsNullOrWhiteSpace(bundle.DeviceNsec);
+
+    private static bool IsValidPendingLink(StoredPendingDeviceLink? link)
+        => link is not null
+            && !string.IsNullOrWhiteSpace(link.DeviceNsec)
+            && !string.IsNullOrWhiteSpace(link.ApprovalBootstrapJson);
+
+    private CredentialLoadResult<T> LoadValueResult<T>(Func<T?, bool> isValid) where T : class
     {
         if (_filePath is not null)
         {
+            string raw;
             try
             {
-                return JsonSerializer.Deserialize<T>(File.ReadAllText(_filePath));
+                raw = File.ReadAllText(_filePath);
+            }
+            catch (FileNotFoundException)
+            {
+                return new(CredentialLoadStatus.Missing, null);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return new(CredentialLoadStatus.Missing, null);
+            }
+            catch (IOException error)
+            {
+                return new(CredentialLoadStatus.Unavailable, null, error.HResult);
+            }
+            catch (UnauthorizedAccessException error)
+            {
+                return new(CredentialLoadStatus.Unavailable, null, error.HResult);
             }
             catch
             {
-                return null;
+                return new(CredentialLoadStatus.Missing, null);
+            }
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<T>(raw);
+                return isValid(parsed)
+                    ? new(CredentialLoadStatus.Found, parsed)
+                    : new(CredentialLoadStatus.Missing, null);
+            }
+            catch
+            {
+                return new(CredentialLoadStatus.Missing, null);
             }
         }
         if (!CredRead(_targetName, CRED_TYPE_GENERIC, 0, out var credPtr))
         {
-            return null;
+            var err = Marshal.GetLastWin32Error();
+            return err == ERROR_NOT_FOUND
+                ? new(CredentialLoadStatus.Missing, null, err)
+                : new(CredentialLoadStatus.Unavailable, null, err);
         }
 
         try
@@ -61,17 +121,20 @@ public sealed class WindowsCredentialStore
             var cred = Marshal.PtrToStructure<CREDENTIAL>(credPtr);
             if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0)
             {
-                return null;
+                return new(CredentialLoadStatus.Missing, null);
             }
 
             var data = new byte[cred.CredentialBlobSize];
             Marshal.Copy(cred.CredentialBlob, data, 0, (int)cred.CredentialBlobSize);
             var json = Encoding.UTF8.GetString(data);
-            return JsonSerializer.Deserialize<T>(json);
+            var parsed = JsonSerializer.Deserialize<T>(json);
+            return isValid(parsed)
+                ? new(CredentialLoadStatus.Found, parsed)
+                : new(CredentialLoadStatus.Missing, null);
         }
         catch
         {
-            return null;
+            return new(CredentialLoadStatus.Missing, null);
         }
         finally
         {
@@ -82,8 +145,34 @@ public sealed class WindowsCredentialStore
     public void Save(StoredAccountBundle bundle)
         => SaveValue(bundle);
 
+    public bool TrySave(StoredAccountBundle bundle)
+    {
+        try
+        {
+            SaveValue(bundle);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public void SavePendingDeviceLink(StoredPendingDeviceLink link)
         => SaveValue(link);
+
+    public bool TrySavePendingDeviceLink(StoredPendingDeviceLink link)
+    {
+        try
+        {
+            SaveValue(link);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private void SaveValue<T>(T value)
     {
@@ -91,9 +180,17 @@ public sealed class WindowsCredentialStore
         if (_filePath is not null)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
-            var temporary = _filePath + ".tmp";
-            File.WriteAllText(temporary, json);
-            File.Move(temporary, _filePath, overwrite: true);
+            var temporary = $"{_filePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temporary, json);
+                File.Move(temporary, _filePath, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(temporary); } catch { }
+                throw;
+            }
             return;
         }
         var blob = Encoding.UTF8.GetBytes(json);
@@ -140,7 +237,12 @@ public sealed class WindowsCredentialStore
         var deleted = CredDelete(_targetName, CRED_TYPE_GENERIC, 0);
         var error = deleted ? 0 : Marshal.GetLastWin32Error();
         if (!deleted && error != ERROR_NOT_FOUND) return false;
-        return Load() == null;
+        if (CredRead(_targetName, CRED_TYPE_GENERIC, 0, out var credPtr))
+        {
+            CredFree(credPtr);
+            return false;
+        }
+        return Marshal.GetLastWin32Error() == ERROR_NOT_FOUND;
     }
 
     private const uint CRED_TYPE_GENERIC = 1;

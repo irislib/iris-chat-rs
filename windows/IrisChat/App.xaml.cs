@@ -79,10 +79,19 @@ public partial class App : Application
         {
             if (_singleInstance is null)
             {
-                SingleInstanceService.ForwardToPrimary(new[] { DesktopNotificationNavigation.LaunchArgument, payload });
-                Shutdown();
+                try
+                {
+                    if (!string.IsNullOrEmpty(payload))
+                    {
+                        SingleInstanceService.ForwardToPrimary(new[] { DesktopNotificationNavigation.LaunchArgument, payload });
+                    }
+                }
+                finally
+                {
+                    Shutdown();
+                }
             }
-            else
+            else if (!string.IsNullOrEmpty(payload))
             {
                 Manager.OpenNotification(payload);
                 ShowMainWindow();
@@ -92,7 +101,16 @@ public partial class App : Application
         _singleInstance = SingleInstanceService.ClaimOrSignal(e.Args, signalExisting: !toastActivated);
         if (_singleInstance is null)
         {
-            if (toastActivated) { ShutdownMode = ShutdownMode.OnExplicitShutdown; return; }
+            if (toastActivated)
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                // Safety timeout: never leave an invisible secondary process alive
+                // if COM toast activation fails to deliver an event.
+                var exitTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+                exitTimer.Tick += (_, _) => { exitTimer.Stop(); Shutdown(); };
+                exitTimer.Start();
+                return;
+            }
             Shutdown();
             return;
         }
@@ -139,8 +157,11 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
-        _singleInstance?.Dispose();
+        // Shut down the Rust core and release SQLite/data-dir.lock BEFORE
+        // releasing the single-instance mutex so a newly launched instance
+        // cannot race with teardown and hit a data-directory lock error.
         Manager?.Shutdown();
+        _singleInstance?.Dispose();
         base.OnExit(e);
     }
 

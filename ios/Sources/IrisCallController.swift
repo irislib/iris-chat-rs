@@ -140,6 +140,7 @@ final class IrisCallController: NSObject, ObservableObject {
         return engine
     }()
 #if os(iOS)
+    var onBackgroundPushRecoveryEnded: (() -> Void)?
     private var pendingPushCallID: String?
     private var pushRecoveryTask: Task<Void, Never>?
     private var pushReportCompletion: (() -> Void)?
@@ -530,6 +531,7 @@ final class IrisCallController: NSObject, ObservableObject {
             guard let self, self.pendingPushCallID == invite.callId else { return }
             self.pendingPushCallID = nil
             self.end()
+            self.onBackgroundPushRecoveryEnded?()
         }
     }
 

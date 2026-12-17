@@ -165,7 +165,7 @@ impl AppManager {
         paging.loading_before = Some(before.clone());
         paging.read_ids = chat.messages.iter().map(|m| m.id.clone()).collect();
         let chat_id = chat_id.to_string();
-        let ffi = self.ffi.clone();
+        let ffi = self.ffi();
         let (tx, rx) = async_channel::bounded(1);
         let query_chat = chat_id.clone();
         let query_before = before.clone();

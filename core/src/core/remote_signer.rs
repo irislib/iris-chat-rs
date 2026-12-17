@@ -159,40 +159,63 @@ impl AppCore {
     }
 
     pub(super) fn defer_remote_signer_event(&mut self, event: InternalEvent) {
-        let Some(pending) = &mut self.pending_remote_signer else {
-            return;
-        };
-        if !matches!(
+        let is_remote_signer_event = matches!(
             event,
             InternalEvent::RemoteSignerProgress { .. }
                 | InternalEvent::RemoteSignerConnected { .. }
                 | InternalEvent::RemoteSignerSigned { .. }
                 | InternalEvent::RemoteSignerFailed { .. }
-                | InternalEvent::SignerLoginFetched { .. }
+        );
+        let is_signer_login_event = matches!(
+            event,
+            InternalEvent::SignerLoginFetched { .. }
                 | InternalEvent::SignerLoginPublished { .. }
                 | InternalEvent::SignerLoginTimedOut { .. }
-        ) {
+        );
+        if !is_remote_signer_event && !is_signer_login_event {
             return;
         }
-        // Progress is replaceable; approval and publication results must survive
-        // opening an external approval page while the app is in the background.
-        if matches!(event, InternalEvent::RemoteSignerProgress { .. }) {
-            pending
-                .deferred
-                .retain(|event| !matches!(event, InternalEvent::RemoteSignerProgress { .. }));
+        if let Some(pending) = &mut self.pending_remote_signer {
+            // Progress is replaceable; approval and publication results must survive
+            // opening an external approval page while the app is in the background.
+            if matches!(event, InternalEvent::RemoteSignerProgress { .. }) {
+                pending
+                    .deferred
+                    .retain(|event| !matches!(event, InternalEvent::RemoteSignerProgress { .. }));
+            }
+            if pending.deferred.len() < 16 {
+                pending.deferred.push(event);
+            }
+            return;
         }
-        if pending.deferred.len() < 16 {
-            pending.deferred.push(event);
+        if is_signer_login_event {
+            if let Some(pending) = &mut self.pending_signer_login {
+                // Local/NIP-55 signer logins run without a NIP-46 remote signer.
+                // Retain fetch/publish/timeout completions while the app is
+                // suspended in the background (for example while switching to an
+                // Android signer app) so foregrounding resumes cleanly.
+                if pending.deferred.len() < 16 {
+                    pending.deferred.push(event);
+                }
+            }
         }
     }
 
     pub(super) fn resume_remote_signer_events(&mut self) {
-        let events = self
+        let remote_events = self
             .pending_remote_signer
             .as_mut()
             .map(|pending| std::mem::take(&mut pending.deferred))
             .unwrap_or_default();
-        for event in events {
+        for event in remote_events {
+            self.handle_internal(event);
+        }
+        let signer_events = self
+            .pending_signer_login
+            .as_mut()
+            .map(|pending| std::mem::take(&mut pending.deferred))
+            .unwrap_or_default();
+        for event in signer_events {
             self.handle_internal(event);
         }
     }

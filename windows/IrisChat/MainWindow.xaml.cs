@@ -14,6 +14,7 @@ public partial class MainWindow : Window
         if (startMinimized)
         {
             WindowState = System.Windows.WindowState.Minimized;
+            App.CurrentManager.AppWindowDeactivated();
         }
     }
 }

@@ -135,7 +135,7 @@ fn resolve_device_authorization_input(raw_input: &str) -> Option<ResolvedDeviceA
         return None;
     }
 
-    if is_device_approval_bootstrap(trimmed.to_string()) {
+    if trimmed.starts_with("nostrconnect://") || is_device_approval_bootstrap(trimmed.to_string()) {
         return Some(ResolvedDeviceAuthorizationInput {
             device_input: trimmed.to_string(),
             requires_confirmation: true,
@@ -171,8 +171,41 @@ fn present_link_device_confirmation(
     message.add_css_class("dim-label");
     content.append(&message);
 
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    buttons.set_halign(gtk::Align::End);
+    let buttons = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    buttons.set_margin_top(4);
+
+    let with_history = gtk::Button::with_label("Include message history");
+    with_history.add_css_class("pill");
+    with_history.add_css_class("suggested-action");
+    {
+        let dialog = dialog.clone();
+        let manager = manager.clone();
+        let device_input = input.device_input.clone();
+        with_history.connect_clicked(move |_| {
+            manager.dispatch(AppAction::AddAuthorizedDeviceWithHistory {
+                device_input: device_input.clone(),
+                include_message_history: true,
+            });
+            dialog.close();
+        });
+    }
+    buttons.append(&with_history);
+
+    let without_history = gtk::Button::with_label("Chats and groups only");
+    without_history.add_css_class("pill");
+    {
+        let dialog = dialog.clone();
+        let manager = manager.clone();
+        let device_input = input.device_input.clone();
+        without_history.connect_clicked(move |_| {
+            manager.dispatch(AppAction::AddAuthorizedDeviceWithHistory {
+                device_input: device_input.clone(),
+                include_message_history: false,
+            });
+            dialog.close();
+        });
+    }
+    buttons.append(&without_history);
 
     let cancel = gtk::Button::with_label("Cancel");
     cancel.add_css_class("pill");
@@ -183,21 +216,6 @@ fn present_link_device_confirmation(
         });
     }
     buttons.append(&cancel);
-
-    let link = gtk::Button::with_label("Link device");
-    link.add_css_class("pill");
-    link.add_css_class("suggested-action");
-    {
-        let dialog = dialog.clone();
-        let device_input = input.device_input.clone();
-        link.connect_clicked(move |_| {
-            manager.dispatch(AppAction::AddAuthorizedDevice {
-                device_input: device_input.clone(),
-            });
-            dialog.close();
-        });
-    }
-    buttons.append(&link);
 
     content.append(&buttons);
     dialog.set_child(Some(&content));

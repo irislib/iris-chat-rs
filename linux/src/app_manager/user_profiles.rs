@@ -9,7 +9,7 @@ impl AppManager {
         if let Some(reader) = self.profile_reader.borrow().as_ref() {
             return reader(owner);
         }
-        self.ffi.user_profile(owner.to_owned())
+        self.ffi().user_profile(owner.to_owned())
     }
 
     #[cfg(feature = "ui-tests")]

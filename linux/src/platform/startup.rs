@@ -24,10 +24,12 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
 }
 
 fn autostart_dir() -> Option<PathBuf> {
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(config_home).join("autostart"));
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/autostart"))
+    std::env::var_os("HOME")
+        .filter(|p| !p.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/autostart"))
 }
 
 fn desktop_entry() -> String {

@@ -15,12 +15,16 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import java.io.IOException
 import java.io.File
+import java.security.KeyStoreException
+import java.security.ProviderException
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +37,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -131,7 +136,7 @@ class AppManager(
     private val callPushRuntime = AndroidMobilePushRuntime(this.dataStore, forCalls = true)
     private val readNotificationCleanup = to.iris.chat.push.ReadNotificationCleanup(applicationScope, ioDispatcher)
     private val directShareShortcuts = DirectShareShortcuts(appContext)
-    private var pendingShortcutOpen: String? = null
+    @Volatile private var pendingShortcutOpen: String? = null
     private val selfUpdateManager =
         AndroidSelfUpdateManager(
             context = appContext,
@@ -140,18 +145,20 @@ class AppManager(
             ioDispatcher = ioDispatcher,
         )
 
-    private var rust = createRustApp()
-    private var rustGeneration: Long = 0
+    @Volatile private var rust = createRustApp()
+    private val rustGeneration = AtomicLong(0L)
     @Volatile
     private var appInForeground: Boolean = false
     private var backgroundReceiving: Boolean = false
     @Volatile private var googlePushAvailable: Boolean = true
 
-    private var lastRevApplied: ULong = 0u
+    @Volatile private var lastRevApplied: ULong = 0u
     @Volatile private var restoreCheckComplete = false
     @Volatile private var persistedRestoreInFlight = false
-    private var cachedAccountBundle: StoredAccountBundle? = null
+    @Volatile private var deferredSecretStoreRestore = false
+    @Volatile private var cachedAccountBundle: StoredAccountBundle? = null
     private val secretPersistenceMutex = Mutex()
+    private val secretPersistenceOps = Channel<SecretPersistenceOp>(Channel.UNLIMITED)
     private val backgroundSearch = BackgroundSearch(
         ioDispatcher,
         lookup = { query, scope, limit -> rust.search(query, scope, limit) },
@@ -163,7 +170,7 @@ class AppManager(
     private var mobilePushRetryInput: AndroidMobilePushSyncInput? = null
     private var mobilePushRetryAttempt = 0
     private var lastSyncedDeviceLabelsKey: String? = null
-    private var automaticRevocationLogoutInFlight = false
+    private val logoutInFlight = AtomicBoolean(false)
     private val pendingChatLink = PendingChatLink()
     private var pendingNavigationOverride: PendingNavigationOverride? = null
     @Volatile private var callMediaReceiver: ((AppUpdate.CallMedia) -> Unit)? = null
@@ -244,7 +251,12 @@ class AppManager(
                 directShareShortcuts.update(shortcuts)
             }
         }
-        if (!automaticRevocationLogoutInFlight) {
+        applicationScope.launch(ioDispatcher) {
+            for (op in secretPersistenceOps) {
+                processSecretPersistenceOp(op)
+            }
+        }
+        if (!logoutInFlight.get()) {
             applicationScope.launch(ioDispatcher) {
                 restoreSessionFromSecureStore()
             }
@@ -262,21 +274,28 @@ class AppManager(
     }
 
     fun createAccount(name: String) {
-        if (!restoreCheckComplete || persistedRestoreInFlight || automaticRevocationLogoutInFlight || mutableState.value.account != null ||
+        if (!restoreCheckComplete || persistedRestoreInFlight || logoutInFlight.get() || mutableState.value.account != null ||
             !creatingProfile.compareAndSet(false, true)
         ) return
         publishState(mutableState.value.copy(busy = mutableState.value.busy.copy(creatingAccount = true), toast = null))
         applicationScope.launch(ioDispatcher) {
+            var shutdownPrevious = false
             try {
-                rustGeneration += 1
+                rustGeneration.incrementAndGet()
                 rust.shutdown()
+                shutdownPrevious = true
                 accountStorage.prepareNewProfile()
                 AccountImageSession.clear()
                 lastSyncedDeviceLabelsKey = null
                 bindRust(createRustApp())
+                shutdownPrevious = false
                 dispatchToRust(AppAction.PushScreen(Screen.CreateAccount))
                 if (!dispatchToRust(AppAction.CreateAccount(name.trim()))) creatingProfile.set(false)
             } catch (error: Exception) {
+                if (shutdownPrevious) {
+                    runCatching { bindRust(createRustApp()) }
+                        .onFailure { rebindError -> Log.e(TAG, "failed to rebind core after profile error", rebindError) }
+                }
                 creatingProfile.set(false)
                 Log.w(TAG, "failed to prepare new profile", error)
                 publishShellToast("Could not create profile. Try again.")
@@ -315,6 +334,7 @@ class AppManager(
     }
 
     fun restoreSession(nsecOrHex: String) {
+        if (logoutInFlight.get()) return
         val trimmed = nsecOrHex.trim()
         if (trimmed.isEmpty()) {
             return
@@ -323,6 +343,7 @@ class AppManager(
     }
 
     fun startLinkedDevice(ownerInput: String) {
+        if (logoutInFlight.get()) return
         dispatchToRust(AppAction.StartLinkedDevice(ownerInput.trim()))
     }
 
@@ -355,14 +376,14 @@ class AppManager(
     }
 
     fun receiveNotificationChat(chatId: String, owner: String?) {
-        if (automaticRevocationLogoutInFlight) return
+        if (logoutInFlight.get()) return
         pendingChatLink.offerChat(chatId, owner)
-        if (!automaticRevocationLogoutInFlight) pendingChatLink.takeWhenAuthorized(mutableState.value.account?.authorizationState, mutableState.value.account?.publicKeyHex)?.let(::dispatch)
+        if (!logoutInFlight.get()) pendingChatLink.takeWhenAuthorized(mutableState.value.account?.authorizationState, mutableState.value.account?.publicKeyHex)?.let(::dispatch)
     }
 
     fun receiveChatLink(input: String) {
         pendingChatLink.offer(input)
-        if (!automaticRevocationLogoutInFlight) pendingChatLink.takeWhenAuthorized(mutableState.value.account?.authorizationState, mutableState.value.account?.publicKeyHex)?.let(::dispatch)
+        if (!logoutInFlight.get()) pendingChatLink.takeWhenAuthorized(mutableState.value.account?.authorizationState, mutableState.value.account?.publicKeyHex)?.let(::dispatch)
     }
 
     fun setCallMediaReceiver(receiver: (AppUpdate.CallMedia) -> Unit) { callMediaReceiver = receiver }
@@ -380,6 +401,11 @@ class AppManager(
         rust.setBackgroundMode(false)
         selfUpdateManager.startAutomaticChecks()
         dispatchToRust(AppAction.AppForegrounded, showsToastOnFailure = false)
+        if (deferredSecretStoreRestore && !logoutInFlight.get() && mutableState.value.account == null) {
+            applicationScope.launch(ioDispatcher) {
+                restoreSessionFromSecureStore()
+            }
+        }
     }
 
     fun appBackgrounded() {
@@ -409,7 +435,7 @@ class AppManager(
     }
 
     private fun suspendBackgroundNetworkIfIdle() {
-        if (appInForeground || backgroundReceiving) return
+        if (appInForeground || backgroundReceiving || signer.busy.value) return
         // A foreground call service keeps the encrypted transport alive during calls.
         if (mutableState.value.call?.phase in listOf("incoming", "outgoing", "ringing", "connected")) return
         runCatching {
@@ -765,8 +791,9 @@ class AppManager(
         routePendingShareShortcut()
     }
 
+    @Synchronized
     private fun routePendingShareShortcut() {
-        if (automaticRevocationLogoutInFlight || mutableBootstrapState.value !is AccountBootstrapState.LoggedIn) return
+        if (logoutInFlight.get() || mutableBootstrapState.value !is AccountBootstrapState.LoggedIn) return
         val snapshot = mutableState.value
         if (snapshot.account?.authorizationState != DeviceAuthorizationState.AUTHORIZED) return
         val share = mutablePendingShare.value
@@ -963,30 +990,41 @@ class AppManager(
     fun logout() = logout(completionNotice = null)
 
     private fun logout(completionNotice: String?) {
+        if (!logoutInFlight.compareAndSet(false, true)) return
         pendingChatLink.clear()
         pendingShortcutOpen = null
         clearPendingShare()
         signer.cancel()
-        automaticRevocationLogoutInFlight = true
         applicationScope.launch(ioDispatcher) {
-            // Logout is owned by Rust. The shell clears native secrets and then swaps in a fresh core
-            // instead of fabricating a shell-authored logged-out snapshot.
-            val stateBeforeLogout = mutableState.value
-            val persistedBundle = loadPersistedBundle()
-            callPushRuntime.unregisterStoredSubscription(
-                stateBeforeLogout,
-                persistedBundle?.mobilePushAuthNsec,
-            )
-            mobilePushRuntime.unregisterStoredSubscription(
-                stateBeforeLogout,
-                persistedBundle?.mobilePushAuthNsec,
-            )
-            if (!clearNativeSecretsBeforeReset()) {
-                automaticRevocationLogoutInFlight = false
-                return@launch
+            try {
+                // Logout is owned by Rust. The shell clears native secrets and then swaps in a fresh core
+                // instead of fabricating a shell-authored logged-out snapshot.
+                val stateBeforeLogout = mutableState.value
+                val persistedBundle = loadPersistedBundle()
+                val pushAuthNsec = persistedBundle?.mobilePushAuthNsec
+                // Bound remote push unregistration so an offline or revoked device
+                // never blocks local logout/wipe on network timeouts.
+                withTimeoutOrNull(LOGOUT_PUSH_UNREGISTER_TIMEOUT_MS) {
+                    callPushRuntime.unregisterStoredSubscription(stateBeforeLogout, pushAuthNsec)
+                    mobilePushRuntime.unregisterStoredSubscription(stateBeforeLogout, pushAuthNsec)
+                }
+                if (!clearNativeSecretsBeforeReset()) {
+                    return@launch
+                }
+                // Advance generation before dispatching Logout so stale snapshots or
+                // pending credential writes from the dying core cannot race with reset.
+                val previousRust = rust
+                rustGeneration.incrementAndGet()
+                runCatching { previousRust.dispatch(AppAction.Logout) }
+                    .onFailure { error -> logFfiFailure("ffi.dispatch.failed", "Logout", error) }
+                secretPersistenceMutex.withLock {
+                    runCatching { dataStore.edit { it.clear() } }
+                        .onFailure { error -> Log.w(TAG, "failed to clear preferences on logout", error) }
+                }
+                replaceRustCoreAfterReset(completionNotice, previousRust = previousRust)
+            } finally {
+                logoutInFlight.set(false)
             }
-            dispatchToRust(AppAction.Logout)
-            replaceRustCoreAfterReset(completionNotice)
         }
     }
 
@@ -1052,7 +1090,12 @@ class AppManager(
                 persistedBundle?.mobilePushAuthNsec,
             )
             if (clearNativeSecretsBeforeReset(showToast = false)) {
-                replaceRustCoreAfterReset()
+                val previousRust = rust
+                rustGeneration.incrementAndGet()
+                secretPersistenceMutex.withLock {
+                    runCatching { dataStore.edit { it.clear() } }
+                }
+                replaceRustCoreAfterReset(previousRust = previousRust)
             }
         }
     }
@@ -1079,41 +1122,27 @@ class AppManager(
         selfUpdateManager.setAutoCheckEnabled(enabled)
     }
 
-    private fun applyUpdate(update: AppUpdate) {
+    private fun applyUpdate(update: AppUpdate, generation: Long) {
         when (update) {
             is AppUpdate.SignerLoginSignEvent -> signer.signEvent(update)
             is AppUpdate.PersistAccountBundle -> {
                 // Secure persistence is a shell side effect and must be applied even if snapshot revs race.
-                applicationScope.launch(ioDispatcher) {
-                    val bundle = StoredAccountBundle(
-                        ownerNsec = update.ownerNsec,
-                        ownerPubkeyHex = update.ownerPubkeyHex,
-                        deviceNsec = update.deviceNsec,
-                    )
-                    secretPersistenceMutex.withLock {
-                        persistBundle(bundle)
-                        clearPersistedPendingDeviceLink()
-                    }
-                    scheduleMobilePushSyncIfNeeded(
-                        mutableState.value,
-                        bundle.mobilePushAuthNsec,
-                    )
-                }
+                val bundle = StoredAccountBundle(
+                    ownerNsec = update.ownerNsec,
+                    ownerPubkeyHex = update.ownerPubkeyHex,
+                    deviceNsec = update.deviceNsec,
+                )
+                secretPersistenceOps.trySend(SecretPersistenceOp.PersistBundle(generation, bundle))
             }
             is AppUpdate.PersistPendingDeviceLink -> {
-                applicationScope.launch(ioDispatcher) {
-                    secretPersistenceMutex.withLock {
-                        persistPendingDeviceLink(StoredPendingDeviceLink(
-                            deviceNsec = update.deviceNsec,
-                            approvalBootstrapJson = update.approvalBootstrapJson,
-                        ))
-                    }
-                }
+                val link = StoredPendingDeviceLink(
+                    deviceNsec = update.deviceNsec,
+                    approvalBootstrapJson = update.approvalBootstrapJson,
+                )
+                secretPersistenceOps.trySend(SecretPersistenceOp.PersistPendingLink(generation, link))
             }
             AppUpdate.ClearPendingDeviceLink -> {
-                applicationScope.launch(ioDispatcher) {
-                    secretPersistenceMutex.withLock { clearPersistedPendingDeviceLink() }
-                }
+                secretPersistenceOps.trySend(SecretPersistenceOp.ClearPendingLink(generation))
             }
             is AppUpdate.CallMedia -> callMediaReceiver?.invoke(update)
             is AppUpdate.GroupCallMedia -> Unit
@@ -1343,44 +1372,190 @@ class AppManager(
     private fun isFatalJvmError(error: Throwable): Boolean =
         error is VirtualMachineError || error is ThreadDeath
 
+    private sealed interface SecretPersistenceOp {
+        val generation: Long
+
+        data class PersistBundle(
+            override val generation: Long,
+            val bundle: StoredAccountBundle,
+        ) : SecretPersistenceOp
+
+        data class PersistPendingLink(
+            override val generation: Long,
+            val link: StoredPendingDeviceLink,
+        ) : SecretPersistenceOp
+
+        data class ClearPendingLink(
+            override val generation: Long,
+        ) : SecretPersistenceOp
+    }
+
+    private sealed interface SecretLoadResult<out T> {
+        data class Found<T>(val value: T) : SecretLoadResult<T>
+        data object Missing : SecretLoadResult<Nothing>
+        data class Unavailable(val error: Throwable) : SecretLoadResult<Nothing>
+    }
+
+    private suspend fun processSecretPersistenceOp(op: SecretPersistenceOp) {
+        var persistedBundle: StoredAccountBundle? = null
+        var persistFailed = false
+        secretPersistenceMutex.withLock {
+            if (op.generation != rustGeneration.get() || logoutInFlight.get()) {
+                return
+            }
+            when (op) {
+                is SecretPersistenceOp.PersistBundle -> {
+                    runCatching { persistBundle(op.bundle) }
+                        .onSuccess { persistedBundle = op.bundle }
+                        .onFailure { error ->
+                            persistFailed = true
+                            Log.w(TAG, "failed to persist account bundle", error)
+                        }
+                }
+                is SecretPersistenceOp.PersistPendingLink -> {
+                    runCatching { persistPendingDeviceLink(op.link) }
+                        .onFailure { error ->
+                            Log.w(TAG, "failed to persist pending device link", error)
+                        }
+                }
+                is SecretPersistenceOp.ClearPendingLink -> {
+                    runCatching { clearPersistedPendingDeviceLink() }
+                        .onFailure { error ->
+                            Log.w(TAG, "failed to clear pending device link", error)
+                        }
+                }
+            }
+        }
+        if (persistFailed) {
+            publishShellToast("Could not save sign-in credentials on this device.")
+        } else if (persistedBundle != null) {
+            scheduleMobilePushSyncIfNeeded(
+                mutableState.value,
+                persistedBundle?.mobilePushAuthNsec,
+            )
+        }
+    }
+
+    private fun isTransientSecretStoreError(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 5) {
+            if (current is IOException || current is KeyStoreException || current is ProviderException) {
+                return true
+            }
+            current = current.cause
+            depth += 1
+        }
+        return false
+    }
+
     private suspend fun restoreSessionFromSecureStore() {
         // Native restore only rehydrates secure inputs. Rust rebuilds the authoritative app state.
         IrisDebugLog.d(TAG, "restoreSessionFromSecureStore start")
-        val pendingLink = loadPersistedPendingDeviceLink()
-        if (pendingLink != null) {
-            persistedRestoreInFlight = true
-            restoreCheckComplete = true
-            val dispatched =
-                dispatchToRust(
-                    AppAction.RestorePendingDeviceLink(
-                        deviceNsec = pendingLink.deviceNsec,
-                        approvalBootstrapJson = pendingLink.approvalBootstrapJson,
-                    ),
-                    showsToastOnFailure = false,
-                )
-            if (!dispatched) {
-                persistedRestoreInFlight = false
-                publishBootstrapNeedsLogin()
-            }
-            return
-        }
-        val encrypted = loadPersistedSecret()
-        if (encrypted == null) {
-            IrisDebugLog.d(TAG, "restoreSessionFromSecureStore no persisted secret")
+        val initial = mutableState.value
+        if (initial.account == null && !initial.toast.isNullOrEmpty()) {
+            deferredSecretStoreRestore = false
+            persistedRestoreInFlight = false
             restoreCheckComplete = true
             publishBootstrapNeedsLogin()
             return
         }
+        val pendingLinkResult = loadPersistedPendingDeviceLinkResult()
+        val secretResult = loadPersistedSecretResult()
 
-        val decrypted = runCatching { secureSecretStore.decrypt(encrypted).decodeToString() }.getOrNull()
+        when (pendingLinkResult) {
+            is SecretLoadResult.Unavailable -> {
+                IrisDebugLog.d(TAG, "restoreSessionFromSecureStore pending link temporarily unavailable", pendingLinkResult.error)
+                deferredSecretStoreRestore = true
+                persistedRestoreInFlight = false
+                mutableBootstrapState.value = AccountBootstrapState.Loading
+                return
+            }
+            is SecretLoadResult.Found -> {
+                val pendingLink = pendingLinkResult.value
+                val matchingSavedBundle =
+                    if (secretResult is SecretLoadResult.Found) {
+                        runCatching {
+                            StoredAccountBundle.fromJson(
+                                secureSecretStore.decrypt(secretResult.value).decodeToString(),
+                            )
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                if (matchingSavedBundle != null && matchingSavedBundle.deviceNsec == pendingLink.deviceNsec) {
+                    // This pending link already completed and persisted its bundle before a
+                    // crash prevented clearing the pending entry; restore the bundle directly.
+                    secretPersistenceMutex.withLock {
+                        runCatching { clearPersistedPendingDeviceLink() }
+                    }
+                } else {
+                    deferredSecretStoreRestore = false
+                    persistedRestoreInFlight = true
+                    restoreCheckComplete = true
+                    val dispatched =
+                        dispatchToRust(
+                            AppAction.RestorePendingDeviceLink(
+                                deviceNsec = pendingLink.deviceNsec,
+                                approvalBootstrapJson = pendingLink.approvalBootstrapJson,
+                            ),
+                            showsToastOnFailure = false,
+                        )
+                    if (!dispatched) {
+                        persistedRestoreInFlight = false
+                        publishBootstrapNeedsLogin()
+                    }
+                    return
+                }
+            }
+            SecretLoadResult.Missing -> Unit
+        }
+
+        val encrypted =
+            when (secretResult) {
+                is SecretLoadResult.Unavailable -> {
+                    IrisDebugLog.d(TAG, "restoreSessionFromSecureStore secret store temporarily unavailable", secretResult.error)
+                    deferredSecretStoreRestore = true
+                    persistedRestoreInFlight = false
+                    mutableBootstrapState.value = AccountBootstrapState.Loading
+                    return
+                }
+                SecretLoadResult.Missing -> {
+                    IrisDebugLog.d(TAG, "restoreSessionFromSecureStore no persisted secret")
+                    deferredSecretStoreRestore = false
+                    restoreCheckComplete = true
+                    publishBootstrapNeedsLogin()
+                    return
+                }
+                is SecretLoadResult.Found -> secretResult.value
+            }
+
+        val decrypted =
+            try {
+                secureSecretStore.decrypt(encrypted).decodeToString()
+            } catch (error: Throwable) {
+                if (isFatalJvmError(error)) {
+                    throw error
+                }
+                if (isTransientSecretStoreError(error)) {
+                    IrisDebugLog.d(TAG, "restoreSessionFromSecureStore transient decrypt error", error)
+                    deferredSecretStoreRestore = true
+                    persistedRestoreInFlight = false
+                    mutableBootstrapState.value = AccountBootstrapState.Loading
+                    return
+                }
+                IrisDebugLog.d(TAG, "restoreSessionFromSecureStore permanent decrypt failure", error)
+                null
+            }
         if (decrypted.isNullOrBlank()) {
             IrisDebugLog.d(TAG, "restoreSessionFromSecureStore decrypt failed or blank")
-            clearPersistedSecret()
+            deferredSecretStoreRestore = false
             restoreCheckComplete = true
             publishBootstrapNeedsLogin()
             return
         }
 
+        deferredSecretStoreRestore = false
         val bundle = StoredAccountBundle.fromJson(decrypted)
         persistedRestoreInFlight = true
         restoreCheckComplete = true
@@ -1413,9 +1588,8 @@ class AppManager(
 
     private fun bindRust(client: RustAppClient): AppState {
         rust = client
-        rustGeneration += 1
+        val generation = rustGeneration.incrementAndGet()
         client.setBackgroundMode(!appInForeground)
-        val generation = rustGeneration
         val initial = client.state()
         lastRevApplied = initial.rev
         runCatching {
@@ -1495,6 +1669,8 @@ class AppManager(
         dataStore.edit { preferences ->
             preferences[SECRET_CIPHERTEXT] = encrypted.cipherText.toBase64()
             preferences[SECRET_IV] = encrypted.iv.toBase64()
+            preferences.remove(PENDING_LINK_CIPHERTEXT)
+            preferences.remove(PENDING_LINK_IV)
         }
         cachedAccountBundle = bundle
     }
@@ -1507,20 +1683,32 @@ class AppManager(
         }
     }
 
-    private suspend fun loadPersistedPendingDeviceLink(): StoredPendingDeviceLink? {
+    private suspend fun loadPersistedPendingDeviceLinkResult(): SecretLoadResult<StoredPendingDeviceLink> {
         val preferences =
-            dataStore.data
-                .catch { throwable ->
-                    if (throwable is IOException) emit(emptyPreferences()) else throw throwable
-                }.first()
-        val cipherText = preferences[PENDING_LINK_CIPHERTEXT] ?: return null
-        val iv = preferences[PENDING_LINK_IV] ?: return null
-        val decrypted = runCatching {
-            secureSecretStore.decrypt(
-                EncryptedSecret(cipherText.fromBase64(), iv.fromBase64()),
-            ).decodeToString()
-        }.getOrNull() ?: return null
-        return StoredPendingDeviceLink.fromJson(decrypted)
+            try {
+                dataStore.data.first()
+            } catch (error: IOException) {
+                return SecretLoadResult.Unavailable(error)
+            }
+        val cipherText = preferences[PENDING_LINK_CIPHERTEXT] ?: return SecretLoadResult.Missing
+        val iv = preferences[PENDING_LINK_IV] ?: return SecretLoadResult.Missing
+        val encrypted =
+            runCatching { EncryptedSecret(cipherText.fromBase64(), iv.fromBase64()) }
+                .getOrNull() ?: return SecretLoadResult.Missing
+        val decrypted =
+            try {
+                secureSecretStore.decrypt(encrypted).decodeToString()
+            } catch (error: Throwable) {
+                if (isFatalJvmError(error)) {
+                    throw error
+                }
+                if (isTransientSecretStoreError(error)) {
+                    return SecretLoadResult.Unavailable(error)
+                }
+                return SecretLoadResult.Missing
+            }
+        val link = StoredPendingDeviceLink.fromJson(decrypted) ?: return SecretLoadResult.Missing
+        return SecretLoadResult.Found(link)
     }
 
     private suspend fun clearPersistedPendingDeviceLink() {
@@ -1531,30 +1719,38 @@ class AppManager(
     }
 
     private suspend fun loadPersistedBundle(): StoredAccountBundle? {
-        val encrypted = loadPersistedSecret() ?: return null
+        val encrypted =
+            when (val result = loadPersistedSecretResult()) {
+                is SecretLoadResult.Found -> result.value
+                SecretLoadResult.Missing, is SecretLoadResult.Unavailable -> return null
+            }
         val decrypted = runCatching { secureSecretStore.decrypt(encrypted).decodeToString() }.getOrNull()
             ?: return null
         return StoredAccountBundle.fromJson(decrypted)
     }
 
-    private suspend fun loadPersistedSecret(): EncryptedSecret? {
+    private suspend fun loadPersistedSecretResult(): SecretLoadResult<EncryptedSecret> {
         val preferences =
-            dataStore.data
-                .catch { throwable ->
-                    if (throwable is IOException) {
-                        emit(emptyPreferences())
-                    } else {
-                        throw throwable
-                    }
-                }.first()
+            try {
+                dataStore.data.first()
+            } catch (error: IOException) {
+                return SecretLoadResult.Unavailable(error)
+            }
 
-        val cipherText = preferences[SECRET_CIPHERTEXT] ?: return null
-        val iv = preferences[SECRET_IV] ?: return null
-        return EncryptedSecret(
-            cipherText = cipherText.fromBase64(),
-            iv = iv.fromBase64(),
-        )
+        val cipherText = preferences[SECRET_CIPHERTEXT] ?: return SecretLoadResult.Missing
+        val iv = preferences[SECRET_IV] ?: return SecretLoadResult.Missing
+        val decoded =
+            runCatching {
+                EncryptedSecret(
+                    cipherText = cipherText.fromBase64(),
+                    iv = iv.fromBase64(),
+                )
+            }.getOrNull() ?: return SecretLoadResult.Missing
+        return SecretLoadResult.Found(decoded)
     }
+
+    private suspend fun loadPersistedSecret(): EncryptedSecret? =
+        (loadPersistedSecretResult() as? SecretLoadResult.Found)?.value
 
     private suspend fun clearPersistedSecret() {
         dataStore.edit { preferences ->
@@ -1649,16 +1845,20 @@ class AppManager(
         scheduleMobilePushSyncIfNeeded(mutableState.value, cachedAccountBundle?.mobilePushAuthNsec)
     }
 
-    private fun replaceRustCoreAfterReset(completionNotice: String? = null) {
+    private fun replaceRustCoreAfterReset(
+        completionNotice: String? = null,
+        previousRust: RustAppClient = rust,
+    ) {
         pendingChatLink.clear()
         signer.cancel()
-        val previous = rust
-        previous.shutdown()
+        previousRust.shutdown()
         clearDeliveredNotifications(appContext)
         AccountImageSession.clear()
         wipeAppStorage(appContext)
         pendingNavigationOverride = null
         lastSyncedDeviceLabelsKey = null
+        deferredSecretStoreRestore = false
+        persistedRestoreInFlight = false
         val initial = bindRust(createRustApp())
         restoreCheckComplete = true
         publishState(
@@ -1668,7 +1868,6 @@ class AppManager(
                 initial
             },
         )
-        automaticRevocationLogoutInFlight = false
     }
 
     private fun downloadedAttachmentDirectory(): File =
@@ -1791,14 +1990,13 @@ class AppManager(
         }
         if (
             snapshot.account?.authorizationState == DeviceAuthorizationState.REVOKED &&
-            !automaticRevocationLogoutInFlight
+            !logoutInFlight.get()
         ) {
-            automaticRevocationLogoutInFlight = true
             logout(completionNotice = "This device was removed. You’ve been logged out.")
             return
         }
         syncCurrentDeviceLabelsIfNeeded(snapshot)
-        if (!automaticRevocationLogoutInFlight) pendingChatLink.takeWhenAuthorized(snapshot.account?.authorizationState, snapshot.account?.publicKeyHex)?.let(::dispatch)
+        if (!logoutInFlight.get()) pendingChatLink.takeWhenAuthorized(snapshot.account?.authorizationState, snapshot.account?.publicKeyHex)?.let(::dispatch)
         if (!restoreCheckComplete) {
             mutableBootstrapState.value = AccountBootstrapState.Loading
             return
@@ -1900,6 +2098,7 @@ class AppManager(
         const val NAVIGATION_OVERRIDE_TTL_MS = 10_000L
         const val MOBILE_PUSH_INITIAL_RETRY_DELAY_MS = 5_000L
         const val MOBILE_PUSH_MAX_RETRY_DELAY_MS = 60_000L
+        const val LOGOUT_PUSH_UNREGISTER_TIMEOUT_MS = 3_000L
         const val CHAT_PAGE_SIZE = 80u
         const val CHAT_AROUND_BEFORE_LIMIT = 40u
         const val CHAT_AROUND_AFTER_LIMIT = 40u
@@ -1945,11 +2144,11 @@ class AppManager(
         private val generation: Long,
     ) : AppReconciler {
         override fun reconcile(update: AppUpdate) {
-            if (generation != rustGeneration) {
+            if (generation != rustGeneration.get()) {
                 return
             }
             try {
-                applyUpdate(update)
+                applyUpdate(update, generation)
             } catch (error: Throwable) {
                 if (isFatalJvmError(error)) {
                     throw error

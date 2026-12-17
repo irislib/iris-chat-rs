@@ -60,6 +60,7 @@ final class IrisPushAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
         MobilePushTokenCenter.shared.setApnsToken(deviceToken.map { String(format: "%02x", $0) }.joined())
+        manager.apnsTokenUpdated()
     }
 
     func application(
@@ -163,7 +164,8 @@ final class MobilePushTokenCenter {
 final class MobilePushRuntime {
     private let userDefaults: UserDefaults
     private let urlSession: URLSession
-    private var lastSyncSignature: String?
+    private var confirmedSyncSignature: String?
+    private var inFlightSyncSignature: String?
     private var currentSyncTask: Task<Void, Never>?
 
     init(userDefaults: UserDefaults = .standard, urlSession: URLSession = .shared) {
@@ -201,13 +203,14 @@ final class MobilePushRuntime {
             serverOverride ?? "",
         ].joined(separator: "|")
 
-        guard signature != lastSyncSignature else {
+        guard signature != confirmedSyncSignature, signature != inFlightSyncSignature else {
             return
         }
-        lastSyncSignature = signature
+        inFlightSyncSignature = signature
         currentSyncTask?.cancel()
         currentSyncTask = Task { [weak self] in
-            await self?.sync(
+            guard let self else { return }
+            let succeeded = await self.sync(
                 enabled: enabled,
                 ownerNsec: ownerSecret,
                 messageAuthorPubkeys: authors,
@@ -216,6 +219,14 @@ final class MobilePushRuntime {
                 inviteResponsePubkeys: inviteResponses,
                 serverOverride: serverOverride
             )
+            await MainActor.run {
+                if self.inFlightSyncSignature == signature {
+                    self.inFlightSyncSignature = nil
+                    if succeeded && !Task.isCancelled {
+                        self.confirmedSyncSignature = signature
+                    }
+                }
+            }
         }
 #endif
     }
@@ -226,10 +237,11 @@ final class MobilePushRuntime {
         let userServerOverride = state.preferences.mobilePushServerUrl.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let serverOverride = userServerOverride ?? mobilePushBuildServerOverride
         let ownerSecret = ownerNsec?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        lastSyncSignature = nil
+        confirmedSyncSignature = nil
+        inFlightSyncSignature = nil
         currentSyncTask?.cancel()
         currentSyncTask = Task { [weak self] in
-            await self?.disableStoredSubscription(
+            _ = await self?.disableStoredSubscription(
                 ownerNsec: ownerSecret,
                 storageKey: storageKey,
                 serverOverride: serverOverride
@@ -245,17 +257,16 @@ final class MobilePushRuntime {
         backgroundMessageAuthorPubkeys: [String],
         inviteResponsePubkeys: [String],
         serverOverride: String?
-    ) async {
+    ) async -> Bool {
         let storageKey = mobilePushSubscriptionIdKey(platformKey: "ios")
         guard enabled,
               let ownerNsec,
               !messageAuthorPubkeys.isEmpty || !inviteResponsePubkeys.isEmpty || !delayedMessageAuthors.isEmpty else {
-            await disableStoredSubscription(ownerNsec: ownerNsec, storageKey: storageKey, serverOverride: serverOverride)
-            return
+            return await disableStoredSubscription(ownerNsec: ownerNsec, storageKey: storageKey, serverOverride: serverOverride)
         }
 
         guard let token = await requestApnsToken() else {
-            return
+            return false
         }
 
         let storedId = userDefaults.string(forKey: storageKey)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -272,15 +283,15 @@ final class MobilePushRuntime {
                pushToken: token,
                messageAuthorPubkeys: messageAuthorPubkeys,
                delayedMessageAuthors: delayedMessageAuthors,
-            backgroundMessageAuthorPubkeys: backgroundMessageAuthorPubkeys,
+               backgroundMessageAuthorPubkeys: backgroundMessageAuthorPubkeys,
                inviteResponsePubkeys: inviteResponsePubkeys,
                storageKey: storageKey,
                serverOverride: serverOverride
            ) {
-            return
+            return true
         }
 
-        await createSubscription(
+        return await createSubscription(
             ownerNsec: ownerNsec,
             pushToken: token,
             messageAuthorPubkeys: messageAuthorPubkeys,
@@ -409,7 +420,7 @@ final class MobilePushRuntime {
         inviteResponsePubkeys: [String],
         storageKey: String,
         serverOverride: String?
-    ) async {
+    ) async -> Bool {
         guard let request = buildMobilePushCreateSubscriptionRequest(
             ownerNsec: ownerNsec,
             platformKey: "ios",
@@ -422,7 +433,7 @@ final class MobilePushRuntime {
             serverUrlOverride: serverOverride,
             delayedMessageAuthors: delayedMessageAuthors
         ) else {
-            return
+            return false
         }
         let response = await perform(request)
         guard response.isSuccess,
@@ -430,14 +441,15 @@ final class MobilePushRuntime {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = object["id"] as? String,
               !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
+            return false
         }
         userDefaults.set(id, forKey: storageKey)
+        return true
     }
 
-    private func disableStoredSubscription(ownerNsec: String?, storageKey: String, serverOverride: String?) async {
+    private func disableStoredSubscription(ownerNsec: String?, storageKey: String, serverOverride: String?) async -> Bool {
         guard let storedId = userDefaults.string(forKey: storageKey)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
-            return
+            return true
         }
         guard let ownerNsec,
               let request = buildMobilePushDeleteSubscriptionRequest(
@@ -448,12 +460,14 @@ final class MobilePushRuntime {
                   serverUrlOverride: serverOverride
               ) else {
             userDefaults.removeObject(forKey: storageKey)
-            return
+            return true
         }
         let response = await perform(request)
         if response.isSuccess || response.statusCode == 404 {
             userDefaults.removeObject(forKey: storageKey)
+            return true
         }
+        return false
     }
 
     private func supportsTimedFilters(_ subscriptionUrl: String) async -> Bool {

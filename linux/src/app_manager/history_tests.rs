@@ -53,8 +53,8 @@ pub fn verify_ui(manager: Rc<AppManager>) {
         chat_id: own.clone(),
     });
     // FIFO test barrier: process the reopen before checking its bounded shell window.
-    let _ = manager.ffi.export_support_bundle_json();
-    let reopened = manager.ffi.state();
+    let _ = manager.ffi().export_support_bundle_json();
+    let reopened = manager.ffi().state();
     assert_eq!(reopened.current_chat.as_ref().unwrap().messages.len(), 240);
     wait(&|| {
         manager
@@ -222,7 +222,7 @@ pub fn verify_ui(manager: Rc<AppManager>) {
         .borrow_mut()
         .update_scope(&changed_account);
     assert_ne!(manager.history_paging.borrow().generation, generation);
-    manager.ffi.shutdown();
+    manager.ffi().shutdown();
     println!("PASS: GTK actual 240-message SQLite paging, authoritative deletes, overlap edits/expiry, stable ties and route/account cancellation");
 }
 

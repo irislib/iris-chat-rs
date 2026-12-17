@@ -13,6 +13,26 @@ use gtk::glib;
 
 const APP_ID: &str = "to.iris.chat";
 
+fn application_id() -> String {
+    let Some(run_id) = std::env::var("IRIS_UI_TEST_RUN_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    else {
+        return APP_ID.to_string();
+    };
+    let suffix: String = run_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(40)
+        .collect();
+    if suffix.is_empty() {
+        APP_ID.to_string()
+    } else {
+        format!("{APP_ID}.test_{suffix}")
+    }
+}
+
 fn main() -> glib::ExitCode {
     bootstrap_session_bus();
     // GApplication rejects options it does not know, so take ours out first.
@@ -20,7 +40,8 @@ fn main() -> glib::ExitCode {
         std::env::args().partition(|arg| arg == platform::startup::BACKGROUND_ARG);
     let start_in_background = !background_args.is_empty();
 
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app_id = application_id();
+    let app = adw::Application::builder().application_id(&app_id).build();
 
     app.connect_startup(|_| {
         style::install_css();

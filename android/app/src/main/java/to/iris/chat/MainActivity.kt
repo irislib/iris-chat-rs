@@ -26,6 +26,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -44,6 +45,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var container: AppContainer
     private var returnAfterCallId: String? = null
     private var returningFromBackground = true
+    private var shareImportJob: Job? = null
     private var pendingPermissionRequest: RuntimePermissionRequest? = null
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
@@ -159,10 +161,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStart() {
+        // Foreground the Rust core before super.onStart() dispatches pending
+        // ActivityResult callbacks (e.g., NIP-55 signer approvals returning from Amber).
+        if (::container.isInitialized) {
+            container.nearbyIrisService.refreshPermissionState()
+            container.appManager.appForegrounded()
+        }
         super.onStart()
         IrisDebugLog.d(TAG, "onStart")
-        container.nearbyIrisService.refreshPermissionState()
-        container.appManager.appForegrounded()
         restoreNearbyVisibilityPreference()
     }
 
@@ -189,7 +195,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent?) {
-        if (intent?.action in setOf("to.iris.chat.SHOW_CALL", "to.iris.chat.ANSWER_CALL")) {
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return
+        }
+        if (intent.action in setOf("to.iris.chat.SHOW_CALL", "to.iris.chat.ANSWER_CALL")) {
             // A stopped activity can receive onNewIntent after onStart has
             // already marked the app foregrounded, but always before onResume.
             if (returningFromBackground) {
@@ -226,21 +235,26 @@ class MainActivity : ComponentActivity() {
             intent.data = null
             return
         }
-        if (intent?.action == ACTION_OPEN_CHAT_LIST) {
+        if (intent.action == ACTION_OPEN_CHAT_LIST) {
+            intent.action = null
+            intent.data = null
             container.appManager.dispatch(AppAction.UpdateScreenStack(emptyList()))
             return
         }
-        if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE) {
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             handleShareIntent(intent)
             return
         }
-        if (intent?.action == DirectShareShortcuts.ACTION_OPEN_CHAT) {
+        if (intent.action == DirectShareShortcuts.ACTION_OPEN_CHAT) {
             intent.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)?.let(container.appManager::receiveShareShortcut)
             intent.action = null
             return
         }
-        if (intent?.action == Intent.ACTION_VIEW) {
-            handleChatLink(intent.data)
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            intent.action = null
+            intent.data = null
+            handleChatLink(data)
         }
     }
 
@@ -251,7 +265,8 @@ class MainActivity : ComponentActivity() {
         if (text.isBlank() && streamUris.isEmpty()) {
             return
         }
-        lifecycleScope.launch {
+        shareImportJob?.cancel()
+        shareImportJob = lifecycleScope.launch {
             val attachments =
                 withContext(Dispatchers.IO) {
                     streamUris.mapNotNull { uri ->

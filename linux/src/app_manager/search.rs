@@ -48,6 +48,12 @@ impl Search {
         // result after logout, even if the same account/query is opened again.
     }
 
+    pub(super) fn reset_for_logout(&mut self) {
+        self.clear();
+        self.in_flight = None;
+        self.worker = None;
+    }
+
     fn request(&mut self, request: Request) -> Option<SearchResultSnapshot> {
         let cached = self
             .cache
@@ -185,7 +191,7 @@ impl AppManager {
         if self.search.borrow().worker.is_some() {
             return;
         }
-        let ffi = self.ffi.clone();
+        let ffi = self.ffi();
         let (worker, responses) = Worker::start(move |request| {
             ffi.search(
                 request.key.query.clone(),

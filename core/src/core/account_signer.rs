@@ -14,6 +14,7 @@ pub(super) struct PendingSignerLogin {
     unsigned_event: Option<UnsignedEvent>,
     link_info: Option<super::device_link_signer::DeviceLinkInfo>,
     pub(super) publishing: bool,
+    pub(super) deferred: Vec<InternalEvent>,
     deadline: Instant,
 }
 
@@ -48,6 +49,7 @@ impl AppCore {
             unsigned_event: None,
             link_info: None,
             publishing: false,
+            deferred: Vec::new(),
             deadline: Instant::now() + SIGNER_LOGIN_TIMEOUT,
         });
         self.state.busy.restoring_session = true;

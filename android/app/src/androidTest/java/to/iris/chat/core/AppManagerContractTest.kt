@@ -31,6 +31,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -862,6 +863,50 @@ class AppManagerContractTest {
         appManager.createAccount("Too soon")
         assertEquals(1, rustFactory.instances.size)
         assertFalse(rust.dispatchedActions.any { it is AppAction.CreateAccount })
+    }
+
+    @Test
+    fun transient_keystore_error_preserves_secret_and_retries_on_foreground() {
+        persistStoredSecret(StoredAccountBundle("nsec1owner", "owner-hex", "nsec1device").toJson())
+        secureSecretStore.decryptError = java.security.KeyStoreException("Keystore daemon temporarily unavailable")
+        val appManager = createManager()
+        val rust = rustFactory.instances.single()
+
+        Thread.sleep(150)
+        assertTrue(appManager.bootstrapState.value is AccountBootstrapState.Loading)
+        assertFalse(rust.dispatchedActions.any { it is AppAction.RestoreAccountBundle })
+
+        secureSecretStore.decryptError = null
+        assertNotNull("transient Keystore failure must not delete persisted credentials", loadPersistedBundle())
+
+        appManager.appForegrounded()
+        waitFor("deferred restore dispatched on foreground") {
+            rust.dispatchedActions.any { it is AppAction.RestoreAccountBundle }
+        }
+        rust.emit(AppUpdate.FullState(makeLoggedInState(rev = 1u)))
+        waitFor("logged in after transient keystore recovery") {
+            appManager.bootstrapState.value is AccountBootstrapState.LoggedIn
+        }
+    }
+
+    @Test
+    fun same_device_stale_pending_link_prefers_completed_account_bundle() {
+        persistStoredSecret(
+            StoredAccountBundle(null, "owner-hex", "same-device-nsec").toJson(),
+        )
+        persistPendingDeviceLink(
+            StoredPendingDeviceLink(
+                deviceNsec = "same-device-nsec",
+                approvalBootstrapJson = "{\"request\":true}",
+            ),
+        )
+        createManager()
+        val rust = rustFactory.instances.single()
+        waitFor("completed bundle restored instead of stale pending link") {
+            rust.dispatchedActions.any { it is AppAction.RestoreAccountBundle }
+        }
+        assertFalse(rust.dispatchedActions.any { it is AppAction.RestorePendingDeviceLink })
+        assertNull(loadPersistedPendingDeviceLink())
     }
 
     private fun createManager(): AppManager {

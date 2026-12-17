@@ -131,14 +131,14 @@ pub(super) fn truncate_debug_detail(detail: &str) -> String {
 }
 
 pub(super) fn xdg_data_home() -> PathBuf {
-    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(p) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
     home_dir().join(".local/share")
 }
 
 pub(super) fn xdg_config_home() -> PathBuf {
-    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
     home_dir().join(".config")
@@ -146,6 +146,7 @@ pub(super) fn xdg_config_home() -> PathBuf {
 
 pub(super) fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }

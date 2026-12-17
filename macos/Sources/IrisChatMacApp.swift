@@ -23,6 +23,7 @@ struct IrisChatMacApp: App {
                     manager.updates.runStartupCheckIfNeeded()
                 }
                 .onOpenURL { url in
+                    appDelegate.handleExternalOpen()
                     if !manager.handleShareURL(url) {
                         manager.handleChatLink(url)
                     }
@@ -31,6 +32,7 @@ struct IrisChatMacApp: App {
                     guard let url = activity.webpageURL else {
                         return
                     }
+                    appDelegate.handleExternalOpen()
                     manager.handleChatLink(url)
                 }
                 .irisOnChange(of: scenePhase) { phase in

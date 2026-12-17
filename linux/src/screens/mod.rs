@@ -166,7 +166,7 @@ pub(crate) fn confirm_delete_app_data(parent: Option<&gtk::Window>, manager: &Rc
         let manager = manager.clone();
         let dialog = dialog.clone();
         delete.connect_clicked(move |_| {
-            manager.dispatch(AppAction::Logout);
+            manager.logout();
             dialog.close();
         });
     }

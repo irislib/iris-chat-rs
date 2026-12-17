@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,11 +20,38 @@ pub struct StoredPendingDeviceLink {
     pub approval_bootstrap_json: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum SecretLoadResult<T> {
+    Found(T),
+    Missing,
+    Unavailable(String),
+}
+
 pub trait SecretStore: Send + Sync {
     fn load(&self) -> Option<StoredAccountBundle>;
+    fn load_result(&self) -> SecretLoadResult<StoredAccountBundle> {
+        match self.load() {
+            Some(bundle) => SecretLoadResult::Found(bundle),
+            None => SecretLoadResult::Missing,
+        }
+    }
     fn save(&self, bundle: &StoredAccountBundle);
+    fn save_result(&self, bundle: &StoredAccountBundle) -> Result<(), String> {
+        self.save(bundle);
+        Ok(())
+    }
     fn load_pending_device_link(&self) -> Option<StoredPendingDeviceLink>;
+    fn load_pending_device_link_result(&self) -> SecretLoadResult<StoredPendingDeviceLink> {
+        match self.load_pending_device_link() {
+            Some(link) => SecretLoadResult::Found(link),
+            None => SecretLoadResult::Missing,
+        }
+    }
     fn save_pending_device_link(&self, link: &StoredPendingDeviceLink);
+    fn save_pending_device_link_result(&self, link: &StoredPendingDeviceLink) -> Result<(), String> {
+        self.save_pending_device_link(link);
+        Ok(())
+    }
     fn clear_pending_device_link(&self) -> bool;
     fn clear(&self) -> bool;
 }
@@ -37,7 +64,7 @@ pub struct FileSecretStore {
 
 impl FileSecretStore {
     pub fn new(secrets_dir: &Path) -> Self {
-        let _ = fs::create_dir_all(secrets_dir);
+        let _ = ensure_secret_parent_dir(secrets_dir);
         Self {
             path: secrets_dir.join("account.json"),
             pending_link_path: secrets_dir.join("pending-device-link.json"),
@@ -47,21 +74,45 @@ impl FileSecretStore {
 
 impl SecretStore for FileSecretStore {
     fn load(&self) -> Option<StoredAccountBundle> {
-        let bytes = fs::read(&self.path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        match self.load_result() {
+            SecretLoadResult::Found(bundle) => Some(bundle),
+            SecretLoadResult::Missing | SecretLoadResult::Unavailable(_) => None,
+        }
+    }
+
+    fn load_result(&self) -> SecretLoadResult<StoredAccountBundle> {
+        read_secret(&self.path)
     }
 
     fn save(&self, bundle: &StoredAccountBundle) {
-        write_secret(&self.path, bundle);
+        if let Err(error) = write_secret(&self.path, bundle) {
+            eprintln!("Iris Chat file secret save failed: {error}");
+        }
+    }
+
+    fn save_result(&self, bundle: &StoredAccountBundle) -> Result<(), String> {
+        write_secret(&self.path, bundle)
     }
 
     fn load_pending_device_link(&self) -> Option<StoredPendingDeviceLink> {
-        let bytes = fs::read(&self.pending_link_path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        match self.load_pending_device_link_result() {
+            SecretLoadResult::Found(link) => Some(link),
+            SecretLoadResult::Missing | SecretLoadResult::Unavailable(_) => None,
+        }
+    }
+
+    fn load_pending_device_link_result(&self) -> SecretLoadResult<StoredPendingDeviceLink> {
+        read_secret(&self.pending_link_path)
     }
 
     fn save_pending_device_link(&self, link: &StoredPendingDeviceLink) {
-        write_secret(&self.pending_link_path, link);
+        if let Err(error) = write_secret(&self.pending_link_path, link) {
+            eprintln!("Iris Chat pending link secret save failed: {error}");
+        }
+    }
+
+    fn save_pending_device_link_result(&self, link: &StoredPendingDeviceLink) -> Result<(), String> {
+        write_secret(&self.pending_link_path, link)
     }
 
     fn clear_pending_device_link(&self) -> bool {
@@ -69,30 +120,58 @@ impl SecretStore for FileSecretStore {
     }
 
     fn clear(&self) -> bool {
-        remove_secret(&self.path) && self.clear_pending_device_link()
+        let account_cleared = remove_secret(&self.path);
+        let pending_cleared = self.clear_pending_device_link();
+        account_cleared && pending_cleared
     }
 }
 
-fn write_secret<T: Serialize>(path: &Path, value: &T) {
-    let json = match serde_json::to_vec(value) {
-        Ok(v) => v,
-        Err(_) => return,
+fn read_secret<T: for<'de> Deserialize<'de>>(path: &Path) -> SecretLoadResult<T> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SecretLoadResult::Missing;
+        }
+        Err(error) => {
+            return SecretLoadResult::Unavailable(error.to_string());
+        }
     };
-    let Some((tmp, mut file)) = create_secret_temp_file(path) else {
-        return;
-    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => SecretLoadResult::Found(value),
+        Err(_) => SecretLoadResult::Missing,
+    }
+}
+
+fn ensure_secret_parent_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn write_secret<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_secret_parent_dir(parent)?;
+    }
+    let json = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let (tmp, mut file) = create_secret_temp_file(path)?;
     let written = file.write_all(&json).and_then(|()| file.sync_all());
     drop(file);
-    if written.is_err() || fs::rename(&tmp, path).is_err() {
+    if let Err(error) = written {
         let _ = fs::remove_file(&tmp);
+        return Err(error.to_string());
     }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
-fn create_secret_temp_file(path: &Path) -> Option<(PathBuf, fs::File)> {
+fn create_secret_temp_file(path: &Path) -> Result<(PathBuf, fs::File), String> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .ok()?
+        .map_err(|error| error.to_string())?
         .as_nanos();
     for _ in 0..8 {
         let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -108,12 +187,12 @@ fn create_secret_temp_file(path: &Path) -> Option<(PathBuf, fs::File)> {
             .mode(0o600)
             .open(&tmp)
         {
-            Ok(file) => return Some((tmp, file)),
+            Ok(file) => return Ok((tmp, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
+            Err(error) => return Err(error.to_string()),
         }
     }
-    None
+    Err("could not allocate temporary secret file".to_string())
 }
 
 fn remove_secret(path: &Path) -> bool {
@@ -200,6 +279,46 @@ mod tests {
             0o600
         );
         assert!(store.load_pending_device_link().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn secret_save_recreates_missing_parent_directory() {
+        let dir = temp_dir();
+        let store = FileSecretStore::new(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+
+        store
+            .save_result(&StoredAccountBundle {
+                owner_nsec: None,
+                owner_pubkey_hex: "owner".into(),
+                device_nsec: "device".into(),
+            })
+            .expect("save recreates missing parent directory");
+        assert!(matches!(store.load_result(), SecretLoadResult::Found(_)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_attempts_both_account_and_pending_link_without_short_circuit() {
+        let dir = temp_dir();
+        let store = FileSecretStore::new(&dir);
+        // Make account.json a non-empty directory so remove_file(&store.path) fails.
+        fs::create_dir_all(store.path.join("nested")).unwrap();
+        store
+            .save_pending_device_link_result(&StoredPendingDeviceLink {
+                device_nsec: "pending-device".into(),
+                approval_bootstrap_json: "{}".into(),
+            })
+            .unwrap();
+        assert!(store.load_pending_device_link().is_some());
+
+        assert!(!store.clear());
+        assert!(
+            store.load_pending_device_link().is_none(),
+            "pending link file must still be deleted even if account.json removal fails"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

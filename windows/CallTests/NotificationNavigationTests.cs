@@ -83,6 +83,18 @@ internal static class NotificationNavigationTests
         apply.Invoke(manager, new object[] { new AppUpdate.FullState(revoked with { rev = revoked.rev + 1, account = null }) });
         Check(manager.Account == null && manager.ToastMessage == "This device was removed. You’ve been logged out.",
             "revocation explains logout after the core confirms the account is gone");
+        var credPath = Path.Combine(output, "cred-validation.json");
+        var credStore = new WindowsCredentialStore(filePath: credPath);
+        File.WriteAllText(credPath, "{\"OwnerNsec\":null,\"OwnerPubkeyHex\":\"\",\"DeviceNsec\":\"\"}");
+        Check(credStore.LoadResult().Status == WindowsCredentialStore.CredentialLoadStatus.Missing,
+            "blank credential fields must not be treated as a valid stored bundle");
+        Check(credStore.TrySave(new WindowsCredentialStore.StoredAccountBundle(null, owner, "nsec1device")),
+            "credential store saves valid bundle");
+        Check(credStore.LoadResult().Status == WindowsCredentialStore.CredentialLoadStatus.Found,
+            "credential store loads valid bundle");
+        manager.CreateAccount("After logout");
+        PumpUntil(() => manager.Account != null);
+        Check(manager.Account != null, "fresh core after logout accepts a subsequent account creation");
         Console.WriteLine("PASS: Windows device removal clears local data and explains logout");
         Console.WriteLine("PASS: Windows notification warm/cold routing, pending auth, exact target, stale-account/logout safeguards");
     }

@@ -33,15 +33,20 @@ public sealed partial class AppManager : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    private readonly FfiApp _ffi;
+    private FfiApp _ffi;
+    private readonly string _appVersion;
+    private readonly bool _isIsolatedTestRun;
     private readonly Func<string, UserProfileSnapshot> _readUserProfile;
     private readonly WindowsCredentialStore _secretStore;
     private readonly WindowsCredentialStore _pendingDeviceLinkSecretStore;
+    private readonly object _secretLock = new();
+    private long _coreGeneration;
+    private volatile bool _logoutPersistBlocked;
     private readonly IDesktopNotificationPoster _notifier;
     private readonly DesktopNotificationNavigation _notificationNavigation;
     private readonly HashtreeAttachmentCache _cache;
     private readonly string _dataDir;
-    private readonly FfiDesktopNearby? _nearby;
+    private FfiDesktopNearby? _nearby;
     private readonly Dispatcher _ui;
     private readonly object _toastLock = new();
     private readonly object _clientDebugLogLock = new();
@@ -53,6 +58,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
     private DesktopNearbySnapshot _nearbySnapshot;
     private ulong _lastRevApplied;
     private bool _persistedRestoreInFlight;
+    private bool _deferredSecretStoreRestore;
     private bool _automaticRevocationLogoutInFlight;
     private bool _deviceRemovalNoticePending;
     private PendingNavigationOverride? _pendingNavigationOverride;
@@ -62,6 +68,8 @@ public sealed partial class AppManager : INotifyPropertyChanged
         Func<string, UserProfileSnapshot>? profileReader = null)
     {
         _dataDir = dataDir;
+        _isIsolatedTestRun = testSecretPath is not null
+            || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IRIS_UI_TEST_RUN_ID"));
         _secretStore = new WindowsCredentialStore(filePath: testSecretPath);
         _pendingDeviceLinkSecretStore = new WindowsCredentialStore(
             targetName: "to.iris.chat/pending-device-link",
@@ -72,9 +80,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
         _cache = new HashtreeAttachmentCache(dataDir);
         _ui = Application.Current.Dispatcher;
 
-        var version = typeof(AppManager).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
-        _ffi = new FfiApp(dataDir, "", version);
-        _readUserProfile = profileReader ?? _ffi.UserProfile;
+        _appVersion = typeof(AppManager).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+        _ffi = new FfiApp(dataDir, "", _appVersion);
+        _readUserProfile = profileReader ?? (owner => _ffi.UserProfile(owner));
         _state = SafeState();
         Calls = new CallController(this);
         _lastRevApplied = _state.rev;
@@ -83,12 +91,12 @@ public sealed partial class AppManager : INotifyPropertyChanged
         _updateView = SafeUpdateView();
         _nearbySnapshot = SafeNearbySnapshot();
 
-        ListenForUpdatesSafely();
+        ListenForUpdatesSafely(generation: 0, revOffset: 0);
         if (!LogoutIfCurrentDeviceRevoked(_state))
         {
+            TryRestorePersistedSession();
             SyncCurrentDeviceLabels(_state);
             SyncStartupAtLoginPreference();
-            TryRestorePersistedSession();
         }
         StartDesktopUpdateChecks();
     }
@@ -203,22 +211,55 @@ public sealed partial class AppManager : INotifyPropertyChanged
         ResetHistoryPaging();
         Calls.Update(null);
         _automaticRevocationLogoutInFlight = true;
-        if (!_secretStore.Clear() || !_pendingDeviceLinkSecretStore.Clear())
+        _logoutPersistBlocked = true;
+        bool accountCleared;
+        bool pendingCleared;
+        lock (_secretLock)
         {
+            accountCleared = _secretStore.Clear();
+            pendingCleared = _pendingDeviceLinkSecretStore.Clear();
+        }
+        if (!accountCleared || !pendingCleared)
+        {
+            _logoutPersistBlocked = false;
             _automaticRevocationLogoutInFlight = false;
             _deviceRemovalNoticePending = false;
             ShowToast("Could not clear secret key.");
             return;
         }
+        var nextGeneration = Interlocked.Increment(ref _coreGeneration);
+        StopNearbySafely(showToastOnFailure: false);
         _notificationNavigation.ClearPending();
         _notifier.Clear();
         _cache.Invalidate();
         Chrome.Avatar.ClearImageCache();
         Chrome.MessageBubble.ClearImageCache();
-        DispatchToRust(new AppAction.Logout());
+
+        var previousFfi = _ffi;
+        try { previousFfi.Dispatch(new AppAction.Logout()); } catch { }
+        try { previousFfi.ShutdownAndWait(); }
+        catch
+        {
+            try { previousFfi.Shutdown(); } catch { }
+        }
         try { Directory.Delete(_dataDir, recursive: true); } catch { }
         Directory.CreateDirectory(_dataDir);
         _notificationNavigation.Invalidate();
+        _lastSyncedDeviceLabelsKey = null;
+        _deferredSecretStoreRestore = false;
+        _persistedRestoreInFlight = false;
+        BootstrapInFlight = false;
+        Notify(nameof(BootstrapInFlight));
+
+        var revOffset = _lastRevApplied + 1;
+        _ffi = new FfiApp(_dataDir, "", _appVersion);
+        _nearby = CreateNearbySafely();
+        _nearbySnapshot = SafeNearbySnapshot();
+        ListenForUpdatesSafely(nextGeneration, revOffset);
+        _logoutPersistBlocked = false;
+
+        var loggedOutState = SafeState() with { rev = revOffset };
+        _ui.BeginInvoke(new Action(() => ApplySafely(new AppUpdate.FullState(loggedOutState), nextGeneration)));
     }
 
     public void Shutdown()
@@ -226,11 +267,20 @@ public sealed partial class AppManager : INotifyPropertyChanged
         ResetHistoryPaging();
         Calls.Dispose();
         StopDesktopUpdateChecks();
-        try { _ffi.Shutdown(); } catch { }
+        StopNearbySafely(showToastOnFailure: false);
+        try { _ffi.ShutdownAndWait(); }
+        catch
+        {
+            try { _ffi.Shutdown(); } catch { }
+        }
     }
 
     public void AppForegrounded()
     {
+        if (_deferredSecretStoreRestore && _state.account == null)
+        {
+            TryRestorePersistedSession();
+        }
         DispatchToRust(new AppAction.AppForegrounded(), showToastOnFailure: false);
         StartDesktopUpdateChecks();
     }
@@ -282,6 +332,13 @@ public sealed partial class AppManager : INotifyPropertyChanged
         var t = deviceInput.Trim();
         if (string.IsNullOrEmpty(t)) return;
         DispatchToRust(new AppAction.AddAuthorizedDevice(t));
+    }
+
+    public void AddAuthorizedDevice(string deviceInput, bool includeMessageHistory)
+    {
+        var t = deviceInput.Trim();
+        if (string.IsNullOrEmpty(t)) return;
+        DispatchToRust(new AppAction.AddAuthorizedDeviceWithHistory(t, includeMessageHistory));
     }
 
     public void RemoveAuthorizedDevice(string devicePubkeyHex)
@@ -540,7 +597,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
 
     private void SyncStartupAtLoginPreference()
     {
-        if (!PlatformStartupAtLogin.IsSupported) return;
+        if (_isIsolatedTestRun || !PlatformStartupAtLogin.IsSupported) return;
         try { PlatformStartupAtLogin.SetEnabled(_state.preferences.startupAtLoginEnabled); }
         catch { }
     }
@@ -608,25 +665,15 @@ public sealed partial class AppManager : INotifyPropertyChanged
         switch (update)
         {
             case AppUpdate.PersistAccountBundle p:
-                _secretStore.Save(new WindowsCredentialStore.StoredAccountBundle(
-                    p.ownerNsec,
-                    p.ownerPubkeyHex,
-                    p.deviceNsec
-                ));
-                _pendingDeviceLinkSecretStore.Clear();
+                PersistAccountBundleSynchronously(p);
                 break;
 
             case AppUpdate.PersistPendingDeviceLink p:
-                _pendingDeviceLinkSecretStore.SavePendingDeviceLink(
-                    new WindowsCredentialStore.StoredPendingDeviceLink(
-                        p.deviceNsec,
-                        p.approvalBootstrapJson
-                    )
-                );
+                PersistPendingDeviceLinkSynchronously(p);
                 break;
 
             case AppUpdate.ClearPendingDeviceLink:
-                _pendingDeviceLinkSecretStore.Clear();
+                ClearPendingDeviceLinkSynchronously();
                 break;
             case AppUpdate.SignerLoginSignEvent request:
                 DispatchToRust(new AppAction.CancelSignerLogin(request.requestId));
@@ -701,12 +748,20 @@ public sealed partial class AppManager : INotifyPropertyChanged
 
     private void SettleBootstrapIfNeeded(AppState next)
     {
+        if (_deferredSecretStoreRestore)
+        {
+            BootstrapInFlight = true;
+            return;
+        }
         if (!_persistedRestoreInFlight)
         {
             BootstrapInFlight = false;
             return;
         }
-        if (next.account == null && next.busy.restoringSession)
+        var restoredAccount = next.account != null;
+        var finishedWithoutAccount = !next.busy.restoringSession
+            && (next.linkDevice != null || !string.IsNullOrEmpty(next.toast));
+        if (!restoredAccount && !finishedWithoutAccount)
         {
             BootstrapInFlight = true;
             return;
@@ -839,8 +894,12 @@ public sealed partial class AppManager : INotifyPropertyChanged
         };
     }
 
-    private void ApplySafely(AppUpdate update)
+    private void ApplySafely(AppUpdate update, long generation)
     {
+        if (Interlocked.Read(ref _coreGeneration) != generation)
+        {
+            return;
+        }
         try
         {
             Apply(update);
@@ -849,6 +908,50 @@ public sealed partial class AppManager : INotifyPropertyChanged
         {
             LogFfiFailure("ffi.update_callback.failed", error, update.GetType().Name);
             ShowToast(DispatchFailureToast);
+        }
+    }
+
+    private void PersistAccountBundleSynchronously(AppUpdate.PersistAccountBundle p)
+    {
+        bool saved;
+        lock (_secretLock)
+        {
+            if (_logoutPersistBlocked) return;
+            saved = _secretStore.TrySave(new WindowsCredentialStore.StoredAccountBundle(
+                p.ownerNsec,
+                p.ownerPubkeyHex,
+                p.deviceNsec
+            ));
+            if (saved)
+            {
+                _pendingDeviceLinkSecretStore.Clear();
+            }
+        }
+        if (!saved)
+        {
+            _ui.BeginInvoke(new Action(() => ShowToast("Could not save sign-in credentials on this device.")));
+        }
+    }
+
+    private void PersistPendingDeviceLinkSynchronously(AppUpdate.PersistPendingDeviceLink p)
+    {
+        lock (_secretLock)
+        {
+            if (_logoutPersistBlocked) return;
+            _pendingDeviceLinkSecretStore.TrySavePendingDeviceLink(
+                new WindowsCredentialStore.StoredPendingDeviceLink(
+                    p.deviceNsec,
+                    p.approvalBootstrapJson
+                )
+            );
+        }
+    }
+
+    private void ClearPendingDeviceLinkSynchronously()
+    {
+        lock (_secretLock)
+        {
+            _pendingDeviceLinkSecretStore.Clear();
         }
     }
 
@@ -892,11 +995,11 @@ public sealed partial class AppManager : INotifyPropertyChanged
         }
     }
 
-    private void ListenForUpdatesSafely()
+    private void ListenForUpdatesSafely(long generation, ulong revOffset)
     {
         try
         {
-            _ffi.ListenForUpdates(new Reconciler(this));
+            _ffi.ListenForUpdates(new Reconciler(this, generation, revOffset));
         }
         catch (Exception error)
         {
@@ -1177,11 +1280,40 @@ public sealed partial class AppManager : INotifyPropertyChanged
     private sealed class Reconciler : AppReconciler
     {
         private readonly AppManager _owner;
-        public Reconciler(AppManager owner) { _owner = owner; }
+        private readonly long _generation;
+        private readonly ulong _revOffset;
+
+        public Reconciler(AppManager owner, long generation, ulong revOffset)
+        {
+            _owner = owner;
+            _generation = generation;
+            _revOffset = revOffset;
+        }
 
         public void Reconcile(AppUpdate update)
         {
-            _owner._ui.BeginInvoke(new Action(() => _owner.ApplySafely(update)));
+            if (Interlocked.Read(ref _owner._coreGeneration) != _generation)
+            {
+                return;
+            }
+            // Persist credentials synchronously on the FFI callback thread so an
+            // abrupt exit before the WPF dispatcher drains cannot drop sign-in keys.
+            switch (update)
+            {
+                case AppUpdate.PersistAccountBundle p:
+                    _owner.PersistAccountBundleSynchronously(p);
+                    return;
+                case AppUpdate.PersistPendingDeviceLink p:
+                    _owner.PersistPendingDeviceLinkSynchronously(p);
+                    return;
+                case AppUpdate.ClearPendingDeviceLink:
+                    _owner.ClearPendingDeviceLinkSynchronously();
+                    return;
+                case AppUpdate.FullState f when _revOffset > 0:
+                    update = new AppUpdate.FullState(f.v1 with { rev = f.v1.rev + _revOffset });
+                    break;
+            }
+            _owner._ui.BeginInvoke(new Action(() => _owner.ApplySafely(update, _generation)));
         }
     }
 

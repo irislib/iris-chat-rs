@@ -170,27 +170,87 @@ impl AppCore {
         }
     }
 
+    fn buffer_pending_mobile_push_event(&mut self, event: Event) {
+        let event_id = event.id.to_string();
+        if !self.has_seen_event(&event_id)
+            && !self
+                .pending_mobile_push_events
+                .iter()
+                .any(|pending| pending.id.to_string() == event_id)
+        {
+            self.pending_mobile_push_events.push_back(event);
+            while self.pending_mobile_push_events.len() > MAX_PENDING_MOBILE_PUSH_EVENTS {
+                self.pending_mobile_push_events.pop_front();
+            }
+        }
+    }
+
     pub(super) fn ingest_mobile_push_payload(&mut self, raw_payload_json: &str) {
         let Some(event) = mobile_push_event_from_payload(raw_payload_json) else {
             return;
         };
         let event_id = event.id.to_string();
         if self.logged_in.is_none() {
-            if !self.has_seen_event(&event_id)
-                && !self
-                    .pending_mobile_push_events
-                    .iter()
-                    .any(|pending| pending.id.to_string() == event_id)
-            {
-                self.pending_mobile_push_events.push_back(event);
-                while self.pending_mobile_push_events.len() > MAX_PENDING_MOBILE_PUSH_EVENTS {
-                    self.pending_mobile_push_events.pop_front();
-                }
-            }
+            self.buffer_pending_mobile_push_event(event);
             return;
         }
+        let was_suspended = self.suspended;
+        let acquired_temp_lock = if was_suspended {
+            let had_lock = self.active_core_lock.is_some();
+            if !self.acquire_active_core_lock_with_wait(Duration::from_secs(2)) {
+                self.push_debug_log(
+                    "push.event.deferred",
+                    format!("id={event_id} reason=active_core_lock_busy"),
+                );
+                self.buffer_pending_mobile_push_event(event);
+                return;
+            }
+            !had_lock
+        } else {
+            false
+        };
+
+        if was_suspended {
+            let externally_modified = self
+                .app_store
+                .external_write_version()
+                .ok()
+                .is_some_and(|version| version != self.observed_external_write_version);
+            if externally_modified && self.startup_restore.is_paused() {
+                self.push_debug_log(
+                    "push.event.deferred",
+                    format!("id={event_id} reason=external_reload_paused"),
+                );
+                self.buffer_pending_mobile_push_event(event);
+                if acquired_temp_lock {
+                    self.release_active_core_lock();
+                }
+                return;
+            }
+            let _ = self.reload_if_externally_modified();
+            if self.logged_in.is_none() {
+                self.buffer_pending_mobile_push_event(event);
+                if acquired_temp_lock {
+                    let _ = self.app_store.prepare_for_suspend();
+                    self.release_active_core_lock();
+                }
+                return;
+            }
+        }
+
         self.push_debug_log("push.event.ingest", format!("id={event_id}"));
         self.ingest_push_event(event);
+
+        // Non-call silent pushes and rejected call pushes leave the core suspended.
+        // Flush, release SQLite WAL locks, and drop active-core.lock so iOS never
+        // terminates the suspended process with 0xdead10cc or stalls Share Extension.
+        if self.suspended && acquired_temp_lock {
+            self.persist_best_effort();
+            if let Err(error) = self.app_store.prepare_for_suspend() {
+                self.push_debug_log("storage.push_suspend.error", error.to_string());
+            }
+            self.release_active_core_lock();
+        }
     }
 
     fn ingest_push_event(&mut self, event: Event) {
@@ -1018,11 +1078,13 @@ pub(in crate::core) fn open_lookup_connection(data_dir: &str) -> Option<rusqlite
     if !path.exists() {
         return None;
     }
-    rusqlite::Connection::open_with_flags(
+    let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    Some(conn)
 }
 
 fn lookup_sender_display_name(data_dir: &str, sender: &nostr::PublicKey) -> Option<String> {

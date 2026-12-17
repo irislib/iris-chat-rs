@@ -3,12 +3,14 @@ package to.iris.chat.account
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class AndroidKeystoreSecretStore : SecureSecretStore {
+    @Synchronized
     override fun encrypt(secret: ByteArray): EncryptedSecret {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
@@ -18,13 +20,15 @@ class AndroidKeystoreSecretStore : SecureSecretStore {
         )
     }
 
+    @Synchronized
     override fun decrypt(encryptedSecret: EncryptedSecret): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         val spec = GCMParameterSpec(TAG_LENGTH_BITS, encryptedSecret.iv)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), spec)
+        cipher.init(Cipher.DECRYPT_MODE, getExistingKey(), spec)
         return cipher.doFinal(encryptedSecret.cipherText)
     }
 
+    @Synchronized
     override fun clear(): Boolean {
         val keyStore =
             KeyStore.getInstance(ANDROID_KEY_STORE).apply {
@@ -34,6 +38,15 @@ class AndroidKeystoreSecretStore : SecureSecretStore {
             keyStore.deleteEntry(KEY_ALIAS)
         }
         return !keyStore.containsAlias(KEY_ALIAS)
+    }
+
+    private fun getExistingKey(): SecretKey {
+        val keyStore =
+            KeyStore.getInstance(ANDROID_KEY_STORE).apply {
+                load(null)
+            }
+        return (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)
+            ?: throw UnrecoverableKeyException("Android Keystore key missing")
     }
 
     private fun getOrCreateKey(): SecretKey {

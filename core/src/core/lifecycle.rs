@@ -92,6 +92,7 @@ impl AppCore {
             protocol_engine: None,
             startup_restore: Default::default(),
             deferred_startup_restore: None,
+            pending_session_startup_follow_up: false,
             pending_linked_device: None,
             pending_signer_login: None,
             pending_remote_signer: None,

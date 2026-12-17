@@ -567,6 +567,154 @@ final class SessionBootstrapTests: XCTestCase {
         XCTAssertEqual(manager.activeScreen, .chatList)
     }
 
+    func testProtectedDataUnlockRecreatesSilentFailedStartupCoreWithoutThrowingDispatch() async throws {
+        final class LockedThenReadySecretStore: AccountSecretStore {
+            var unavailableStatus: OSStatus? = errSecInteractionNotAllowed
+            var bundle: StoredAccountBundle?
+
+            init(bundle: StoredAccountBundle) {
+                self.bundle = bundle
+            }
+
+            func load() -> StoredAccountBundle? {
+                unavailableStatus == nil ? bundle : nil
+            }
+
+            func loadResult() -> SecretStoreLoadResult<StoredAccountBundle> {
+                if let status = unavailableStatus {
+                    return .unavailable(status)
+                }
+                if let bundle {
+                    return .found(bundle)
+                }
+                return .missing
+            }
+
+            func save(_ bundle: StoredAccountBundle) {
+                self.bundle = bundle
+            }
+
+            @discardableResult
+            func clear() -> Bool {
+                bundle = nil
+                return true
+            }
+        }
+
+        // Mirror real FfiApp::new startup failure: initial state has rev=1,
+        // account=nil, toast=error, and dispatch() succeeds without throwing.
+        let bfuFailedRust = MockRustApp()
+        var failedInitial = bfuFailedRust.state()
+        failedInitial.rev = 1
+        failedInitial.toast = "Could not open local storage."
+        bfuFailedRust.currentState = failedInitial
+        let recoveredRust = MockRustApp()
+        var factoryCalls = 0
+        let store = LockedThenReadySecretStore(bundle: StoredAccountBundle(
+            ownerNsec: "test-owner",
+            ownerPubkeyHex: "test-owner-id",
+            deviceNsec: "test-device"
+        ))
+
+        let manager = AppManager(
+            rust: bfuFailedRust,
+            secretStore: store,
+            pendingDeviceLinkSecretStore: InMemoryPendingDeviceLinkSecretStore(),
+            dataDir: directory,
+            environment: ["IRIS_UI_TEST_RUN_ID": "session-bootstrap", "IRIS_DISABLE_NOTIFICATIONS": "1"],
+            rustFactory: {
+                factoryCalls += 1
+                return recoveredRust
+            }
+        )
+
+        await Task.yield()
+        XCTAssertTrue(manager.bootstrapInFlight)
+        XCTAssertEqual(factoryCalls, 0)
+
+        store.unavailableStatus = nil
+        manager.appForegrounded()
+
+        let restoredDispatched = await waitUntil {
+            recoveredRust.dispatchedActions.contains {
+                if case .restoreAccountBundle = $0 { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(restoredDispatched, "failed FfiApp core must be recreated even when dispatch() does not throw")
+        XCTAssertEqual(factoryCalls, 1)
+    }
+
+    func testSameDeviceStalePendingLinkPrefersCompletedAccountBundle() async {
+        let rust = MockRustApp()
+        let pendingStore = InMemoryPendingDeviceLinkSecretStore(link: StoredPendingDeviceLink(
+            deviceNsec: "same-device-nsec",
+            approvalBootstrapJson: "{}"
+        ))
+        let manager = AppManager(
+            rust: rust,
+            secretStore: InMemorySecretStore(bundle: StoredAccountBundle(
+                ownerNsec: nil,
+                ownerPubkeyHex: "owner-hex",
+                deviceNsec: "same-device-nsec"
+            )),
+            pendingDeviceLinkSecretStore: pendingStore,
+            dataDir: directory,
+            environment: ["IRIS_UI_TEST_RUN_ID": "session-bootstrap", "IRIS_DISABLE_NOTIFICATIONS": "1"]
+        )
+        defer { withExtendedLifetime(manager) {} }
+
+        let restoredBundle = await waitUntil {
+            rust.dispatchedActions.contains {
+                if case .restoreAccountBundle(_, let ownerPubkeyHex, let deviceNsec) = $0 {
+                    return ownerPubkeyHex == "owner-hex" && deviceNsec == "same-device-nsec"
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(restoredBundle, "completed bundle must take precedence over stale pending link with same deviceNsec")
+        XCTAssertNil(pendingStore.link, "stale completed pending link should be cleared")
+        XCTAssertFalse(rust.dispatchedActions.contains {
+            if case .restorePendingDeviceLink = $0 { return true }
+            return false
+        })
+    }
+
+    func testFailedAccountBundleSaveKeepsPendingDeviceLink() async {
+        final class FailingSaveSecretStore: AccountSecretStore {
+            func load() -> StoredAccountBundle? { nil }
+            func save(_ bundle: StoredAccountBundle) {}
+            func saveResult(_ bundle: StoredAccountBundle) -> Bool { false }
+            @discardableResult func clear() -> Bool { true }
+        }
+
+        let rust = MockRustApp()
+        let pendingStore = InMemoryPendingDeviceLinkSecretStore(link: StoredPendingDeviceLink(
+            deviceNsec: "pending-device",
+            approvalBootstrapJson: "{}"
+        ))
+        let manager = AppManager(
+            rust: rust,
+            secretStore: FailingSaveSecretStore(),
+            pendingDeviceLinkSecretStore: pendingStore,
+            dataDir: directory,
+            environment: ["IRIS_UI_TEST_RUN_ID": "session-bootstrap", "IRIS_DISABLE_NOTIFICATIONS": "1"]
+        )
+        defer { withExtendedLifetime(manager) {} }
+
+        rust.emit(.persistAccountBundle(
+            rev: 1,
+            ownerNsec: nil,
+            ownerPubkeyHex: "owner-hex",
+            deviceNsec: "pending-device"
+        ))
+        let sawToast = await waitUntil {
+            manager.toasts.message == "Could not save sign-in credentials on this device."
+        }
+        XCTAssertTrue(sawToast)
+        XCTAssertNotNil(pendingStore.link, "pending link must not be cleared when bundle persistence fails")
+    }
+
     private func makeManager(rust: RustAppClient, store: InMemorySecretStore? = nil,
                              lifecycle: IrisStartupLifecycle? = nil) -> AppManager {
         AppManager(

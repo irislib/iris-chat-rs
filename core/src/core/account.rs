@@ -74,6 +74,18 @@ impl AppCore {
             self.emit_state();
             return;
         }
+        if std::mem::take(&mut self.pending_session_startup_follow_up) {
+            self.push_debug_log(
+                "app.foreground",
+                "completing deferred startup follow-up after suspended reload",
+            );
+            self.refresh_private_discovery();
+            self.refresh_private_mesh_discovery();
+            self.reconcile_device_sync();
+            self.refresh_device_sync_on_foreground();
+            self.run_session_startup_follow_up();
+            return;
+        }
 
         let now = unix_now();
         self.preferences
@@ -85,6 +97,7 @@ impl AppCore {
         if expired > 0 {
             self.push_debug_log("messages.expired", format!("removed={expired}"));
         }
+        self.drain_pending_mobile_push_events();
         self.push_debug_log("app.foreground", "refresh relay session");
         self.refresh_private_discovery();
         self.refresh_private_mesh_discovery();
@@ -828,13 +841,19 @@ impl AppCore {
         if emit_account_bundle {
             self.emit_account_bundle_update(owner_keys.as_ref(), &device_keys);
         }
-        if allow_restore {
+        if self.suspended {
+            self.pending_session_startup_follow_up = true;
+            self.rebuild_state();
+            self.emit_state();
+        } else if allow_restore {
+            self.pending_session_startup_follow_up = false;
             self.rebuild_state();
             self.emit_state();
             if !self.queue_session_startup_follow_up() {
                 self.run_session_startup_follow_up();
             }
         } else {
+            self.pending_session_startup_follow_up = false;
             self.run_session_startup_follow_up();
         }
         Ok(())

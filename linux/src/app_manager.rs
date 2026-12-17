@@ -22,6 +22,7 @@ pub use search::verify_ui as verify_search_ui;
 use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use iris_chat_core::{
 use serde::Serialize;
 
 use crate::secure_storage::{
-    FileSecretStore, SecretStore, StoredAccountBundle, StoredPendingDeviceLink,
+    FileSecretStore, SecretLoadResult, SecretStore, StoredAccountBundle, StoredPendingDeviceLink,
 };
 
 const ACTIVE_CHAT_SEEN_IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
@@ -78,7 +79,9 @@ pub struct SearchUiState {
 }
 
 pub struct AppManager {
-    ffi: Arc<FfiApp>,
+    ffi: RefCell<Arc<FfiApp>>,
+    core_generation: Arc<AtomicU64>,
+    logout_in_flight: Arc<AtomicBool>,
     #[cfg(feature = "ui-tests")]
     profile_reader: RefCell<Option<user_profiles::ProfileReader>>,
     history_paging: RefCell<history::Paging>,
@@ -87,7 +90,8 @@ pub struct AppManager {
     secret_store: Arc<dyn SecretStore>,
     data_dir: PathBuf,
     updates: std::rc::Rc<crate::updater::DesktopUpdates>,
-    nearby: Arc<FfiDesktopNearby>,
+    nearby: RefCell<Arc<FfiDesktopNearby>>,
+    nearby_tx: async_channel::Sender<DesktopNearbySnapshot>,
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     native_lan: RefCell<Option<iris_chat_core::linux_lan::LinuxNearbyLan>>,
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -105,6 +109,7 @@ pub struct AppManager {
     last_rev_applied: Cell<u64>,
     bootstrap_in_flight: Cell<bool>,
     persisted_restore_in_flight: Cell<bool>,
+    deferred_secret_store_restore: Cell<bool>,
     pending_navigation_override: RefCell<Option<PendingNavigationOverride>>,
     notification_routing: RefCell<crate::platform::notifications::NotificationRouting>,
     staged_attachments: std::rc::Rc<RefCell<AttachmentDrafts>>,
@@ -121,6 +126,10 @@ pub struct AppManager {
 struct Reconciler {
     tx: async_channel::Sender<AppUpdate>,
     secret_store: Arc<dyn SecretStore>,
+    generation: u64,
+    rev_offset: u64,
+    core_generation: Arc<AtomicU64>,
+    logout_in_flight: Arc<AtomicBool>,
 }
 
 struct NearbyObserver {
@@ -134,32 +143,58 @@ impl DesktopNearbyObserver for NearbyObserver {
 }
 
 impl AppReconciler for Reconciler {
-    fn reconcile(&self, update: AppUpdate) {
-        match &update {
+    fn reconcile(&self, mut update: AppUpdate) {
+        if self.core_generation.load(Ordering::SeqCst) != self.generation {
+            return;
+        }
+        match &mut update {
             AppUpdate::PersistAccountBundle {
                 owner_nsec,
                 owner_pubkey_hex,
                 device_nsec,
                 ..
             } => {
-                self.secret_store.save(&StoredAccountBundle {
+                if self.logout_in_flight.load(Ordering::SeqCst) {
+                    return;
+                }
+                let bundle = StoredAccountBundle {
                     owner_nsec: owner_nsec.clone(),
                     owner_pubkey_hex: owner_pubkey_hex.clone(),
                     device_nsec: device_nsec.clone(),
-                });
-                self.secret_store.clear_pending_device_link();
+                };
+                match self.secret_store.save_result(&bundle) {
+                    Ok(()) => {
+                        self.secret_store.clear_pending_device_link();
+                    }
+                    Err(error) => {
+                        eprintln!("Iris Chat failed to persist account bundle: {error}");
+                    }
+                }
             }
             AppUpdate::PersistPendingDeviceLink {
                 device_nsec,
                 approval_bootstrap_json,
-            } => self
-                .secret_store
-                .save_pending_device_link(&StoredPendingDeviceLink {
-                    device_nsec: device_nsec.clone(),
-                    approval_bootstrap_json: approval_bootstrap_json.clone(),
-                }),
+            } => {
+                if self.logout_in_flight.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(error) =
+                    self.secret_store
+                        .save_pending_device_link_result(&StoredPendingDeviceLink {
+                            device_nsec: device_nsec.clone(),
+                            approval_bootstrap_json: approval_bootstrap_json.clone(),
+                        })
+                {
+                    eprintln!("Iris Chat failed to persist pending device link: {error}");
+                }
+            }
             AppUpdate::ClearPendingDeviceLink => {
                 self.secret_store.clear_pending_device_link();
+            }
+            AppUpdate::FullState(state) => {
+                if self.rev_offset > 0 {
+                    state.rev = state.rev.saturating_add(self.rev_offset);
+                }
             }
             _ => {}
         }
@@ -168,6 +203,14 @@ impl AppReconciler for Reconciler {
 }
 
 impl AppManager {
+    pub(super) fn ffi(&self) -> Arc<FfiApp> {
+        self.ffi.borrow().clone()
+    }
+
+    pub(super) fn nearby(&self) -> Arc<FfiDesktopNearby> {
+        self.nearby.borrow().clone()
+    }
+
     pub fn new() -> Self {
         let isolated_test_dir = std::env::var_os("IRIS_UI_TEST_RUN_ID")
             .filter(|value| !value.is_empty())
@@ -182,6 +225,8 @@ impl AppManager {
         let secrets_dir =
             ensure_dir(isolated_test_dir.unwrap_or_else(|| xdg_config_home().join("iris-chat")));
         let secret_store: Arc<dyn SecretStore> = Arc::new(FileSecretStore::new(&secrets_dir));
+        let core_generation = Arc::new(AtomicU64::new(0));
+        let logout_in_flight = Arc::new(AtomicBool::new(false));
 
         let ffi = FfiApp::new(
             data_dir.to_string_lossy().to_string(),
@@ -196,6 +241,10 @@ impl AppManager {
             ffi.listen_for_updates(Box::new(Reconciler {
                 tx,
                 secret_store: secret_store.clone(),
+                generation: 0,
+                rev_offset: 0,
+                core_generation: core_generation.clone(),
+                logout_in_flight: logout_in_flight.clone(),
             }));
             true
         });
@@ -217,46 +266,26 @@ impl AppManager {
             nearby.snapshot()
         });
         let initial_state = catch_ffi("ffiapp.state", app_state_restart_required(), || ffi.state());
-        if crate::platform::startup::is_supported() {
+        if crate::platform::startup::is_supported()
+            && std::env::var_os("IRIS_UI_TEST_RUN_ID").is_none()
+        {
             let _ = crate::platform::startup::set_enabled(
                 initial_state.preferences.startup_at_login_enabled,
             );
         }
 
         let initial_device_revoked = current_device_revoked(&initial_state);
-        let persisted_pending_link = if initial_device_revoked {
-            None
-        } else {
-            secret_store.load_pending_device_link()
-        };
-        let persisted_bundle = (!initial_device_revoked && persisted_pending_link.is_none())
-            .then(|| secret_store.load())
-            .flatten();
-        let mut persisted_restore_in_flight =
-            persisted_pending_link.is_some() || persisted_bundle.is_some();
-        if let Some(link) = persisted_pending_link {
-            persisted_restore_in_flight =
-                catch_ffi("ffiapp.restore_pending_device_link", false, || {
-                    ffi.dispatch(AppAction::RestorePendingDeviceLink {
-                        device_nsec: link.device_nsec,
-                        approval_bootstrap_json: link.approval_bootstrap_json,
-                    });
-                    true
-                });
-        } else if let Some(bundle) = persisted_bundle {
-            persisted_restore_in_flight = catch_ffi("ffiapp.restore_account_bundle", false, || {
-                ffi.dispatch(AppAction::RestoreAccountBundle {
-                    owner_nsec: bundle.owner_nsec,
-                    owner_pubkey_hex: bundle.owner_pubkey_hex,
-                    device_nsec: bundle.device_nsec,
-                });
-                true
-            });
-        }
+        let core_startup_failed = initial_state.account.is_none()
+            && initial_state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| !toast.is_empty());
 
         let updates = crate::updater::DesktopUpdates::new(&data_dir);
         let manager = Self {
-            ffi,
+            ffi: RefCell::new(ffi),
+            core_generation,
+            logout_in_flight,
             #[cfg(feature = "ui-tests")]
             profile_reader: RefCell::new(None),
             history_paging: RefCell::new(history::Paging::default()),
@@ -265,7 +294,8 @@ impl AppManager {
             secret_store,
             data_dir: data_dir.clone(),
             updates,
-            nearby,
+            nearby: RefCell::new(nearby),
+            nearby_tx,
             #[cfg(all(target_os = "linux", not(target_env = "musl")))]
             native_lan: RefCell::new(native_lan),
             #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -281,8 +311,9 @@ impl AppManager {
             user_profile_bindings: RefCell::new(Vec::new()),
             last_rev_applied: Cell::new(initial_state.rev),
             local_state: RefCell::new(initial_state),
-            bootstrap_in_flight: Cell::new(persisted_restore_in_flight),
-            persisted_restore_in_flight: Cell::new(persisted_restore_in_flight),
+            bootstrap_in_flight: Cell::new(false),
+            persisted_restore_in_flight: Cell::new(false),
+            deferred_secret_store_restore: Cell::new(false),
             pending_navigation_override: RefCell::new(None),
             notification_routing: RefCell::new(
                 crate::platform::notifications::NotificationRouting::new(&data_dir),
@@ -297,11 +328,97 @@ impl AppManager {
             automatic_revocation_logout_in_flight: Cell::new(false),
             device_removal_notice_pending: Cell::new(false),
         };
+        if !initial_device_revoked && !core_startup_failed {
+            manager.restore_persisted_session();
+        }
         if !manager.logout_if_current_device_revoked(&manager.current_state()) {
             manager.sync_current_device_labels_if_needed(&manager.current_state());
             manager.sync_nearby_preference(&manager.current_state());
         }
         manager
+    }
+
+    fn restore_persisted_session(&self) {
+        let pending_link_result = self.secret_store.load_pending_device_link_result();
+        let bundle_result = self.secret_store.load_result();
+
+        match pending_link_result {
+            SecretLoadResult::Unavailable(error) => {
+                eprintln!("Iris Chat pending link temporarily unavailable: {error}");
+                self.deferred_secret_store_restore.set(true);
+                self.persisted_restore_in_flight.set(false);
+                self.bootstrap_in_flight.set(true);
+                return;
+            }
+            SecretLoadResult::Found(link) => {
+                if let SecretLoadResult::Found(existing_bundle) = &bundle_result {
+                    if existing_bundle.device_nsec == link.device_nsec {
+                        self.secret_store.clear_pending_device_link();
+                    } else {
+                        self.deferred_secret_store_restore.set(false);
+                        let dispatched = self.catch_ffi_logged(
+                            "ffiapp.restore_pending_device_link",
+                            false,
+                            || {
+                                self.ffi().dispatch(AppAction::RestorePendingDeviceLink {
+                                    device_nsec: link.device_nsec,
+                                    approval_bootstrap_json: link.approval_bootstrap_json,
+                                });
+                                true
+                            },
+                        );
+                        self.persisted_restore_in_flight.set(dispatched);
+                        self.bootstrap_in_flight.set(dispatched);
+                        return;
+                    }
+                } else {
+                    self.deferred_secret_store_restore.set(false);
+                    let dispatched = self.catch_ffi_logged(
+                        "ffiapp.restore_pending_device_link",
+                        false,
+                        || {
+                            self.ffi().dispatch(AppAction::RestorePendingDeviceLink {
+                                device_nsec: link.device_nsec,
+                                approval_bootstrap_json: link.approval_bootstrap_json,
+                            });
+                            true
+                        },
+                    );
+                    self.persisted_restore_in_flight.set(dispatched);
+                    self.bootstrap_in_flight.set(dispatched);
+                    return;
+                }
+            }
+            SecretLoadResult::Missing => {}
+        }
+
+        match bundle_result {
+            SecretLoadResult::Unavailable(error) => {
+                eprintln!("Iris Chat stored credentials temporarily unavailable: {error}");
+                self.deferred_secret_store_restore.set(true);
+                self.persisted_restore_in_flight.set(false);
+                self.bootstrap_in_flight.set(true);
+            }
+            SecretLoadResult::Found(bundle) => {
+                self.deferred_secret_store_restore.set(false);
+                let dispatched =
+                    self.catch_ffi_logged("ffiapp.restore_account_bundle", false, || {
+                        self.ffi().dispatch(AppAction::RestoreAccountBundle {
+                            owner_nsec: bundle.owner_nsec,
+                            owner_pubkey_hex: bundle.owner_pubkey_hex,
+                            device_nsec: bundle.device_nsec,
+                        });
+                        true
+                    });
+                self.persisted_restore_in_flight.set(dispatched);
+                self.bootstrap_in_flight.set(dispatched);
+            }
+            SecretLoadResult::Missing => {
+                self.deferred_secret_store_restore.set(false);
+                self.persisted_restore_in_flight.set(false);
+                self.bootstrap_in_flight.set(false);
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -315,7 +432,9 @@ impl AppManager {
             }
         }
         self.stop_nearby_safely(false);
-        let _ = catch_ffi("ffiapp.shutdown", (), || self.ffi.shutdown());
+        let _ = catch_ffi("ffiapp.shutdown_and_wait", (), || {
+            self.ffi().shutdown_and_wait()
+        });
     }
 
     pub fn updates(&self) -> std::rc::Rc<crate::updater::DesktopUpdates> {
@@ -360,7 +479,7 @@ impl AppManager {
 
     pub fn mutual_groups(&self, owner_input: &str) -> Vec<ChatThreadSnapshot> {
         self.catch_ffi_logged("ffiapp.mutual_groups", Vec::new(), || {
-            self.ffi.mutual_groups(owner_input.to_string()).groups
+            self.ffi().mutual_groups(owner_input.to_string()).groups
         })
     }
 
@@ -548,7 +667,7 @@ impl AppManager {
         transfer_id: String,
         destination: Arc<dyn iris_chat_core::DirectFileDestination>,
     ) {
-        self.ffi
+        self.ffi()
             .accept_direct_files(chat_id, transfer_id, destination);
     }
 
@@ -678,11 +797,22 @@ impl AppManager {
     }
 
     fn settle_bootstrap_if_needed(&self, state: &AppState) {
+        if self.deferred_secret_store_restore.get() {
+            self.bootstrap_in_flight.set(true);
+            return;
+        }
         if !self.persisted_restore_in_flight.get() {
             self.bootstrap_in_flight.set(false);
             return;
         }
-        if state.account.is_none() && state.busy.restoring_session {
+        let restored_account = state.account.is_some();
+        let finished_without_account = !state.busy.restoring_session
+            && (state.link_device.is_some()
+                || state
+                    .toast
+                    .as_deref()
+                    .is_some_and(|toast| !toast.is_empty()));
+        if !restored_account && !finished_without_account {
             self.bootstrap_in_flight.set(true);
             return;
         }
@@ -800,7 +930,7 @@ impl AppManager {
                 {
                     base_state.current_chat =
                         self.catch_ffi_logged("ffiapp.chat_snapshot", None, || {
-                            self.ffi.chat_snapshot(chat_id, ROUTE_CHAT_SNAPSHOT_LIMIT)
+                            self.ffi().chat_snapshot(chat_id, ROUTE_CHAT_SNAPSHOT_LIMIT)
                         });
                 }
                 base_state.group_details = None;
@@ -813,7 +943,7 @@ impl AppManager {
                 {
                     base_state.current_chat =
                         self.catch_ffi_logged("ffiapp.chat_snapshot", None, || {
-                            self.ffi.chat_snapshot(chat_id, ROUTE_CHAT_SNAPSHOT_LIMIT)
+                            self.ffi().chat_snapshot(chat_id, ROUTE_CHAT_SNAPSHOT_LIMIT)
                         });
                 }
                 base_state.group_details = None;
@@ -840,7 +970,7 @@ impl AppManager {
             *self.pending_navigation_override.borrow_mut() = None;
         }
         let dispatched = self.catch_ffi_logged("ffiapp.dispatch", false, || {
-            self.ffi.dispatch(action);
+            self.ffi().dispatch(action);
             true
         });
         if !dispatched {
@@ -853,6 +983,11 @@ impl AppManager {
         self.window_active.set(active);
         if active {
             self.record_user_activity();
+            if self.deferred_secret_store_restore.get()
+                && self.local_state.borrow().account.is_none()
+            {
+                self.restore_persisted_session();
+            }
         }
     }
 
@@ -885,36 +1020,101 @@ impl AppManager {
         let rust_json = self.catch_ffi_logged(
             "ffiapp.export_support_bundle_json",
             "{}".to_string(),
-            || self.ffi.export_support_bundle_json(),
+            || self.ffi().export_support_bundle_json(),
         );
         self.support_bundle_json_with_client_log(rust_json)
     }
 
-    #[allow(dead_code)]
     pub fn logout(&self) {
         self.history_paging.borrow_mut().clear();
         self.notification_routing.borrow_mut().clear_pending();
         self.automatic_revocation_logout_in_flight.set(true);
+        self.logout_in_flight.store(true, Ordering::SeqCst);
         if !self.secret_store.clear() {
+            self.logout_in_flight.store(false, Ordering::SeqCst);
             self.automatic_revocation_logout_in_flight.set(false);
             self.device_removal_notice_pending.set(false);
             self.show_toast(SECRET_CLEAR_FAILURE_TOAST);
             return;
         }
+        let next_generation = self.core_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.clear_search();
-        self.search.borrow_mut().clear();
+        self.search.borrow_mut().reset_for_logout();
         #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-        if let Some(ble) = self.native_ble.borrow_mut().take() {
-            ble.stop();
+        {
+            if let Some(ble) = self.native_ble.borrow_mut().take() {
+                ble.stop();
+            }
+            if let Some(lan) = self.native_lan.borrow_mut().take() {
+                lan.stop();
+            }
+            self.native_ble_failed.set(false);
         }
+        self.stop_nearby_safely(false);
         self.nearby_bluetooth_peer_ids.borrow_mut().clear();
         self.nearby_lan_peer_ids.borrow_mut().clear();
         crate::widgets::image_cache::clear();
-        self.dispatch_to_rust(AppAction::Logout, false);
+        let previous_ffi = self.ffi();
+        let _ = self.catch_ffi_logged("ffiapp.logout", (), || {
+            previous_ffi.dispatch(AppAction::Logout);
+            previous_ffi.shutdown_and_wait();
+        });
         let _ = std::fs::remove_dir_all(&self.data_dir);
-        let _ = std::fs::create_dir_all(&self.data_dir);
+        let _ = ensure_dir(self.data_dir.clone());
         self.notification_routing.borrow_mut().invalidate();
         self.staged_attachments.borrow_mut().clear();
+        *self.last_synced_device_labels_key.borrow_mut() = None;
+        self.deferred_secret_store_restore.set(false);
+        self.persisted_restore_in_flight.set(false);
+        self.bootstrap_in_flight.set(false);
+
+        let rev_offset = self.last_rev_applied.get().saturating_add(1);
+        let next_ffi = FfiApp::new(
+            self.data_dir.to_string_lossy().to_string(),
+            String::new(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        );
+        let _ = catch_ffi("ffiapp.listen_for_updates", false, || {
+            next_ffi.listen_for_updates(Box::new(Reconciler {
+                tx: self.update_tx_ui.clone(),
+                secret_store: self.secret_store.clone(),
+                generation: next_generation,
+                rev_offset,
+                core_generation: self.core_generation.clone(),
+                logout_in_flight: self.logout_in_flight.clone(),
+            }));
+            true
+        });
+        let next_nearby = FfiDesktopNearby::new(
+            next_ffi.clone(),
+            Box::new(NearbyObserver {
+                tx: self.nearby_tx.clone(),
+            }),
+        );
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        let next_lan = if std::env::var_os("IRIS_UI_TEST_RUN_ID").is_none()
+            || std::env::var_os("IRIS_ALLOW_TEST_LAN").is_some()
+        {
+            iris_chat_core::linux_lan::LinuxNearbyLan::start(next_ffi.clone())
+        } else {
+            None
+        };
+        *self.ffi.borrow_mut() = next_ffi.clone();
+        *self.nearby.borrow_mut() = next_nearby;
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        {
+            *self.native_lan.borrow_mut() = next_lan;
+        }
+        self.logout_in_flight.store(false, Ordering::SeqCst);
+
+        let mut logged_out_state =
+            catch_ffi("ffiapp.state", app_state_restart_required(), || {
+                next_ffi.state()
+            });
+        logged_out_state.rev = rev_offset;
+        let _ = self
+            .update_tx_ui
+            .send_blocking(AppUpdate::FullState(logged_out_state));
     }
 
     fn logout_if_current_device_revoked(&self, state: &AppState) -> bool {

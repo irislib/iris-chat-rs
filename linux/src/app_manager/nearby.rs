@@ -58,7 +58,7 @@ impl AppManager {
             && state.preferences.nearby_bluetooth_enabled;
         if want_ble {
             if self.native_ble.borrow().is_none() && !self.native_ble_failed.get() {
-                match iris_chat_core::linux_ble::LinuxFipsBleRuntime::start(self.ffi.clone()) {
+                match iris_chat_core::linux_ble::LinuxFipsBleRuntime::start(self.ffi()) {
                     Ok(runtime) => {
                         *self.native_ble.borrow_mut() = Some(runtime);
                     }
@@ -75,7 +75,7 @@ impl AppManager {
 
     pub(super) fn start_nearby_safely(&self, show_toast_on_failure: bool) -> bool {
         let started = self.catch_ffi_logged("desktop_nearby.start", false, || {
-            self.nearby.start(local_device_name());
+            self.nearby().start(local_device_name());
             true
         });
         if !started && show_toast_on_failure {
@@ -86,7 +86,7 @@ impl AppManager {
 
     pub(super) fn stop_nearby_safely(&self, show_toast_on_failure: bool) -> bool {
         let stopped = self.catch_ffi_logged("desktop_nearby.stop", false, || {
-            self.nearby.stop();
+            self.nearby().stop();
             true
         });
         if !stopped && show_toast_on_failure {

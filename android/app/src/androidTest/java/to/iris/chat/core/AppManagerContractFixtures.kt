@@ -17,11 +17,13 @@ internal class RecordingSecureSecretStore : SecureSecretStore {
     var clearCount = 0
     var clearSucceeds = true
     var decryptSucceeds = true
+    var decryptError: Throwable? = null
 
     override fun encrypt(secret: ByteArray): EncryptedSecret =
         EncryptedSecret(cipherText = secret, iv = byteArrayOf(1, 2, 3, 4))
 
     override fun decrypt(encryptedSecret: EncryptedSecret): ByteArray {
+        decryptError?.let { throw it }
         check(decryptSucceeds) { "Installation key unavailable" }
         return encryptedSecret.cipherText
     }

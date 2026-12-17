@@ -189,9 +189,13 @@ public partial class DeviceRosterView : UserControl
         _isSubmittingDeviceInput = true;
         try
         {
-            if (!input.RequiresConfirmation || ConfirmLinkDevice(input))
+            if (!input.RequiresConfirmation)
             {
                 App.CurrentManager.AddAuthorizedDevice(input.DeviceInput);
+            }
+            else if (ConfirmLinkDevice(input) is { } includeHistory)
+            {
+                App.CurrentManager.AddAuthorizedDevice(input.DeviceInput, includeHistory);
             }
             DeviceInput.Clear();
         }
@@ -201,16 +205,21 @@ public partial class DeviceRosterView : UserControl
         }
     }
 
-    private bool ConfirmLinkDevice(ResolvedDeviceAuthorizationInput input)
+    private bool? ConfirmLinkDevice(ResolvedDeviceAuthorizationInput input)
     {
         var result = MessageBox.Show(
             Window.GetWindow(this),
             LinkDeviceConfirmationMessage(input),
             LinkDeviceConfirmationTitle(input),
-            MessageBoxButton.OKCancel,
+            MessageBoxButton.YesNoCancel,
             MessageBoxImage.Question
         );
-        return result == MessageBoxResult.OK;
+        return result switch
+        {
+            MessageBoxResult.Yes => true,
+            MessageBoxResult.No => false,
+            _ => null,
+        };
     }
 
     private static ResolvedDeviceAuthorizationInput? ResolveDeviceAuthorizationInput(string? rawInput)
@@ -218,7 +227,8 @@ public partial class DeviceRosterView : UserControl
         var trimmed = rawInput?.Trim();
         if (string.IsNullOrEmpty(trimmed)) return null;
 
-        if (Native.IsDeviceApprovalBootstrap(trimmed))
+        if (trimmed.StartsWith("nostrconnect://", StringComparison.OrdinalIgnoreCase)
+            || Native.IsDeviceApprovalBootstrap(trimmed))
         {
             return new ResolvedDeviceAuthorizationInput(trimmed, true);
         }
@@ -232,7 +242,7 @@ public partial class DeviceRosterView : UserControl
 
     private static string LinkDeviceConfirmationMessage(ResolvedDeviceAuthorizationInput input)
     {
-        return "This device will be able to use your profile.";
+        return "This device will be able to use your profile.\n\nChoose Yes to include message history, or No for chats and groups only.";
     }
 
     private sealed record ResolvedDeviceAuthorizationInput(

@@ -11,6 +11,7 @@ impl AppCore {
 
     fn logout_inner(&mut self, clear_persistence: bool) {
         self.deferred_startup_restore = None;
+        self.pending_session_startup_follow_up = false;
         self.private_contacts.reset();
         self.stop_remote_signer();
         self.stop_device_link_signer();

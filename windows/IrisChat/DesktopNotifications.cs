@@ -10,16 +10,18 @@ namespace IrisChat;
 public sealed class SystemDesktopNotificationPoster : IDesktopNotificationPoster
 {
     public static bool WasToastActivated => ToastNotificationManagerCompat.WasCurrentProcessToastActivated();
-    public static void Register(Action<string> activated)
+    public static void Register(Action<string?> activated)
     {
         ToastNotificationManagerCompat.OnActivated += args =>
         {
+            string? payload = null;
             try
             {
                 var values = ToastArguments.Parse(args.Argument);
-                if (values.TryGetValue("target", out var payload)) activated(payload);
+                if (values.TryGetValue("target", out var parsed)) payload = parsed;
             }
             catch { /* Ignore malformed external activation arguments. */ }
+            activated(payload);
         };
     }
 

@@ -35,6 +35,7 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        startsHidden = false
         manager?.appForegrounded()
     }
 
@@ -63,6 +64,7 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        startsHidden = false
         if mainWindow() == nil {
             // The window has actually been destroyed (Cmd+W, or some path
             // we haven't redirected to hide). Letting AppKit run its default
@@ -81,7 +83,10 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
 
     func configure(manager: AppManager, startInBackground: Bool, openMainWindow: @escaping () -> Void) {
         if self.manager == nil {
-            startsHidden = startInBackground && !Self.launchArgumentsContainDeepLink && !notificationDelegate.hasPendingTap
+            startsHidden = startInBackground
+                && !Self.launchArgumentsContainDeepLink
+                && !notificationDelegate.hasPendingTap
+                && pendingUrls.isEmpty
         }
         self.manager = manager
         self.openMainWindow = openMainWindow
@@ -96,7 +101,15 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func handleExternalOpen() {
+        startsHidden = false
+        showMainWindow()
+    }
+
     private func route(urls: [URL], activate: Bool) {
+        if activate {
+            startsHidden = false
+        }
         guard !urls.isEmpty else {
             if activate {
                 showMainWindow()
@@ -118,6 +131,7 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showMainWindow() {
+        startsHidden = false
         NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
         if let window = mainWindow() {
@@ -138,9 +152,10 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func mainWindow() -> NSWindow? {
-        NSApp.windows.first(where: { $0.title == "Iris Chat" })
-            ?? NSApp.windows.first(where: { $0.canBecomeKey })
-            ?? NSApp.windows.first
+        let candidates = NSApp.windows.filter { !($0 is NSPanel) }
+        return candidates.first(where: { $0.title == "Iris Chat" })
+            ?? candidates.first(where: { $0.canBecomeKey && $0.styleMask.contains(.resizable) })
+            ?? candidates.first(where: { $0.canBecomeKey })
     }
 
     private static var launchArgumentsContainDeepLink: Bool {
@@ -228,16 +243,16 @@ final class SingleInstanceCoordinator: NSObject {
             return [dir.appendingPathComponent("fi.siriusbusiness.irischat.gui.\(suffix).lock").path]
         }
         var paths: [String] = []
-        if let dir = FileManager.default
+        if let appSupport = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent("iris-chat", isDirectory: true) {
+            .first {
+            // Keep the single-instance lock outside `iris-chat/` so logout's
+            // data directory wipe cannot unlink the live flock inode.
             try? FileManager.default.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
+                at: appSupport,
+                withIntermediateDirectories: true
             )
-            paths.append(dir.appendingPathComponent("IrisChatMac.lock").path)
+            paths.append(appSupport.appendingPathComponent("fi.siriusbusiness.irischat.lock").path)
         }
         if paths.isEmpty {
             paths.append(

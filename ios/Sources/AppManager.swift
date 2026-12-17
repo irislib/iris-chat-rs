@@ -114,6 +114,8 @@ protocol AccountSecretStore {
     func loadResult() -> SecretStoreLoadResult<StoredAccountBundle>
     func save(_ bundle: StoredAccountBundle)
     @discardableResult
+    func saveResult(_ bundle: StoredAccountBundle) -> Bool
+    @discardableResult
     func clear() -> Bool
 }
 
@@ -124,12 +126,20 @@ extension AccountSecretStore {
         }
         return .missing
     }
+
+    @discardableResult
+    func saveResult(_ bundle: StoredAccountBundle) -> Bool {
+        save(bundle)
+        return true
+    }
 }
 
 protocol PendingDeviceLinkSecretStore {
     func loadPendingDeviceLink() -> StoredPendingDeviceLink?
     func loadPendingDeviceLinkResult() -> SecretStoreLoadResult<StoredPendingDeviceLink>
     func savePendingDeviceLink(_ link: StoredPendingDeviceLink)
+    @discardableResult
+    func savePendingDeviceLinkResult(_ link: StoredPendingDeviceLink) -> Bool
     @discardableResult
     func clear() -> Bool
 }
@@ -140,6 +150,12 @@ extension PendingDeviceLinkSecretStore {
             return .found(link)
         }
         return .missing
+    }
+
+    @discardableResult
+    func savePendingDeviceLinkResult(_ link: StoredPendingDeviceLink) -> Bool {
+        savePendingDeviceLink(link)
+        return true
     }
 }
 
@@ -207,9 +223,10 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
         return nil
     }
 
-    private func saveValue<Value: Encodable>(_ value: Value) {
+    @discardableResult
+    private func saveValue<Value: Encodable>(_ value: Value) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else {
-            return
+            return false
         }
         let query = baseQuery()
         var update: [CFString: Any] = [kSecValueData: data]
@@ -217,8 +234,12 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
             update[kSecAttrAccessible] = accessibility
         }
         let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        guard updateStatus != errSecSuccess else {
-            return
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        guard updateStatus == errSecItemNotFound else {
+            NSLog("Iris Chat keychain secret update failed: status=%d service=%@ account=%@", updateStatus, service, account)
+            return false
         }
 
         var insert = query
@@ -226,7 +247,21 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
         if let accessibility {
             insert[kSecAttrAccessible] = accessibility
         }
-        SecItemAdd(insert as CFDictionary, nil)
+        let addStatus = SecItemAdd(insert as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return true
+        }
+        if addStatus == errSecDuplicateItem {
+            SecItemDelete(query as CFDictionary)
+            let retryStatus = SecItemAdd(insert as CFDictionary, nil)
+            if retryStatus == errSecSuccess {
+                return true
+            }
+            NSLog("Iris Chat keychain secret retry insert failed: status=%d service=%@ account=%@", retryStatus, service, account)
+            return false
+        }
+        NSLog("Iris Chat keychain secret insert failed: status=%d service=%@ account=%@", addStatus, service, account)
+        return false
     }
 
     func load() -> StoredAccountBundle? {
@@ -238,6 +273,11 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
     }
 
     func save(_ bundle: StoredAccountBundle) {
+        _ = saveValue(bundle)
+    }
+
+    @discardableResult
+    func saveResult(_ bundle: StoredAccountBundle) -> Bool {
         saveValue(bundle)
     }
 
@@ -250,6 +290,11 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
     }
 
     func savePendingDeviceLink(_ link: StoredPendingDeviceLink) {
+        _ = saveValue(link)
+    }
+
+    @discardableResult
+    func savePendingDeviceLinkResult(_ link: StoredPendingDeviceLink) -> Bool {
         saveValue(link)
     }
 
@@ -297,9 +342,10 @@ final class FileAccountSecretStore: AccountSecretStore, PendingDeviceLinkSecretS
         return try? JSONDecoder().decode(type, from: data)
     }
 
-    private func saveValue<Value: Encodable>(_ value: Value) {
+    @discardableResult
+    private func saveValue<Value: Encodable>(_ value: Value) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else {
-            return
+            return false
         }
         do {
             let parent = url.deletingLastPathComponent()
@@ -332,8 +378,10 @@ final class FileAccountSecretStore: AccountSecretStore, PendingDeviceLinkSecretS
                 try? fileManager.removeItem(at: tempURL)
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
+            return true
         } catch {
             NSLog("Iris Chat file secret save failed: %@", "\(error)")
+            return false
         }
     }
 
@@ -342,6 +390,11 @@ final class FileAccountSecretStore: AccountSecretStore, PendingDeviceLinkSecretS
     }
 
     func save(_ bundle: StoredAccountBundle) {
+        _ = saveValue(bundle)
+    }
+
+    @discardableResult
+    func saveResult(_ bundle: StoredAccountBundle) -> Bool {
         saveValue(bundle)
     }
 
@@ -350,6 +403,11 @@ final class FileAccountSecretStore: AccountSecretStore, PendingDeviceLinkSecretS
     }
 
     func savePendingDeviceLink(_ link: StoredPendingDeviceLink) {
+        _ = saveValue(link)
+    }
+
+    @discardableResult
+    func savePendingDeviceLinkResult(_ link: StoredPendingDeviceLink) -> Bool {
         saveValue(link)
     }
 
@@ -1050,6 +1108,7 @@ final class AppManager: ObservableObject {
     private var recoveringFailedCoreForDeferredRestore = false
 #if os(iOS)
     private var protectedDataObserver: NSObjectProtocol?
+    private var callPushSuspendFallbackTask: Task<Void, Never>?
 #endif
     private var automaticRevocationLogoutInFlight = false
     private var localResetInFlight = false
@@ -1158,6 +1217,9 @@ final class AppManager: ObservableObject {
             }
         }
         let resolvedRust = rust ?? resolvedRustFactory()
+        // Re-apply after Rust creates core.sqlite3/-wal/-shm so newly initialized
+        // databases inherit background-readable protection before first suspend.
+        AppPaths.prepareDataDirForBackgroundNotificationReads(resolvedDataDir, fileManager: fileManager)
         startupActivity.bindStartupRestore(to: resolvedRust)
         var initialState = resolvedRust.state()
 
@@ -1212,8 +1274,14 @@ final class AppManager: ObservableObject {
         syncShareSuggestionsIfNeeded()
 #endif
 #if os(iOS)
+        calls.onBackgroundPushRecoveryEnded = { [weak self] in
+            guard let self, self.appIsBackgrounded, self.state.call == nil else { return }
+            self.appBackgrounded()
+        }
         registerPendingShareObserver()
-        processPendingShareFilesIfNeeded()
+        if canProcessPendingShareNow {
+            processPendingShareFilesIfNeeded()
+        }
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil,
@@ -1873,6 +1941,10 @@ final class AppManager: ObservableObject {
                     Task { await inbox.writeResult(id: share.id, ok: false, error: "Attachment could not be opened.") }
                 }
 #endif
+                if share.shouldAutoSend {
+                    self.removePendingShareFiles(for: share)
+                    self.pendingShare = nil
+                }
             }
         }
     }
@@ -1906,6 +1978,10 @@ final class AppManager: ObservableObject {
                 Task { await inbox.writeResult(id: share.id, ok: false, error: "Couldn’t send right now.") }
             }
 #endif
+            if share.shouldAutoSend {
+                removePendingShareFiles(for: share)
+                pendingShare = nil
+            }
             return
         }
 #if os(iOS)
@@ -2036,6 +2112,16 @@ final class AppManager: ObservableObject {
         dispatchToRust(.ingestMobilePushPayload(payloadJson: payload), showsToastOnFailure: false)
         if state.preferences.nearbyEnabled && state.preferences.nearbyLanEnabled {
             nearbyIris.setFipsLanVisible(true)
+        }
+        if appIsBackgrounded {
+            callPushSuspendFallbackTask?.cancel()
+            callPushSuspendFallbackTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+                guard let self, self.appIsBackgrounded,
+                      self.state.call == nil, self.calls.call == nil else { return }
+                self.callPushSuspendFallbackTask = nil
+                self.appBackgrounded()
+            }
         }
     }
 
@@ -2397,7 +2483,9 @@ final class AppManager: ObservableObject {
                     .fromOpaque(observer)
                     .takeUnretainedValue()
                 Task { @MainActor in
-                    manager.processPendingShareFilesIfNeeded()
+                    if manager.canProcessPendingShareNow {
+                        manager.processPendingShareFilesIfNeeded()
+                    }
                 }
             },
             appManagerPendingShareNotificationName as CFString,
@@ -2430,6 +2518,10 @@ final class AppManager: ObservableObject {
         appIsBackgrounded = false
         recordUserActivity()
         backgroundSuspendPrepared = false
+#if os(iOS)
+        callPushSuspendFallbackTask?.cancel()
+        callPushSuspendFallbackTask = nil
+#endif
         retryDeferredSecretStoreRestoreIfNeeded()
 #if os(iOS)
         rust.resumeNearbyLanDiscovery()
@@ -2448,12 +2540,21 @@ final class AppManager: ObservableObject {
             nearbyIris.setFipsLanVisible(state.account != nil)
         }
 #if os(iOS)
+        iosSideEffectGate.resetMobilePush()
+        syncMobilePushIfNeeded(state: state)
         processPendingShareFilesIfNeeded()
 #endif
         // App activation is not a read acknowledgement. Read-state cleanup
         // dismisses only messages read here or on a linked device.
 #endif
     }
+
+#if os(iOS)
+    func apnsTokenUpdated() {
+        iosSideEffectGate.resetMobilePush()
+        syncMobilePushIfNeeded(state: state)
+    }
+#endif
 
     func appInactive() {
         appSceneIsActive = false
@@ -3037,6 +3138,7 @@ final class AppManager: ObservableObject {
             await pushNotificationResolver.waitUntilIdle()
             await Task.detached(priority: .userInitiated) { files.reset() }.value
             let nextRust = makeRustClient()
+            AppPaths.prepareDataDirForBackgroundNotificationReads(dataDir, fileManager: fileManager)
             let nextReconciler = UpdateBridge(owner: self, generation: generation)
             reconciler = nextReconciler
             rust = nextRust
@@ -3130,17 +3232,25 @@ final class AppManager: ObservableObject {
                 ownerPubkeyHex: ownerPubkeyHex,
                 deviceNsec: deviceNsec
             )
-            secretStore.save(bundle)
+            let saved = secretStore.saveResult(bundle)
             storedAccountBundle = bundle
-            pendingDeviceLinkSecretStore.clear()
+            if saved {
+                pendingDeviceLinkSecretStore.clear()
+            } else {
+                appendClientDebugLog(category: "session.secret_store", detail: "persist_bundle_failed")
+                showToast("Could not save sign-in credentials on this device.")
+            }
 #if os(iOS)
             syncMobilePushIfNeeded(state: state)
 #endif
         case .persistPendingDeviceLink(let deviceNsec, let approvalBootstrapJson):
-            pendingDeviceLinkSecretStore.savePendingDeviceLink(StoredPendingDeviceLink(
+            let saved = pendingDeviceLinkSecretStore.savePendingDeviceLinkResult(StoredPendingDeviceLink(
                 deviceNsec: deviceNsec,
                 approvalBootstrapJson: approvalBootstrapJson
             ))
+            if !saved {
+                appendClientDebugLog(category: "session.secret_store", detail: "persist_pending_link_failed")
+            }
         case .clearPendingDeviceLink:
             pendingDeviceLinkSecretStore.clear()
         case .signerLoginSignEvent(let requestId, _, _):
@@ -3207,6 +3317,10 @@ final class AppManager: ObservableObject {
                      preferences: reconciledState.account == nil ? nil : reconciledState.preferences,
                      error: reconciledState.toast, accountID: reconciledState.account?.publicKeyHex)
 #if os(iOS)
+        if reconciledState.call != nil, reconciledState.call?.phase != "ended" {
+            callPushSuspendFallbackTask?.cancel()
+            callPushSuspendFallbackTask = nil
+        }
         if appIsBackgrounded, oldState.call != nil,
            reconciledState.call == nil || reconciledState.call?.phase == "ended" {
             appBackgrounded()
@@ -3401,6 +3515,40 @@ final class AppManager: ObservableObject {
 #endif
     }
 
+    private var rustCoreStartupFailed: Bool {
+        state.account == nil && !(state.toast?.isEmpty ?? true)
+    }
+
+    private func handleFailedRustCoreDuringRestore(allowRecovery: Bool) -> Bool {
+        guard rustCoreStartupFailed else { return false }
+        if allowRecovery {
+            recoverFailedRustClientForDeferredRestore()
+            return true
+        }
+#if os(iOS)
+        if !UIApplication.shared.isProtectedDataAvailable {
+            deferredSecretStoreRestore = true
+            persistedRestoreInFlight = false
+            bootstrapInFlight = true
+            appendClientDebugLog(
+                category: "session.restore",
+                detail: "core_startup_failed_while_protected_data_unavailable"
+            )
+            return true
+        }
+#endif
+        // Startup already failed in Rust (e.g. locked data directory). Settle
+        // bootstrap immediately so the error toast is visible instead of
+        // hanging on the loading overlay forever.
+        deferredSecretStoreRestore = false
+        persistedRestoreInFlight = false
+        bootstrapInFlight = false
+        if let toast = state.toast, !toast.isEmpty {
+            showToast(toast)
+        }
+        return true
+    }
+
     func retryDeferredSecretStoreRestoreIfNeeded() {
         guard deferredSecretStoreRestore,
               !localResetInFlight,
@@ -3431,6 +3579,7 @@ final class AppManager: ObservableObject {
                 return
             }
             let nextRust = makeRustClient()
+            AppPaths.prepareDataDirForBackgroundNotificationReads(dataDir, fileManager: fileManager)
             let nextReconciler = UpdateBridge(owner: self, generation: generation)
             reconciler = nextReconciler
             rust = nextRust
@@ -3449,27 +3598,41 @@ final class AppManager: ObservableObject {
     private func restorePersistedSession(allowCoreRecoveryOnDispatchFailure: Bool = false) -> Bool {
         guard !localResetInFlight else { return false }
         // Native restore only rehydrates secure inputs. Rust rebuilds the authoritative app state.
-        switch pendingDeviceLinkSecretStore.loadPendingDeviceLinkResult() {
+        let pendingLinkResult = pendingDeviceLinkSecretStore.loadPendingDeviceLinkResult()
+        let storedBundleResult = secretStore.loadResult()
+
+        switch pendingLinkResult {
         case .found(let link):
-            deferredSecretStoreRestore = false
-            persistedRestoreInFlight = true
-            let dispatched = dispatchToRust(.restorePendingDeviceLink(
-                deviceNsec: link.deviceNsec,
-                approvalBootstrapJson: link.approvalBootstrapJson
-            ))
-            if !dispatched && allowCoreRecoveryOnDispatchFailure {
-                recoverFailedRustClientForDeferredRestore()
-                return false
+            // If this exact pending link already completed and saved its account
+            // bundle before a crash prevented clearing the pending entry, clean
+            // up the stale entry and restore the signed-in account directly.
+            if case .found(let existingBundle) = storedBundleResult,
+               existingBundle.deviceNsec == link.deviceNsec {
+                pendingDeviceLinkSecretStore.clear()
+            } else {
+                if handleFailedRustCoreDuringRestore(allowRecovery: allowCoreRecoveryOnDispatchFailure) {
+                    return false
+                }
+                deferredSecretStoreRestore = false
+                persistedRestoreInFlight = true
+                let dispatched = dispatchToRust(.restorePendingDeviceLink(
+                    deviceNsec: link.deviceNsec,
+                    approvalBootstrapJson: link.approvalBootstrapJson
+                ))
+                if !dispatched && allowCoreRecoveryOnDispatchFailure {
+                    recoverFailedRustClientForDeferredRestore()
+                    return false
+                }
+                startupLifecycle.restoreDispatchFinished(
+                    dispatched: dispatched, backgrounded: appIsBackgrounded,
+                    nativeRestoringObserved: state.busy.restoringSession
+                )
+                if !dispatched {
+                    persistedRestoreInFlight = false
+                    bootstrapInFlight = false
+                }
+                return dispatched
             }
-            startupLifecycle.restoreDispatchFinished(
-                dispatched: dispatched, backgrounded: appIsBackgrounded,
-                nativeRestoringObserved: state.busy.restoringSession
-            )
-            if !dispatched {
-                persistedRestoreInFlight = false
-                bootstrapInFlight = false
-            }
-            return dispatched
         case .unavailable(let status):
             deferredSecretStoreRestore = true
             persistedRestoreInFlight = false
@@ -3483,8 +3646,11 @@ final class AppManager: ObservableObject {
             break
         }
         let bundle: StoredAccountBundle
-        switch secretStore.loadResult() {
+        switch storedBundleResult {
         case .found(let loaded):
+            if handleFailedRustCoreDuringRestore(allowRecovery: allowCoreRecoveryOnDispatchFailure) {
+                return false
+            }
             deferredSecretStoreRestore = false
             bundle = loaded
         case .unavailable(let status):
@@ -3501,6 +3667,9 @@ final class AppManager: ObservableObject {
             storedAccountBundle = nil
             persistedRestoreInFlight = false
             bootstrapInFlight = false
+            if let toast = state.toast, !toast.isEmpty {
+                showToast(toast)
+            }
             appendClientDebugLog(category: "session.restore", detail: "stored_bundle_loaded=false")
             return false
         }
@@ -3508,7 +3677,7 @@ final class AppManager: ObservableObject {
             category: "session.restore",
             detail: "stored_bundle_loaded=true has_owner_nsec=\(bundle.ownerNsec?.isEmpty == false)"
         )
-        secretStore.save(bundle)
+        _ = secretStore.saveResult(bundle)
         storedAccountBundle = bundle
         persistedRestoreInFlight = true
         let dispatched = dispatchToRust(

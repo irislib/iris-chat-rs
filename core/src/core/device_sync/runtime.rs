@@ -51,6 +51,9 @@ impl AppCore {
     }
 
     pub(in crate::core) fn reconcile_device_sync(&mut self) {
+        if self.suspended && !self.keep_background_ble() {
+            return;
+        }
         if self.apply_current_device_labels_to_local_app_keys(false) {
             self.persist_best_effort();
         }

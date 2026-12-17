@@ -518,3 +518,92 @@ fn relogging_same_account_via_signer_login_preserves_local_chats_and_groups() {
         .any(|t| t.chat_id == chat_id && t.messages.iter().any(|m| m.body == "survives relogin")));
     assert!(persisted.groups.iter().any(|g| g.group_id == "family-group"));
 }
+
+#[test]
+fn signer_login_completes_when_fetch_and_publish_finish_while_suspended() {
+    let relay = crate::local_relay::TestRelay::start();
+    let owner = Keys::generate();
+    let temp = tempfile::TempDir::new().unwrap();
+    let (mut core, messages, updates) = signer_test_core(temp.path(), vec![relay.url().into()]);
+
+    core.handle_action(AppAction::BeginSignerLogin {
+        owner_pubkey_hex: owner.public_key().to_hex(),
+    });
+    assert!(core.pending_remote_signer.is_none());
+    assert!(core.pending_signer_login.is_some());
+
+    // Simulate Android suspending the app while the user switches to a NIP-55
+    // signer app before roster fetch completes.
+    assert!(core.prepare_for_suspend());
+    assert!(core.suspended);
+    let mut deferred_fetch = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !deferred_fetch && std::time::Instant::now() < deadline {
+        if let Ok(CoreMsg::Internal(event)) = messages.recv_timeout(Duration::from_millis(50)) {
+            if matches!(*event, InternalEvent::SignerLoginFetched { .. }) {
+                deferred_fetch = true;
+            }
+            core.handle_internal(*event);
+        }
+    }
+    assert!(
+        deferred_fetch,
+        "expected SignerLoginFetched while suspended"
+    );
+
+    // Foregrounding must replay the deferred fetch and request a signature.
+    core.handle_action(AppAction::AppForegrounded);
+    assert!(!core.suspended);
+    let (request_id, unsigned) = updates
+        .try_iter()
+        .find_map(|update| match update {
+            AppUpdate::SignerLoginSignEvent {
+                request_id,
+                unsigned_event_json,
+                ..
+            } => Some((
+                request_id,
+                serde_json::from_str::<UnsignedEvent>(&unsigned_event_json).unwrap(),
+            )),
+            _ => None,
+        })
+        .expect("foreground must replay deferred SignerLoginFetched");
+
+    let signed = unsigned.sign_with_keys(&owner).unwrap();
+    core.handle_action(AppAction::CompleteSignerLogin {
+        request_id,
+        signed_event_json: serde_json::to_string(&signed).unwrap(),
+    });
+
+    // Suspend again while relay publication is in flight.
+    assert!(core.prepare_for_suspend());
+    assert!(core.suspended);
+    let mut deferred_publish = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !deferred_publish && std::time::Instant::now() < deadline {
+        if let Ok(CoreMsg::Internal(event)) = messages.recv_timeout(Duration::from_millis(50)) {
+            if matches!(*event, InternalEvent::SignerLoginPublished { .. }) {
+                deferred_publish = true;
+            }
+            core.handle_internal(*event);
+        }
+    }
+    assert!(
+        deferred_publish,
+        "expected SignerLoginPublished while suspended"
+    );
+    assert!(core.logged_in.is_none());
+
+    // Foregrounding must replay the deferred publish result and finish sign-in.
+    core.handle_action(AppAction::AppForegrounded);
+    assert!(!core.suspended);
+    assert!(!core.state.busy.restoring_session);
+    assert!(core.state.toast.is_none(), "{:?}", core.state.toast);
+    assert_eq!(
+        core.logged_in
+            .as_ref()
+            .expect("logged in after resume")
+            .authorization_state,
+        LocalAuthorizationState::Authorized
+    );
+}

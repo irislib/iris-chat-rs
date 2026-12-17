@@ -659,6 +659,7 @@ pub struct AppCore {
     protocol_engine: Option<ProtocolEngine>,
     pub(crate) startup_restore: Arc<startup_restore::StartupRestoreControl>,
     deferred_startup_restore: Option<AppAction>,
+    pending_session_startup_follow_up: bool,
     pending_linked_device: Option<PendingLinkedDeviceState>,
     pending_signer_login: Option<account_signer::PendingSignerLogin>,
     pending_remote_signer: Option<remote_signer::PendingRemoteSigner>,

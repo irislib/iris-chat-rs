@@ -726,3 +726,130 @@ fn share_send_cleans_up_staged_attachment_on_blossom_failure_without_committing_
         "failed Blossom upload must not commit a chat message"
     );
 }
+
+#[test]
+fn silent_push_while_suspended_reloads_share_extension_write_without_clobbering_ratchet() {
+    let relay = TestRelay::start();
+    let (mut alice, alice_dir, alice_owner, alice_device, mut bob, _bob_dir, bob_owner, _bob_device) =
+        setup_paired_dm_cores("share-send-silent-push", relay.url());
+
+    // Suspend Alice's main core (releases active-core.lock).
+    assert!(alice.prepare_for_suspend());
+    assert!(alice.suspended);
+    assert!(alice.active_core_lock.is_none());
+
+    // Share Extension sends a message while Alice is suspended, advancing the
+    // ratchet in SQLite and bumping external_write_version.
+    let response = send_shared_content_with_options(
+        ShareSendRequest {
+            data_dir: alice_dir.path().to_string_lossy().into_owned(),
+            owner_nsec: Some(alice_owner.secret_key().to_bech32().expect("owner nsec")),
+            owner_pubkey_hex: alice_owner.public_key().to_hex(),
+            device_nsec: alice_device.secret_key().to_bech32().expect("device nsec"),
+            chat_ids: vec![bob_owner.public_key().to_hex()],
+            text: "sent from share sheet before push".to_string(),
+            attachments: Vec::new(),
+            retry_event_ids: Vec::new(),
+        },
+        None,
+        Duration::from_secs(5),
+        &|_, _, _| {},
+        &|| false,
+    );
+    assert_eq!(response.status, "sent", "error={:?}", response.error);
+
+    // Deliver the Share Extension's outer event to Bob, then have Bob reply.
+    for raw in relay.events() {
+        if let Ok(event) = serde_json::from_value::<Event>(raw) {
+            if event.kind.as_u16() as u32 == MESSAGE_EVENT_KIND {
+                bob.handle_relay_event(event);
+            }
+        }
+    }
+    assert!(
+        bob.threads[&alice_owner.public_key().to_hex()]
+            .messages
+            .iter()
+            .any(|m| m.body == "sent from share sheet before push"),
+        "bob should decrypt share extension message"
+    );
+
+    bob.pending_relay_publishes.clear();
+    bob.handle_action(AppAction::SendMessage {
+        chat_id: alice_owner.public_key().to_hex(),
+        text: "bob reply over silent push".to_string(),
+    });
+    let bob_reply_event = pending_events_with_kind(&bob, MESSAGE_EVENT_KIND)
+        .into_iter()
+        .next()
+        .expect("bob reply outer event");
+    let push_payload = serde_json::json!({ "event": bob_reply_event }).to_string();
+
+    // Deliver Bob's reply to Alice as a silent push while Alice is STILL suspended.
+    alice.ingest_mobile_push_payload(&push_payload);
+    assert!(
+        alice.suspended,
+        "non-call silent push must keep core suspended"
+    );
+    assert!(
+        alice.active_core_lock.is_none(),
+        "non-call silent push must release active-core.lock before returning"
+    );
+    assert!(
+        alice.device_sync.is_none(),
+        "reloading during a suspended silent push must not start background FIPS"
+    );
+
+    // Both the Share Extension message and Bob's silent-push reply must be present.
+    let alice_messages = &alice.threads[&bob_owner.public_key().to_hex()].messages;
+    assert!(
+        alice_messages
+            .iter()
+            .any(|m| m.body == "sent from share sheet before push"),
+        "silent push must preserve Share Extension message"
+    );
+    assert!(
+        alice_messages
+            .iter()
+            .any(|m| m.body == "bob reply over silent push"),
+        "silent push must decrypt and persist Bob's reply"
+    );
+
+    // Foreground Alice and send a follow-up message to confirm ratchet continuity.
+    alice.handle_action(AppAction::AppForegrounded);
+    assert!(!alice.suspended);
+    alice.pending_relay_publishes.clear();
+    alice.handle_action(AppAction::SendMessage {
+        chat_id: bob_owner.public_key().to_hex(),
+        text: "after silent push".to_string(),
+    });
+    for event in pending_events_with_kind(&alice, MESSAGE_EVENT_KIND) {
+        bob.handle_relay_event(event);
+    }
+    assert!(
+        bob.threads[&alice_owner.public_key().to_hex()]
+            .messages
+            .iter()
+            .any(|m| m.body == "after silent push"),
+        "follow-up message after suspended silent push must decrypt cleanly"
+    );
+}
+
+#[test]
+fn open_lookup_connection_configures_busy_timeout() {
+    let relay = TestRelay::start();
+    let (alice, alice_dir, _, _, _, _, _, _) =
+        setup_paired_dm_cores("lookup-busy-timeout", relay.url());
+    drop(alice);
+    let conn = crate::core::mobile_push::open_lookup_connection(
+        &alice_dir.path().to_string_lossy(),
+    )
+    .expect("open lookup connection");
+    let timeout_ms: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .expect("read busy_timeout");
+    assert!(
+        timeout_ms >= 500,
+        "lookup connection must configure busy_timeout to tolerate concurrent commits, got {timeout_ms}ms"
+    );
+}

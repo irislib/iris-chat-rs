@@ -462,6 +462,19 @@ final class ShareViewController: UIViewController {
                     self.complete()
                 }
             case .appActive:
+                if !retryEventIds.isEmpty {
+                    // Messages and ratchet state were already committed on disk during the
+                    // first attempt. Signal the active main app to reload and retry pending
+                    // publishes instead of handing off a fresh payload that would duplicate them.
+                    await MainActor.run {
+                        donatedEntries.forEach(self.donateChatInteraction)
+                        postShareExtensionDarwinNotification(shareExtensionStorageUpdatedNotificationName)
+                        self.finishAttempt()
+                        self.cleanupDraftFiles()
+                        self.complete()
+                    }
+                    return
+                }
                 await MainActor.run {
                     self.titleLabel.text = "Sending..."
                     self.statusLabel.text = "Sending..."
@@ -494,12 +507,18 @@ final class ShareViewController: UIViewController {
                 }
             case .cancelled:
                 await MainActor.run {
+                    if !result.retryEventIds.isEmpty || !retryEventIds.isEmpty {
+                        postShareExtensionDarwinNotification(shareExtensionStorageUpdatedNotificationName)
+                    }
                     self.finishAttempt()
                     self.cleanupDraftFiles()
                     self.complete()
                 }
             case .failed:
                 await MainActor.run {
+                    if !result.retryEventIds.isEmpty || !retryEventIds.isEmpty {
+                        postShareExtensionDarwinNotification(shareExtensionStorageUpdatedNotificationName)
+                    }
                     self.finishAttempt()
                     self.showFailure(
                         message: result.error ?? "Couldn’t send right now.",
