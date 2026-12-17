@@ -184,6 +184,7 @@ impl AppCore {
         let Some(incoming) = block_event_state(event) else {
             return false;
         };
+        let previous_visibility = self.capture_block_visibility_snapshot(&incoming.target);
         let policy = self
             .private_blocks
             .entry(incoming.target.clone())
@@ -258,6 +259,7 @@ impl AppCore {
                 thread.unread_count = 0;
             }
             self.cancel_direct_files_for_chat(&state.target);
+            self.remove_blocked_owner_from_group_calls(&state.target);
             if self.calls.active.is_some()
                 && self
                     .state
@@ -269,7 +271,7 @@ impl AppCore {
             }
         }
         if policy_changed || changed {
-            self.reconcile_threads_after_block_change(&state.target);
+            self.reconcile_threads_after_block_change(&state.target, previous_visibility);
         }
         if changed {
             self.bump_user_discovery_revision();
@@ -392,37 +394,162 @@ impl AppCore {
         }
     }
 
-    fn reconcile_threads_after_block_change(&mut self, target: &str) {
-        let affected_chats: Vec<String> =
-            self.threads
+    pub(super) fn current_blocked_intervals_json(&self) -> Option<String> {
+        if self.private_blocks.is_empty() {
+            return None;
+        }
+        let mut intervals = Vec::new();
+        for (author, policy) in &self.private_blocks {
+            for (since, until) in &policy.intervals {
+                intervals.push(serde_json::json!({
+                    "author": author,
+                    "since": since,
+                    "until": until,
+                }));
+            }
+        }
+        serde_json::to_string(&intervals).ok()
+    }
+
+    pub(super) fn current_hidden_group_authors_json(&self) -> Option<String> {
+        (self.preferences.hide_blocked_group_messages
+            && !self.preferences.blocked_owner_pubkeys.is_empty())
+        .then(|| serde_json::to_string(&self.preferences.blocked_owner_pubkeys).ok())
+        .flatten()
+    }
+
+    fn capture_block_visibility_snapshot(
+        &self,
+        target: &str,
+    ) -> BTreeMap<String, (u64, Option<Vec<String>>)> {
+        let affected_chats: Vec<String> = self
+            .threads
+            .keys()
+            .filter(|chat_id| chat_id.as_str() == target || is_group_chat_id(chat_id))
+            .cloned()
+            .collect();
+        self.capture_visibility_unread_tails(&affected_chats)
+    }
+
+    fn capture_visibility_unread_tails(
+        &self,
+        chat_ids: &[String],
+    ) -> BTreeMap<String, (u64, Option<Vec<String>>)> {
+        let mut snapshot = BTreeMap::new();
+        for chat_id in chat_ids {
+            let Some(thread) = self.threads.get(chat_id) else {
+                continue;
+            };
+            if thread.unread_count == 0 {
+                snapshot.insert(chat_id.clone(), (0, Some(Vec::new())));
+                continue;
+            }
+            let unread_window = usize::try_from(thread.unread_count).unwrap_or(usize::MAX);
+            let visible_unread_ids: Vec<String> = thread
+                .messages
                 .iter()
-                .filter_map(|(chat_id, thread)| {
-                    let touches_target = chat_id == target
-                        || thread.messages.iter().any(|message| {
-                            message.author_owner_pubkey_hex.as_deref() == Some(target)
-                        });
-                    touches_target.then(|| chat_id.clone())
+                .rev()
+                .filter(|message| {
+                    !message.is_outgoing
+                        && message.delivery != DeliveryState::Seen
+                        && !message.deleted_for_everyone
+                        && !self.message_is_hidden(chat_id, message)
                 })
+                .take(unread_window)
+                .map(|message| message.id.clone())
                 .collect();
+            let full_tail = visible_unread_ids.len() as u64 >= thread.unread_count;
+            snapshot.insert(
+                chat_id.clone(),
+                (thread.unread_count, full_tail.then_some(visible_unread_ids)),
+            );
+        }
+        snapshot
+    }
+
+    pub(super) fn reconcile_group_threads_after_hide_toggle(&mut self, enabled: bool) {
+        let group_chats: Vec<String> = self
+            .threads
+            .keys()
+            .filter(|chat_id| is_group_chat_id(chat_id))
+            .cloned()
+            .collect();
+        let previous = self.capture_visibility_unread_tails(&group_chats);
+        self.preferences.hide_blocked_group_messages = enabled;
+        self.reconcile_threads_after_visibility_change(group_chats, previous);
+    }
+
+    fn reconcile_threads_after_block_change(
+        &mut self,
+        target: &str,
+        previous: BTreeMap<String, (u64, Option<Vec<String>>)>,
+    ) {
+        let affected_chats: Vec<String> = self
+            .threads
+            .keys()
+            .filter(|chat_id| chat_id.as_str() == target || is_group_chat_id(chat_id))
+            .cloned()
+            .collect();
+        self.reconcile_threads_after_visibility_change(affected_chats, previous);
+    }
+
+    fn reconcile_threads_after_visibility_change(
+        &mut self,
+        affected_chats: Vec<String>,
+        previous: BTreeMap<String, (u64, Option<Vec<String>>)>,
+    ) {
+        if affected_chats.is_empty() {
+            return;
+        }
+        let hidden_group_authors_json = self.current_hidden_group_authors_json();
+        let intervals_json = self.current_blocked_intervals_json();
         for chat_id in affected_chats {
-            let (all_hidden, visible_updated_at, visible_unread) = {
+            let hidden_for_chat = is_group_chat_id(&chat_id)
+                .then_some(hidden_group_authors_json.as_deref())
+                .flatten();
+            let (visible_updated_at, final_unread) = {
                 let Some(thread) = self.threads.get(&chat_id) else {
                     continue;
                 };
-                let all_hidden = !thread.messages.is_empty()
-                    && thread
+                let (prev_unread, prev_visible_tail) = previous
+                    .get(&chat_id)
+                    .cloned()
+                    .unwrap_or((thread.unread_count, None));
+                let final_unread = if !is_group_chat_id(&chat_id)
+                    && self.is_owner_blocked(&chat_id)
+                {
+                    0
+                } else if prev_unread == 0 {
+                    0
+                } else if let Some(tail_ids) = prev_visible_tail {
+                    let tail_set: HashSet<&str> = tail_ids.iter().map(String::as_str).collect();
+                    thread
                         .messages
                         .iter()
-                        .all(|message| self.message_is_hidden(&chat_id, message));
-                (
-                    all_hidden,
-                    self.thread_visible_updated_at_secs(thread),
-                    self.thread_visible_unread_count(thread),
-                )
+                        .filter(|message| {
+                            tail_set.contains(message.id.as_str())
+                                && !self.message_is_hidden(&chat_id, message)
+                        })
+                        .count() as u64
+                } else {
+                    self.app_store
+                        .visible_unread_count_in_tail(
+                            &chat_id,
+                            prev_unread,
+                            hidden_for_chat,
+                            intervals_json.as_deref(),
+                        )
+                        .unwrap_or_else(|_| self.thread_visible_unread_count(thread))
+                        .min(prev_unread)
+                };
+                (self.thread_visible_updated_at_secs(thread), final_unread)
             };
-            if all_hidden {
-                self.hydrate_thread_from_storage(&chat_id);
-            }
+            self.hydrate_thread_from_storage_with_visibility(
+                &chat_id,
+                hidden_for_chat,
+                intervals_json.as_deref(),
+                false,
+            );
             let final_updated_at = self
                 .threads
                 .get(&chat_id)
@@ -430,7 +557,14 @@ impl AppCore {
                 .unwrap_or(visible_updated_at);
             if let Some(thread) = self.threads.get_mut(&chat_id) {
                 thread.updated_at_secs = final_updated_at;
-                thread.unread_count = thread.unread_count.min(visible_unread);
+                thread.unread_count = final_unread;
+            }
+            if let Err(error) = self.app_store.update_thread_unread_and_updated(
+                &chat_id,
+                final_unread,
+                final_updated_at,
+            ) {
+                self.push_debug_log("block.reconcile.storage_error", error.to_string());
             }
         }
     }

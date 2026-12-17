@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import VideoToolbox
 #if os(iOS)
 import CallKit
 #endif
@@ -37,6 +38,26 @@ private final class CallMediaProbe: IrisCallMediaHandling {
     func captureScreenFrame(callID: String, pixel: CVPixelBuffer, timestamp: UInt64) {}
 #endif
 }
+
+#if os(iOS)
+private final class SystemCallReporterProbe: IrisCallSystemCallReporting {
+    var incoming: [(uuid: UUID, caller: String?)] = []
+    var ended: [(uuid: UUID, reason: CXCallEndedReason)] = []
+
+    func reportNewIncomingCall(with uuid: UUID, update: CXCallUpdate, completion: @escaping (Error?) -> Void) {
+        incoming.append((uuid, update.localizedCallerName))
+        completion(nil)
+    }
+
+    func reportCall(with uuid: UUID, updated update: CXCallUpdate) {}
+
+    func reportCall(with uuid: UUID, endedAt dateEnded: Date?, reason endedReason: CXCallEndedReason) {
+        ended.append((uuid, endedReason))
+    }
+
+    func reportOutgoingCall(with uuid: UUID, connectedAt dateConnected: Date?) {}
+}
+#endif
 
 @MainActor
 private final class CallToneProbe: IrisCallTonePlaying {
@@ -901,7 +922,183 @@ final class CallControllerTests: XCTestCase {
         controller.flipCamera()
         XCTAssertEqual(probe.flipCameraCount, 1, "Flip must ignore taps while camera is off")
     }
+
+    @MainActor
+    func testPushInviteAlwaysReportsToCallKitOnDuplicatePostDeclineAndEnded() {
+        defer { IrisAudioActivity.setCallActive(false) }
+        let reporter = SystemCallReporterProbe()
+        let controller = IrisCallController(dispatch: { _ in }, showError: { XCTFail($0) }, mediaForTesting: CallMediaProbe())
+        controller.setSystemCallReporterForTesting(reporter)
+        var invite = connectedCall(id: "voip-call")
+        invite.phase = "incoming"
+        var completions = 0
+
+        controller.receivePushInvite(invite) { completions += 1 }
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(reporter.incoming.count, 1)
+        XCTAssertEqual(reporter.incoming[0].caller, "Alex")
+        XCTAssertTrue(reporter.ended.isEmpty)
+
+        // Duplicate VoIP push for the active call must still report to CallKit without ending the live call.
+        controller.receivePushInvite(invite) { completions += 1 }
+        XCTAssertEqual(completions, 2)
+        XCTAssertEqual(reporter.incoming.count, 2)
+        XCTAssertEqual(reporter.ended.count, 1)
+        XCTAssertEqual(reporter.ended[0].uuid, reporter.incoming[1].uuid)
+        XCTAssertEqual(reporter.ended[0].reason, .failed)
+        XCTAssertEqual(controller.call?.callId, invite.callId)
+
+        // Local decline followed by a late VoIP push for the same call must report unavailable and never revive it.
+        controller.end()
+        XCTAssertEqual(reporter.ended.count, 2)
+        XCTAssertEqual(reporter.ended[1].uuid, reporter.incoming[0].uuid)
+
+        controller.receivePushInvite(invite) { completions += 1 }
+        XCTAssertEqual(completions, 3)
+        XCTAssertEqual(reporter.incoming.count, 3)
+        XCTAssertEqual(reporter.ended.count, 3)
+        XCTAssertEqual(reporter.ended[2].uuid, reporter.incoming[2].uuid)
+        XCTAssertEqual(reporter.ended[2].reason, .failed)
+        XCTAssertNil(controller.call)
+        XCTAssertNil(controller.presentedCall)
+        controller.update(nil)
+        XCTAssertNil(controller.call)
+
+        // Already-ended push snapshot must still report to CallKit and run completion.
+        var endedInvite = connectedCall(id: "already-ended")
+        endedInvite.phase = "ended"
+        controller.receivePushInvite(endedInvite) { completions += 1 }
+        XCTAssertEqual(completions, 4)
+        XCTAssertEqual(reporter.incoming.count, 4)
+        XCTAssertEqual(reporter.ended.count, 4)
+        XCTAssertEqual(reporter.ended[3].uuid, reporter.incoming[3].uuid)
+        XCTAssertEqual(reporter.ended[3].reason, .failed)
+        XCTAssertNil(controller.call)
+    }
 #endif
+
+    @MainActor
+    func testEndClearsCallAndAudioActivityImmediatelyForSubsequentCalls() async {
+        defer { IrisAudioActivity.setCallActive(false) }
+        let started = expectation(description: "subsequent outgoing call starts")
+        let controller = IrisCallController(
+            dispatch: { action in
+                if case .startCall(chatId: "peer-2", video: false) = action { started.fulfill() }
+            },
+            showError: { XCTFail($0) },
+            mediaForTesting: CallMediaProbe(),
+            permissionAccess: IrisCallPermissions(status: { _ in .authorized })
+        )
+        var invite = connectedCall(id: "ephemeral-call")
+        invite.phase = "incoming"
+#if os(iOS)
+        controller.receivePushInvite(invite) {}
+#else
+        controller.update(invite)
+#endif
+        XCTAssertTrue(IrisAudioActivity.isCallActive)
+        XCTAssertEqual(controller.call?.callId, invite.callId)
+
+        controller.end()
+        XCTAssertFalse(IrisAudioActivity.isCallActive, "end() must immediately clear shared audio activity")
+        XCTAssertNil(controller.call, "end() must immediately clear stale call state")
+        XCTAssertNil(controller.presentedCall)
+
+        // Queued stale state for the ending call must not restore call or audio activity.
+        controller.update(invite)
+        XCTAssertFalse(IrisAudioActivity.isCallActive)
+        XCTAssertNil(controller.call)
+
+        // Subsequent outgoing call must not be blocked by the ended call.
+        controller.start(chatID: "peer-2", video: false)
+        await fulfillment(of: [started], timeout: 1)
+#if os(iOS)
+        controller.end()
+        var nextInvite = connectedCall(id: "next-push")
+        nextInvite.phase = "incoming"
+        var completed = false
+        controller.receivePushInvite(nextInvite) { completed = true }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(controller.call?.callId, "next-push")
+#endif
+    }
+
+    func testH264EncoderAndDecoderRecoverAfterSessionInvalidation() throws {
+        try CallVideoTestSupport.requireHardwareH264Encoder()
+        XCTAssertTrue(IrisH264Encoder.isRecoverableStatus(kVTInvalidSessionErr))
+        XCTAssertTrue(IrisH264Encoder.isRecoverableStatus(kVTVideoEncoderMalfunctionErr))
+        XCTAssertTrue(IrisH264Encoder.isRecoverableStatus(kVTVideoEncoderNotAvailableNowErr))
+        XCTAssertFalse(IrisH264Encoder.isRecoverableStatus(kVTCouldNotFindVideoEncoderErr))
+
+        var pixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 1280, 720, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixel), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixel)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), 128, CVPixelBufferGetDataSize(buffer))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+
+        let lock = NSLock()
+        var encodedPackets: [(data: Data, timestamp: UInt64, key: Bool)] = []
+        let encodedSem = DispatchSemaphore(value: 0)
+        let encoder = IrisH264Encoder { data, timestamp, key, _ in
+            lock.lock(); encodedPackets.append((data, timestamp, key)); lock.unlock()
+            encodedSem.signal()
+        }
+        defer { encoder.stop() }
+
+        try encoder.encode(buffer, timestampUs: 1_000_000)
+        XCTAssertEqual(encodedSem.wait(timeout: .now() + 5), .success)
+        let firstPacket = try XCTUnwrap(lock.withLock { encodedPackets.last })
+        XCTAssertTrue(firstPacket.key)
+
+        // Simulate iOS backgrounding invalidating the hardware compression session (-12903).
+        encoder.invalidateSessionForTesting()
+        XCTAssertNoThrow(try encoder.encode(buffer, timestampUs: 2_000_000))
+        try encoder.encode(buffer, timestampUs: 3_000_000)
+        XCTAssertEqual(encodedSem.wait(timeout: .now() + 5), .success)
+        let recoveredPacket = try XCTUnwrap(lock.withLock { encodedPackets.last })
+        XCTAssertTrue(recoveredPacket.key, "Recreated encoder session must emit a fresh IDR keyframe")
+
+        let decodeQueue = DispatchQueue(label: "test.h264.invalidation.decode")
+        let decodedFirst = expectation(description: "initial IDR decodes")
+        let decodedAfterInvalidation = expectation(description: "IDR with identical SPS/PPS decodes after invalidation")
+        var decodedCount = 0
+        let decoder = IrisH264Decoder { _, _ in
+            let count = lock.withLock { decodedCount += 1; return decodedCount }
+            if count == 1 { decodedFirst.fulfill() }
+            else if count == 2 { decodedAfterInvalidation.fulfill() }
+        }
+        defer { decodeQueue.sync { decoder.stop() } }
+
+        decodeQueue.sync {
+            XCTAssertTrue(decoder.decode(firstPacket.data, timestampUs: firstPacket.timestamp, keyFrame: true))
+        }
+        wait(for: [decodedFirst], timeout: 5)
+
+        // Simulate iOS backgrounding invalidating the hardware decompression session (-12903).
+        decodeQueue.sync {
+            decoder.invalidateSessionForTesting()
+            XCTAssertFalse(decoder.decode(recoveredPacket.data, timestampUs: 3_000_000, keyFrame: true),
+                           "Invalidated session must fail once to tear down and trigger a keyframe refresh")
+            XCTAssertTrue(decoder.decode(recoveredPacket.data, timestampUs: 4_000_000, keyFrame: true),
+                          "Next IDR with identical SPS/PPS must recreate the decompression session")
+        }
+        wait(for: [decodedAfterInvalidation], timeout: 5)
+    }
+
+    func testCallControlBarLayoutFitsFiveButtonsOnCompactIphonesWithoutOverflow() {
+        for screenWidth: CGFloat in [375, 390, 402] {
+            let available = screenWidth - 48
+            let layout = IrisCallControlBarLayout.resolve(availableWidth: available, buttonCount: 5)
+            XCTAssertLessThanOrEqual(layout.totalWidth(buttonCount: 5), available,
+                                     "5-button call bar must not overflow \(Int(screenWidth))pt screen")
+            XCTAssertGreaterThanOrEqual(layout.buttonSize, 44)
+            XCTAssertGreaterThanOrEqual(layout.spacing, 12)
+        }
+        XCTAssertEqual(IrisCallControlBarLayout.resolve(availableWidth: 375 - 48, buttonCount: 4), .standard)
+        XCTAssertEqual(IrisCallControlBarLayout.resolve(availableWidth: 440 - 48, buttonCount: 5), .standard)
+    }
 
     private func connectedCall(id: String) -> CallSnapshot {
         CallSnapshot(outgoing: false, targetBitrateBps: 2_000_000, keyFrameGeneration: 0,

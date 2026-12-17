@@ -259,10 +259,37 @@ impl AppCore {
             }
         };
         self.app_store.seed_loaded_thread(&persisted);
-        self.merge_persisted_thread(persisted)
+        self.merge_persisted_thread(persisted, true)
     }
 
-    fn merge_persisted_thread(&mut self, persisted: PersistedThread) -> bool {
+    pub(super) fn hydrate_thread_from_storage_with_visibility(
+        &mut self,
+        chat_id: &str,
+        hidden_authors_json: Option<&str>,
+        blocked_intervals_json: Option<&str>,
+        merge_unread: bool,
+    ) -> bool {
+        let persisted = match self.app_store.load_thread_with_visibility(
+            chat_id,
+            OPEN_CHAT_MESSAGES_PER_PAGE,
+            hidden_authors_json,
+            blocked_intervals_json,
+        ) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => return false,
+            Err(error) => {
+                self.push_debug_log(
+                    "storage.thread.hydrate.error",
+                    format!("chat_id={chat_id} error={error}"),
+                );
+                return false;
+            }
+        };
+        self.app_store.seed_loaded_thread(&persisted);
+        self.merge_persisted_thread(persisted, merge_unread)
+    }
+
+    fn merge_persisted_thread(&mut self, persisted: PersistedThread, merge_unread: bool) -> bool {
         let chat_id = persisted.chat_id.clone();
         let mut changed = false;
         let persisted_updated_at_secs = persisted.updated_at_secs.max(
@@ -288,7 +315,7 @@ impl AppCore {
                 draft: persisted.draft.clone(),
             }
         });
-        if persisted.unread_count > thread.unread_count {
+        if merge_unread && persisted.unread_count > thread.unread_count {
             thread.unread_count = persisted.unread_count;
             changed = true;
         }
@@ -795,6 +822,8 @@ impl AppCore {
         author_owner_pubkey_hex: Option<String>,
         source_event_id: Option<String>,
     ) {
+        let created_at_secs = clamp_safe_unix_secs(created_at_secs);
+        let expires_at_secs = expires_at_secs.map(clamp_safe_unix_secs);
         if self.chat_activity_is_deleted(chat_id, created_at_secs) {
             return;
         }
@@ -843,8 +872,27 @@ impl AppCore {
         });
         let already_seen =
             self.message_was_seen_on_own_device(chat_id, created_at_secs, &message_id);
-        let should_count_unread = !already_seen && !self.is_chat_visible(chat_id);
-        let (body, attachments) = extract_message_attachments(&body);
+        let already_deleted_for_everyone =
+            author_owner_pubkey_hex.as_deref().is_some_and(|author_hex| {
+                let now_secs = unix_now().get();
+                self.message_mutation_records(chat_id, &message_id)
+                    .iter()
+                    .any(|mutation| {
+                        mutation.operation == "delete"
+                            && mutation.author == author_hex
+                            && mutation.created_at >= created_at_secs
+                            && mutation
+                                .expires_at
+                                .is_none_or(|expiry| expiry > now_secs)
+                    })
+            });
+        let should_count_unread =
+            !already_seen && !already_deleted_for_everyone && !self.is_chat_visible(chat_id);
+        let (body, attachments) = if already_deleted_for_everyone {
+            (String::new(), Vec::new())
+        } else {
+            extract_message_attachments(&body)
+        };
         let mut delivery_trace = delivery_trace_for_source_event(source_event_id.as_deref());
         if let Some(channel) = source_event_id
             .as_ref()
@@ -854,7 +902,7 @@ impl AppCore {
         }
         let message = ChatMessageSnapshot {
             edit_history: Vec::new(),
-            deleted_for_everyone: false,
+            deleted_for_everyone: already_deleted_for_everyone,
             system_notice_owner_pubkey_hex: None,
             direct_transfer: None,
             call: None,
@@ -887,18 +935,26 @@ impl AppCore {
                 .or_insert_with(|| ThreadRecord {
                     chat_id: chat_id.to_string(),
                     unread_count: 0,
-                    updated_at_secs: created_at_secs,
+                    updated_at_secs: if already_deleted_for_everyone {
+                        0
+                    } else {
+                        created_at_secs
+                    },
                     messages: Vec::new(),
                     draft: String::new(),
                 });
             if should_count_unread {
                 thread.unread_count = thread.unread_count.saturating_add(1);
             }
-            thread.updated_at_secs = thread.updated_at_secs.max(created_at_secs);
+            if !already_deleted_for_everyone {
+                thread.updated_at_secs = thread.updated_at_secs.max(created_at_secs);
+            }
             thread.insert_message_sorted(message.clone());
             (thread.unread_count, thread.updated_at_secs)
         };
-        self.bump_typing_floor(chat_id, created_at_secs);
+        if !already_deleted_for_everyone {
+            self.bump_typing_floor(chat_id, created_at_secs);
+        }
         if expires_at_secs.is_some() {
             self.schedule_next_message_expiry();
         }
@@ -1016,6 +1072,7 @@ impl AppCore {
         outer_event_id: Option<String>,
         outer_created_at_secs: u64,
     ) -> bool {
+        let outer_created_at_secs = clamp_safe_unix_secs(outer_created_at_secs);
         let is_supported_group_pairwise_payload =
             is_supported_group_pairwise_payload(content.as_bytes());
         let should_try_group_pairwise_payload = !looks_like_runtime_rumor(&content)
@@ -1155,7 +1212,7 @@ impl AppCore {
             );
         }
         let kind = runtime_rumor.kind;
-        let created_at_secs = runtime_rumor.created_at_secs;
+        let created_at_secs = clamp_safe_unix_secs(runtime_rumor.created_at_secs);
         let expires_at_secs = message_expiration_from_tags(runtime_rumor.tags.iter());
         let Some(local_owner) = self
             .logged_in
@@ -1181,6 +1238,8 @@ impl AppCore {
                         | REACTION_KIND
                         | TYPING_KIND
                         | RECEIPT_KIND
+                        | CHAT_SETTINGS_KIND
+                        | groups::GROUP_INVITE_JOIN_NOTICE_KIND
                         | MESSAGE_EDIT_KIND
                         | MESSAGE_DELETE_KIND
                 ))
@@ -1405,6 +1464,8 @@ impl AppCore {
         message_id: Option<String>,
         source_event_id: Option<String>,
     ) {
+        let created_at_secs = clamp_safe_unix_secs(created_at_secs);
+        let expires_at_secs = expires_at_secs.map(clamp_safe_unix_secs);
         if expires_at_secs.is_some_and(|expires_at| expires_at <= unix_now().get()) {
             return;
         }

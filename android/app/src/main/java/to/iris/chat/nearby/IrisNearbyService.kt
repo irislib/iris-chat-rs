@@ -120,10 +120,7 @@ class IrisNearbyService(context: Context) {
         syncMulticastLock()
     }
 
-    fun hasBluetoothPermission(): Boolean =
-        bluetoothPermissions().all {
-            ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED
-        }
+    fun hasBluetoothPermission(): Boolean = hasBluetoothPermission(appContext)
 
     fun hasLocalNetworkPermission(): Boolean = localNetworkPermissionGranted
 
@@ -203,17 +200,6 @@ class IrisNearbyService(context: Context) {
         }
     }
 
-    private fun bluetoothPermissions(): Array<String> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-            )
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-
     private fun localNetworkPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -221,3 +207,19 @@ class IrisNearbyService(context: Context) {
             emptyArray()
         }
 }
+
+internal fun bluetoothPermissions(sdkInt: Int = Build.VERSION.SDK_INT): Array<String> =
+    if (sdkInt >= Build.VERSION_CODES.S) {
+        arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.BLUETOOTH_ADVERTISE,
+        )
+    } else {
+        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+internal fun hasBluetoothPermission(context: Context): Boolean =
+    bluetoothPermissions().all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }

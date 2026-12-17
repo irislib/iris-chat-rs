@@ -50,23 +50,28 @@ pub fn render(state: &AppState, manager: &Rc<AppManager>) -> gtk::Widget {
 
     let manager_for_submit = manager.clone();
     let peer_for_submit = peer.clone();
-    submit.connect_clicked(move |btn| {
+    submit.connect_clicked(move |_| {
+        let busy = manager_for_submit.current_state().busy;
+        if busy.creating_chat || busy.accepting_invite {
+            return;
+        }
         let value = peer_for_submit.text().trim().to_string();
         if value.is_empty() {
             return;
         }
-        btn.set_sensitive(false);
         manager_for_submit.dispatch(chat_input_action(&value));
     });
 
     let manager_for_enter = manager.clone();
-    let submit_for_enter = submit.clone();
     peer.connect_activate(move |entry| {
-        let value = entry.text().trim().to_string();
-        if value.is_empty() || !submit_for_enter.is_sensitive() {
+        let busy = manager_for_enter.current_state().busy;
+        if busy.creating_chat || busy.accepting_invite {
             return;
         }
-        submit_for_enter.set_sensitive(false);
+        let value = entry.text().trim().to_string();
+        if value.is_empty() {
+            return;
+        }
         manager_for_enter.dispatch(chat_input_action(&value));
     });
 

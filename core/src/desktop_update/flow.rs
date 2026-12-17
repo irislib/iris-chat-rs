@@ -3,12 +3,14 @@
 //! finished view, and every network step has a time limit.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hashtree_updater::{DownloadCallback, DownloadEvent};
+use hashtree_updater::{DownloadCallback, DownloadEvent, HapsInstallInfo};
+use serde::{Deserialize, Serialize};
 
 use super::install::{self, Applied, InstallError, Relaunch};
 use super::store::{CheckOutcome, PendingUpdate, SavedDownload, SavedStatus, UpdateStore};
@@ -33,6 +35,74 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(65);
 /// How long to show the post-restart "Updated to vX" banner before clearing it.
 const UPDATED_NOTICE_DURATION: Duration = Duration::from_secs(20);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const HAPS_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(30);
+const HAPS_RELEASE_FILE: &str = "update-haps-release.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedHapsRelease {
+    version: String,
+    release_id: String,
+}
+
+fn load_saved_haps_release(state_dir: &Path, expected_version: &str) -> Option<String> {
+    let bytes = std::fs::read(state_dir.join(HAPS_RELEASE_FILE)).ok()?;
+    let saved: SavedHapsRelease = serde_json::from_slice(&bytes).ok()?;
+    (saved.version == expected_version && install::is_64_lower_hex(&saved.release_id))
+        .then_some(saved.release_id)
+}
+
+fn save_haps_release(state_dir: &Path, version: &str, release_id: &str) {
+    if !install::is_64_lower_hex(release_id) {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&SavedHapsRelease {
+        version: version.to_string(),
+        release_id: release_id.to_string(),
+    }) else {
+        return;
+    };
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let destination = state_dir.join(HAPS_RELEASE_FILE);
+    let part = super::unique_part_path(&destination);
+    if std::fs::write(&part, bytes).is_ok() {
+        let _ = super::replace_file_atomically(&part, &destination);
+    } else {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+fn clear_saved_haps_release(state_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir.join(HAPS_RELEASE_FILE));
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InstallRoute {
+    Haps(HapsInstallInfo),
+    HapsManagedBlocked,
+    Direct,
+}
+
+fn select_install_route(
+    manifest_override: Option<&str>,
+    haps_install: Option<HapsInstallInfo>,
+    is_haps_managed: bool,
+) -> InstallRoute {
+    if manifest_override
+        .filter(|value| !value.trim().is_empty())
+        .is_some()
+    {
+        return InstallRoute::Direct;
+    }
+    if let Some(info) = haps_install {
+        return InstallRoute::Haps(info);
+    }
+    if is_haps_managed {
+        return InstallRoute::HapsManagedBlocked;
+    }
+    InstallRoute::Direct
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OpenRequest {
@@ -109,6 +179,8 @@ struct State {
     stage: DesktopUpdateStage,
     /// The newest verified update that this app can install.
     available: Option<String>,
+    /// Verified Haps `kind 30078` release ID pinned for `available`.
+    haps_release_id: Option<String>,
     /// The verified download file on disk, if one exists.
     download_path: Option<PathBuf>,
     last_checked_secs: Option<u64>,
@@ -185,17 +257,20 @@ enum Waited<T> {
     TimedOut,
 }
 
-/// Run blocking network work on its own thread so a hung request cannot
-/// hold the flow past its limit.
+/// Run blocking network/subprocess work on its own thread with a cancellation
+/// flag so a timed-out step kills its child process instead of racing retries.
 fn run_with_limit<T, F>(name: &str, limit: Duration, work: F) -> Waited<anyhow::Result<T>>
 where
     T: Send + 'static,
-    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<T> + Send + 'static,
 {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
     let (sender, receiver) = mpsc::channel();
     let spawned = thread::Builder::new().name(name.into()).spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("update step stopped unexpectedly")));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(worker_cancel)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("update step stopped unexpectedly")));
         let _ = sender.send(result);
     });
     if let Err(error) = spawned {
@@ -203,7 +278,14 @@ where
     }
     match receiver.recv_timeout(limit) {
         Ok(result) => Waited::Done(result),
-        Err(_) => Waited::TimedOut,
+        Err(RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::Release);
+            // Allow killed child processes (curl/haps) a brief grace window to exit
+            // and clean up partial files before returning to the caller.
+            let _ = receiver.recv_timeout(Duration::from_millis(200));
+            Waited::TimedOut
+        }
+        Err(RecvTimeoutError::Disconnected) => Waited::TimedOut,
     }
 }
 
@@ -313,17 +395,22 @@ impl Updater {
         );
     }
 
-    fn update_run(&self, on_event: Option<DownloadCallback>) -> UpdateRun {
+    fn update_run(
+        &self,
+        on_event: Option<DownloadCallback>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> UpdateRun {
         UpdateRun {
             manifest_url: self.config.manifest_url.clone(),
             on_event,
+            cancel,
         }
     }
 
     /// Releases found through a manifest override are trusted by the person
     /// who set it; everything else must come from signed discovery.
     fn unverified(&self, result: &IrisDesktopUpdateResult) -> bool {
-        let overridden = self.update_run(None).manifest_override().is_some();
+        let overridden = self.update_run(None, None).manifest_override().is_some();
         !overridden && (!result.verified || result.source != SECURE_SOURCE_NAME)
     }
 
@@ -391,12 +478,32 @@ impl Updater {
     }
 
     fn run_check(self: Arc<Self>, attempt: u64) {
-        let run = self.update_run(None);
+        let manifest_url = self.config.manifest_url.clone();
         let outcome = run_with_limit(
             "iris-update-check-net",
             self.config.check_timeout,
-            move || run_app_update(UpdateOperation::Check, UpdateSource::Auto, &run),
+            move |cancel| {
+                let run = UpdateRun {
+                    manifest_url,
+                    on_event: None,
+                    cancel: Some(cancel),
+                };
+                run_app_update(UpdateOperation::Check, UpdateSource::Auto, &run)
+            },
         );
+        let checked_haps_release_id = match &outcome {
+            Waited::Done(Ok(result))
+                if result.ok
+                    && !self.unverified(result)
+                    && result.verified
+                    && result.source == SECURE_SOURCE_NAME
+                    && version_is_newer(&result.tag, &self.config.current_version)
+                    && !result.asset.is_empty() =>
+            {
+                super::cached_haps_release_id_for_tag(&result.tag)
+            }
+            _ => None,
+        };
         let downloaded_same = match &outcome {
             Waited::Done(Ok(result))
                 if result.ok
@@ -413,7 +520,7 @@ impl Updater {
             _ => None,
         };
         let checked_at = unix_timestamp();
-        let (should_install, clear_download, status_to_save) = {
+        let (should_install, clear_download, haps_release_update, status_to_save) = {
             let mut state = self.lock();
             if state.attempt != attempt {
                 return;
@@ -425,6 +532,9 @@ impl Updater {
             };
             let known = state.available.clone();
             let mut clear_download = false;
+            // None = leave persisted haps release unchanged (e.g. offline check failure);
+            // Some(None) = clear persisted haps release; Some(Some((v, id))) = persist.
+            let mut haps_release_update: Option<Option<(String, String)>> = None;
             let (stage, check_outcome, diagnostic) = match outcome {
                 Waited::TimedOut => (
                     failed(known, DesktopUpdateFailure::CheckTimedOut),
@@ -441,20 +551,26 @@ impl Updater {
                     CheckOutcome::CheckFailed,
                     result.error.clone(),
                 ),
-                Waited::Done(Ok(result)) if self.unverified(&result) => (
-                    failed(None, DesktopUpdateFailure::NotVerified),
-                    CheckOutcome::CheckFailed,
-                    Some(format!(
-                        "update came from {} without a signature",
-                        result.source
-                    )),
-                ),
+                Waited::Done(Ok(result)) if self.unverified(&result) => {
+                    state.haps_release_id = None;
+                    haps_release_update = Some(None);
+                    (
+                        failed(None, DesktopUpdateFailure::NotVerified),
+                        CheckOutcome::CheckFailed,
+                        Some(format!(
+                            "update came from {} without a signature",
+                            result.source
+                        )),
+                    )
+                }
                 Waited::Done(Ok(result)) => {
                     let newer = version_is_newer(&result.tag, &self.config.current_version);
                     if !newer {
                         clear_download = true;
                         state.available = None;
+                        state.haps_release_id = None;
                         state.download_path = None;
+                        haps_release_update = Some(None);
                         let stage = match &state.stage {
                             DesktopUpdateStage::Updated { version } if !manual => {
                                 DesktopUpdateStage::Updated {
@@ -466,7 +582,9 @@ impl Updater {
                         (stage, CheckOutcome::UpToDate, None)
                     } else if result.asset.is_empty() {
                         state.available = None;
+                        state.haps_release_id = None;
                         state.download_path = None;
+                        haps_release_update = Some(None);
                         (
                             failed(Some(result.tag), DesktopUpdateFailure::NoAppForComputer),
                             CheckOutcome::CheckFailed,
@@ -474,7 +592,13 @@ impl Updater {
                         )
                     } else if let Some(path) = downloaded_same {
                         state.available = Some(result.tag.clone());
+                        state.haps_release_id = checked_haps_release_id.clone();
                         state.download_path = Some(path);
+                        haps_release_update = Some(
+                            checked_haps_release_id
+                                .as_ref()
+                                .map(|id| (result.tag.clone(), id.clone())),
+                        );
                         (
                             DesktopUpdateStage::Downloaded {
                                 version: result.tag,
@@ -485,7 +609,13 @@ impl Updater {
                     } else {
                         clear_download = true;
                         state.available = Some(result.tag.clone());
+                        state.haps_release_id = checked_haps_release_id.clone();
                         state.download_path = None;
+                        haps_release_update = Some(
+                            checked_haps_release_id
+                                .as_ref()
+                                .map(|id| (result.tag.clone(), id.clone())),
+                        );
                         (
                             DesktopUpdateStage::Available {
                                 version: result.tag,
@@ -508,10 +638,23 @@ impl Updater {
             if diagnostic.is_some() {
                 state.diagnostic = diagnostic;
             }
-            (found && install_when_found, clear_download, status_to_save)
+            (
+                found && install_when_found,
+                clear_download,
+                haps_release_update,
+                status_to_save,
+            )
         };
         if clear_download {
             self.store.clear_download();
+        }
+        if let Some(update) = haps_release_update {
+            match update {
+                Some((ver, release_id)) => {
+                    save_haps_release(&self.config.state_dir, &ver, &release_id);
+                }
+                None => clear_saved_haps_release(&self.config.state_dir),
+            }
         }
         self.store.save_status(&status_to_save);
         self.emit();
@@ -553,39 +696,64 @@ impl Updater {
     }
 
     fn run_install(self: Arc<Self>, version: String, attempt: u64) {
-        if self.config.manifest_url.is_none() && hashtree_updater::current_haps_install().is_some() {
-            self.run_haps_install(version, attempt);
-            return;
+        let manifest_override = self.update_run(None, None).manifest_override();
+        match select_install_route(
+            manifest_override.as_deref(),
+            hashtree_updater::current_haps_install(),
+            hashtree_updater::is_haps_managed_install(),
+        ) {
+            InstallRoute::Haps(info) => {
+                self.run_haps_install(version, attempt, info);
+                return;
+            }
+            InstallRoute::HapsManagedBlocked => {
+                self.fail(
+                    Some(version),
+                    DesktopUpdateFailure::InstallFailed,
+                    "Iris Chat is managed by Haps; update it with `haps update` instead of replacing it in place.".into(),
+                );
+                return;
+            }
+            InstallRoute::Direct => {}
         }
         let is_default_subdir = self.config.download_dir == self.config.state_dir.join("downloads");
         ensure_download_dir(&self.config.download_dir, is_default_subdir);
-        let Some((result, total)) = self.download(&version) else {
+        let staging_dir = self
+            .config
+            .download_dir
+            .join(format!(".attempt-{}-{attempt}", std::process::id()));
+        ensure_download_dir(&staging_dir, true);
+        let Some((result, total)) = self.download(&version, &staging_dir) else {
+            let _ = std::fs::remove_dir_all(&staging_dir);
             return;
         };
         self.show(DesktopUpdateStage::Verifying {
             version: version.clone(),
         });
-        let fail = |failure, cause: String| self.fail(Some(version.clone()), failure, cause);
+        let fail = |failure, cause: String| {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            self.fail(Some(version.clone()), failure, cause);
+        };
         if self.unverified(&result) {
             return fail(
                 DesktopUpdateFailure::VerifyFailed,
                 "download did not come from a signed release".into(),
             );
         }
-        let Some(path) = result.path.clone().map(PathBuf::from) else {
+        let Some(staged_path) = result.path.clone().map(PathBuf::from) else {
             return fail(
                 DesktopUpdateFailure::VerifyFailed,
                 "download has no file".into(),
             );
         };
-        let verified_path = path.clone();
         let app_path = self.config.app_path.clone();
-        let prepared = run_with_limit("iris-update-verify", PREPARE_TIMEOUT, move || {
-            let prepared = install::prepare(&path, total)?;
+        let verify_path = staged_path.clone();
+        let prepared = run_with_limit("iris-update-verify", PREPARE_TIMEOUT, move |_cancel| {
+            let prepared = install::prepare(&verify_path, total)?;
             install::check_signature(app_path.as_deref(), &prepared)?;
             Ok(prepared)
         });
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Waited::Done(Ok(prepared)) => prepared,
             Waited::Done(Err(error)) => {
                 return fail(DesktopUpdateFailure::VerifyFailed, format!("{error:#}"))
@@ -597,6 +765,20 @@ impl Updater {
                 )
             }
         };
+        if self.lock().attempt != attempt {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return;
+        }
+        let verified_name = staged_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("iris-update");
+        let verified_path = self.config.download_dir.join(verified_name);
+        if let Err(error) = super::replace_file_atomically(&staged_path, &verified_path) {
+            return fail(DesktopUpdateFailure::InstallFailed, format!("{error:#}"));
+        }
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        prepared.set_file_path(verified_path.clone());
         self.lock().download_path = Some(verified_path.clone());
         self.show(DesktopUpdateStage::Installing {
             version: version.clone(),
@@ -647,13 +829,53 @@ impl Updater {
         self.spawn_close_watchdog(attempt, version);
     }
 
-    fn run_haps_install(self: Arc<Self>, version: String, attempt: u64) {
+    fn rollback_haps_if_activated(
+        info: &HapsInstallInfo,
+        applied: &hashtree_updater::HapsManagedUpdateResult,
+        cause: String,
+    ) -> String {
+        if !applied.updated || applied.release_id == info.current_release_id {
+            return cause;
+        }
+        let rb_info = info.clone();
+        match run_with_limit(
+            "iris-update-haps-rollback",
+            HAPS_ROLLBACK_TIMEOUT,
+            move |cancel| install::rollback_haps_install_cancellable(&rb_info, Some(&cancel)),
+        ) {
+            Waited::Done(Ok(())) => {
+                crate::perflog!(
+                    "desktop_update.haps.rollback ok package={} release={}",
+                    info.package_identity(),
+                    info.current_release_id
+                );
+                cause
+            }
+            Waited::Done(Err(rb_err)) => {
+                crate::perflog!(
+                    "desktop_update.haps.rollback failed package={} error={rb_err:#}",
+                    info.package_identity()
+                );
+                format!("{cause}; rollback to {} failed: {rb_err:#}", info.current_release_id)
+            }
+            Waited::TimedOut => {
+                crate::perflog!(
+                    "desktop_update.haps.rollback timeout package={}",
+                    info.package_identity()
+                );
+                format!("{cause}; rollback to {} timed out", info.current_release_id)
+            }
+        }
+    }
+
+    fn run_haps_install(self: Arc<Self>, version: String, attempt: u64, info: HapsInstallInfo) {
         let fail = |failure, cause: String| self.fail(Some(version.clone()), failure, cause);
-        let release_id = super::cached_haps_release_id();
+        let release_id = super::cached_haps_release_id_for_tag(&version)
+            .or_else(|| self.lock().haps_release_id.clone());
         let limit = self.config.fetch_timeout + self.config.stall_timeout;
-        let applied = match run_with_limit("iris-update-haps", limit, move || {
-            hashtree_updater::apply_haps_managed_update(release_id.as_deref())
-                .map_err(anyhow::Error::from)
+        let run_info = info.clone();
+        let applied = match run_with_limit("iris-update-haps", limit, move |cancel| {
+            install::apply_haps_update_cancellable(&run_info, release_id.as_deref(), Some(&cancel))
         }) {
             Waited::Done(Ok(applied)) => applied,
             Waited::Done(Err(error)) => {
@@ -671,17 +893,19 @@ impl Updater {
             .clone()
             .or_else(|| applied.command_path(Some("iris-chat")).map(Path::to_path_buf))
         else {
-            return fail(
-                DesktopUpdateFailure::InstallFailed,
+            let cause = Self::rollback_haps_if_activated(
+                &info,
+                &applied,
                 "Haps update succeeded but reported no launchable app path".into(),
             );
+            return fail(DesktopUpdateFailure::InstallFailed, cause);
         };
         self.show(DesktopUpdateStage::Verifying {
             version: version.clone(),
         });
         let app_path = self.config.app_path.clone();
         let check_target = launch_target.clone();
-        match run_with_limit("iris-update-haps-verify", PREPARE_TIMEOUT, move || {
+        match run_with_limit("iris-update-haps-verify", PREPARE_TIMEOUT, move |_cancel| {
             #[cfg(target_os = "macos")]
             {
                 install::check_existing_bundle_signature(app_path.as_deref(), &check_target)
@@ -699,20 +923,24 @@ impl Updater {
         }) {
             Waited::Done(Ok(())) => {}
             Waited::Done(Err(error)) => {
-                return fail(DesktopUpdateFailure::VerifyFailed, format!("{error:#}"));
+                let cause = Self::rollback_haps_if_activated(&info, &applied, format!("{error:#}"));
+                return fail(DesktopUpdateFailure::VerifyFailed, cause);
             }
             Waited::TimedOut => {
-                return fail(
-                    DesktopUpdateFailure::VerifyFailed,
+                let cause = Self::rollback_haps_if_activated(
+                    &info,
+                    &applied,
                     "checking the updated app took too long".into(),
                 );
+                return fail(DesktopUpdateFailure::VerifyFailed, cause);
             }
         }
         self.show(DesktopUpdateStage::Installing {
             version: version.clone(),
         });
         if let Err(error) = install::relaunch_haps_target(&self.config.relaunch, &launch_target) {
-            return fail(DesktopUpdateFailure::InstallFailed, format!("{error:#}"));
+            let cause = Self::rollback_haps_if_activated(&info, &applied, format!("{error:#}"));
+            return fail(DesktopUpdateFailure::InstallFailed, cause);
         }
         self.store.mark_pending(&PendingUpdate {
             version: version.clone(),
@@ -771,7 +999,12 @@ impl Updater {
 
     /// Fetch and download with progress. Returns None after reporting a
     /// failure or timeout.
-    fn download(&self, version: &str) -> Option<(IrisDesktopUpdateResult, Option<u64>)> {
+    fn download(
+        &self,
+        version: &str,
+        target_dir: &Path,
+    ) -> Option<(IrisDesktopUpdateResult, Option<u64>)> {
+        let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel::<Flow>();
         let events = Mutex::new(sender.clone());
         let on_event: DownloadCallback = Arc::new(move |event| {
@@ -779,8 +1012,10 @@ impl Updater {
                 let _ = events.send(Flow::Download(event));
             }
         });
-        let run = self.update_run(Some(on_event));
-        let download_dir = self.config.download_dir.clone();
+        let run = self.update_run(Some(on_event), Some(Arc::clone(&cancel)));
+        let download_dir = target_dir.to_path_buf();
+        let cleanup_dir = target_dir.to_path_buf();
+        let cleanup_cancel = Arc::clone(&cancel);
         let spawned = thread::Builder::new()
             .name("iris-update-download".into())
             .spawn(move || {
@@ -794,9 +1029,21 @@ impl Updater {
                     )
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("download stopped unexpectedly")));
+                if cleanup_cancel.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_dir_all(&cleanup_dir);
+                }
                 let _ = sender.send(Flow::Done(result));
             });
         let failed = |failure, cause: String| {
+            cancel.store(true, Ordering::Release);
+            // Allow a cancelled curl/worker a short window to terminate and reap.
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                match receiver.recv_timeout(remaining) {
+                    Ok(Flow::Done(_)) | Err(_) => break,
+                    Ok(Flow::Download(_)) => continue,
+                }
+            }
             self.fail(Some(version.to_string()), failure, cause);
             None
         };
@@ -1045,6 +1292,7 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
     let mut state = State {
         stage: DesktopUpdateStage::Idle,
         available: None,
+        haps_release_id: None,
         download_path: None,
         last_checked_secs: None,
         diagnostic: None,
@@ -1060,6 +1308,7 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
         state.stage = match (saved.outcome, still_newer) {
             (CheckOutcome::Available, Some(version)) => {
                 state.available = Some(version.to_string());
+                state.haps_release_id = load_saved_haps_release(&config.state_dir, version);
                 DesktopUpdateStage::Available {
                     version: version.to_string(),
                 }
@@ -1074,6 +1323,8 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
             && download_path.is_file()
         {
             state.available = Some(saved_download.version.clone());
+            state.haps_release_id =
+                load_saved_haps_release(&config.state_dir, &saved_download.version);
             state.download_path = Some(download_path);
             state.stage = DesktopUpdateStage::Downloaded {
                 version: saved_download.version,
@@ -1085,6 +1336,7 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
     if let Some(pending) = store.take_pending(unix_timestamp()) {
         if version_is_newer(&pending.version, &config.current_version) {
             state.available = Some(pending.version.clone());
+            state.haps_release_id = load_saved_haps_release(&config.state_dir, &pending.version);
             state.download_path = pending
                 .download_path
                 .map(PathBuf::from)
@@ -1100,7 +1352,9 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
             };
         } else {
             store.clear_download();
+            clear_saved_haps_release(&config.state_dir);
             state.available = None;
+            state.haps_release_id = None;
             state.download_path = None;
             state.stage = DesktopUpdateStage::Updated {
                 version: pending.version,
@@ -1113,3 +1367,72 @@ fn restored_state(config: &UpdaterConfig, store: &UpdateStore) -> State {
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod haps_and_retry_tests {
+    use super::*;
+
+    #[test]
+    fn haps_release_pinning_persists_across_restart_and_install_route_honors_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let store = UpdateStore::new(state_dir.clone());
+        let pinned_id = "ab".repeat(32);
+
+        store.save_status(&SavedStatus {
+            checked_at: unix_timestamp(),
+            outcome: CheckOutcome::Available,
+            version: Some("v2099.1.1".to_string()),
+        });
+        save_haps_release(&state_dir, "v2099.1.1", &pinned_id);
+
+        let config = UpdaterConfig::production(state_dir.clone(), None);
+        let mut config = UpdaterConfig {
+            current_version: "2026.11.1".to_string(),
+            ..config
+        };
+        let restored = restored_state(&config, &store);
+        assert_eq!(restored.available.as_deref(), Some("v2099.1.1"));
+        assert_eq!(restored.haps_release_id.as_deref(), Some(pinned_id.as_str()));
+
+        // Mismatched version must NOT reuse a stale release ID.
+        assert!(load_saved_haps_release(&state_dir, "v2099.2.0").is_none());
+
+        // Completing the update clears the saved Haps release ID.
+        store.mark_pending(&PendingUpdate {
+            version: "v2099.1.1".to_string(),
+            from_version: "2026.11.1".to_string(),
+            started_at: unix_timestamp(),
+            download_path: None,
+        });
+        config.current_version = "2099.1.1".to_string();
+        let after_update = restored_state(&config, &store);
+        assert!(after_update.haps_release_id.is_none());
+        assert!(!state_dir.join(HAPS_RELEASE_FILE).exists());
+
+        // Route selection honors manifest override AND prevents HAPS_MANAGED_PACKAGE
+        // from ever falling through to in-place replacement.
+        let info = HapsInstallInfo {
+            home: dir.path().join("haps"),
+            publisher_hex: "aa".repeat(32),
+            package: "iris-chat".to_string(),
+            current_release_id: "11".repeat(32),
+        };
+        assert_eq!(
+            select_install_route(Some("file:///tmp/release.json"), Some(info.clone()), true),
+            InstallRoute::Direct
+        );
+        assert_eq!(
+            select_install_route(None, Some(info.clone()), true),
+            InstallRoute::Haps(info)
+        );
+        assert_eq!(
+            select_install_route(None, None, true),
+            InstallRoute::HapsManagedBlocked
+        );
+        assert_eq!(
+            select_install_route(None, None, false),
+            InstallRoute::Direct
+        );
+    }
+}

@@ -310,22 +310,28 @@ func prepareShareAttachmentsForDirectSend(_ attachments: [StoredShareAttachment]
     var inputs: [ShareSendAttachmentInput] = []
     do {
         for attachment in attachments {
-            let sourceURL = URL(fileURLWithPath: attachment.path)
-            let displayName = attachment.filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? sourceURL.lastPathComponent
-                : (attachment.filename as NSString).lastPathComponent
-            if let photo = try irisSharedPhotoForConversion(at: sourceURL, filename: displayName) {
-                if !createdTempDir {
-                    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                    createdTempDir = true
+            try autoreleasepool {
+                let sourceURL = URL(fileURLWithPath: attachment.path)
+                let displayName = attachment.filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? sourceURL.lastPathComponent
+                    : (attachment.filename as NSString).lastPathComponent
+                if let photo = try irisSharedPhotoForConversion(at: sourceURL, filename: displayName) {
+                    if !createdTempDir {
+                        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        createdTempDir = true
+                    }
+                    let baseName = (displayName as NSString).deletingPathExtension
+                    let convertedName = (baseName.isEmpty ? "photo" : baseName) + ".jpg"
+                    let destination = uniquePreparedURL(in: tempDir, filename: convertedName)
+                    try irisWriteSharedPhoto(
+                        photo,
+                        to: destination,
+                        maxPixelDimension: irisShareExtensionMaxPhotoDimension
+                    )
+                    inputs.append(ShareSendAttachmentInput(filePath: destination.path, filename: convertedName))
+                } else {
+                    inputs.append(ShareSendAttachmentInput(filePath: attachment.path, filename: displayName))
                 }
-                let baseName = (displayName as NSString).deletingPathExtension
-                let convertedName = (baseName.isEmpty ? "photo" : baseName) + ".jpg"
-                let destination = uniquePreparedURL(in: tempDir, filename: convertedName)
-                try irisWriteSharedPhoto(photo, to: destination)
-                inputs.append(ShareSendAttachmentInput(filePath: destination.path, filename: convertedName))
-            } else {
-                inputs.append(ShareSendAttachmentInput(filePath: attachment.path, filename: displayName))
             }
         }
         return PreparedShareAttachments(inputs: inputs, tempDirectory: createdTempDir ? tempDir : nil)

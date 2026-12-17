@@ -62,7 +62,13 @@ public partial class ChatView
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Padding = new Thickness(0),
         };
-        editNickname.Click += (_, _) => ShowNicknameEditor(chat);
+        editNickname.Click += (_, _) =>
+        {
+            var live = App.CurrentManager.CurrentChat is { } current && current.chatId == chat.chatId
+                ? current
+                : chat;
+            ShowNicknameEditor(live);
+        };
         stack.Children.Add(editNickname);
 
         var primaryName = string.IsNullOrWhiteSpace(chat.nickname) ? chat.displayName : chat.nickname;
@@ -107,6 +113,8 @@ public partial class ChatView
 
     private static void ShowNicknameEditor(CurrentChatSnapshot chat)
     {
+        var manager = App.CurrentManager;
+        var accountAtOpen = manager.Account?.publicKeyHex;
         var owner = Application.Current.Windows.OfType<Window>().FirstOrDefault(window => window.IsActive)
             ?? Application.Current.MainWindow;
         var dialog = new Window
@@ -196,13 +204,28 @@ public partial class ChatView
             };
             actions.Children.Add(remove);
         }
+        PropertyChangedEventHandler closeOnAccountChange = (_, e) =>
+        {
+            if ((string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(AppManager.State))
+                && (accountAtOpen == null || manager.Account?.publicKeyHex != accountAtOpen))
+            {
+                dialog.Close();
+            }
+        };
         stack.Children.Add(actions);
         dialog.Content = stack;
         dialog.Loaded += (_, _) =>
         {
+            manager.PropertyChanged += closeOnAccountChange;
+            if (accountAtOpen == null || manager.Account?.publicKeyHex != accountAtOpen)
+            {
+                dialog.Close();
+                return;
+            }
             input.Focus();
             input.SelectAll();
         };
+        dialog.Closed += (_, _) => manager.PropertyChanged -= closeOnAccountChange;
         dialog.ShowDialog();
     }
 

@@ -24,26 +24,36 @@ public static class PlatformClipboard
 
 public static class PlatformDocumentOpener
 {
-    private static readonly System.Collections.Generic.HashSet<string> DangerousOpenExtensions =
+    private static readonly System.Collections.Generic.HashSet<string> SafeDirectOpenExtensions =
         new(StringComparer.OrdinalIgnoreCase)
         {
-            ".exe", ".bat", ".cmd", ".com", ".pif", ".scr", ".msi", ".msp", ".mst",
-            ".lnk", ".url", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1",
-            ".psm1", ".psd1", ".hta", ".reg", ".inf", ".cpl", ".msc", ".jar",
-            ".appref-ms", ".iso", ".img", ".vhd", ".vhdx", ".chm", ".scf", ".shs",
-            ".application", ".gadget", ".dll", ".ocx", ".terminal", ".command",
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif",
+            ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac", ".oga", ".weba",
+            ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpeg", ".mpg", ".3gp",
+            ".pdf", ".txt", ".md", ".csv", ".log",
         };
+
+    public static bool CanOpenDirectly(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var fileName = Path.GetFileName(path);
+        var end = fileName.Length;
+        while (end > 0 && (fileName[end - 1] == '.' || char.IsWhiteSpace(fileName[end - 1])))
+            end--;
+        if (end == 0) return false;
+        var ext = Path.GetExtension(fileName[..end]);
+        return !string.IsNullOrEmpty(ext) && SafeDirectOpenExtensions.Contains(ext);
+    }
 
     public static bool Open(string path)
     {
         try
         {
             var fullPath = Path.GetFullPath(path);
-            var ext = Path.GetExtension(fullPath);
-            if (!string.IsNullOrEmpty(ext) && DangerousOpenExtensions.Contains(ext))
+            if (!CanOpenDirectly(fullPath))
             {
-                // Never directly execute received executable/script/shortcut files;
-                // reveal them in File Explorer so the user decides explicitly.
+                // Only directly open known-safe preview types; reveal everything
+                // else in File Explorer so the user decides explicitly.
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = "explorer.exe",

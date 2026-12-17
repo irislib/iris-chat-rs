@@ -95,7 +95,10 @@ impl AppCore {
                 )))
                 .is_err()
             {
-                let _ = std::fs::remove_dir_all(directory);
+                let _ = std::fs::remove_dir_all(&directory);
+                if let Some(parent) = directory.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
             }
         });
         Ok(())
@@ -424,19 +427,11 @@ impl AppCore {
     }
 
     fn remove_direct_sources(&self, record: &Record) {
-        let directory = self
-            .data_dir
-            .join("direct-files")
-            .join(&record.offer.id)
-            .join("send");
-        let _ = std::fs::remove_dir_all(directory);
+        remove_direct_staging_dir(&self.data_dir, &record.offer.id);
     }
 
     fn cleanup_direct_sources(&self, record: &mut Record) {
-        if record.is_sender
-            && !active(&record.status)
-            && record.status != DirectFileTransferStatus::Completed
-        {
+        if record.is_sender && !active(&record.status) {
             self.remove_direct_sources(record);
             record.paths.clear();
         }
@@ -503,6 +498,59 @@ impl AppCore {
             record.status = DirectFileTransferStatus::Cancelled;
             self.cleanup_direct_sources(&mut record);
             let _ = storage::save(&self.app_store.shared(), &record);
+        }
+    }
+
+    pub(super) fn surviving_direct_file_offer_ids(&self, chat: &str) -> HashSet<String> {
+        let mut keep = HashSet::new();
+        if let Some(thread) = self.threads.get(chat) {
+            for message in &thread.messages {
+                if let Some(offer) = parse(&message.body) {
+                    keep.insert(offer.id);
+                }
+            }
+        }
+        let db = self.app_store.shared();
+        if let Ok(conn) = db.lock() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT body FROM messages WHERE chat_id=?1 AND body LIKE 'iris-direct-file-v1:%'",
+            ) {
+                if let Ok(rows) = stmt.query_map([chat], |r| r.get::<_, String>(0)) {
+                    for body in rows.flatten() {
+                        if let Some(offer) = parse(&body) {
+                            keep.insert(offer.id);
+                        }
+                    }
+                }
+            }
+        }
+        keep
+    }
+
+    pub(super) fn delete_direct_files_for_chat(
+        &mut self,
+        chat: &str,
+        retain_offer_ids: Option<&HashSet<String>>,
+    ) {
+        let Ok(records) = storage::all(&self.app_store.shared()) else {
+            return;
+        };
+        for record in records.into_iter().filter(|r| {
+            r.chat_id == chat
+                && retain_offer_ids.is_none_or(|keep| !keep.contains(&r.offer.id))
+        }) {
+            if active(&record.status) {
+                if let Ok(tx) = self.direct_sender() {
+                    if record.is_sender {
+                        let _ = tx.restrict_offer(&record.offer.id, Vec::new());
+                    }
+                    let _ = tx.cancel(&record.offer.id);
+                }
+            }
+            if record.is_sender {
+                self.remove_direct_sources(&record);
+            }
+            let _ = storage::delete(&self.app_store.shared(), &record.offer.id);
         }
     }
 
@@ -680,6 +728,128 @@ pub(super) fn decorate(
     });
 }
 
-pub(super) fn interrupt_stored(db: &SharedConnection) {
+fn remove_direct_staging_dir(data_dir: &std::path::Path, id: &str) {
+    let transfer_dir = data_dir.join("direct-files").join(id);
+    let _ = std::fs::remove_dir_all(transfer_dir.join("send"));
+    let _ = std::fs::remove_dir(&transfer_dir);
+}
+
+pub(super) fn interrupt_stored(db: &SharedConnection, data_dir: &std::path::Path) {
     let _ = storage::interrupt(db, false);
+    let records = storage::all(db).unwrap_or_default();
+    let mut active_staging_ids = HashSet::new();
+    for mut record in records {
+        if record.is_sender && !active(&record.status) {
+            remove_direct_staging_dir(data_dir, &record.offer.id);
+            if !record.paths.is_empty() {
+                record.paths.clear();
+                let _ = storage::save(db, &record);
+            }
+        } else if record.is_sender && active(&record.status) {
+            active_staging_ids.insert(record.offer.id.clone());
+        }
+    }
+    let root = data_dir.join("direct-files");
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let keep = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| active_staging_ids.contains(name));
+            if !keep {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    fn sample_sender_record(id: &str, status: DirectFileTransferStatus, staging_file: &std::path::Path) -> Record {
+        let keys = Keys::generate();
+        let offer = Offer {
+            id: id.to_string(),
+            token: "cd".repeat(32),
+            owner: "01".repeat(32),
+            recipient: "02".repeat(32),
+            device: keys.public_key().to_hex(),
+            caption: "test".into(),
+            expires_at_secs: unix_now().get() + 3600,
+            files: vec![ManifestFile {
+                filename: "doc.bin".into(),
+                size_bytes: 5,
+                sha256: "ef".repeat(32),
+            }],
+        };
+        Record {
+            chat_id: offer.recipient.clone(),
+            wire: offer.wire(&keys).unwrap(),
+            offer,
+            is_sender: true,
+            waiting_for_devices: false,
+            status,
+            paths: vec![staging_file.to_string_lossy().into_owned()],
+            peer: None,
+            transferred: 0,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn completed_and_startup_interrupt_clean_staging_and_sweep_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(RwLock::new(AppState::empty())),
+        );
+
+        // 1. Completed outgoing transfer immediately deletes its staging copy.
+        let completed_send = dir.path().join("direct-files").join("tx-done").join("send");
+        std::fs::create_dir_all(&completed_send).unwrap();
+        let completed_file = completed_send.join("0-doc.bin");
+        std::fs::write(&completed_file, b"hello").unwrap();
+        let mut completed = sample_sender_record(
+            "tx-done",
+            DirectFileTransferStatus::Completed,
+            &completed_file,
+        );
+        core.cleanup_direct_sources(&mut completed);
+        assert!(completed.paths.is_empty());
+        assert!(!completed_send.exists());
+        assert!(!dir.path().join("direct-files").join("tx-done").exists());
+
+        // 2. Startup interrupt_stored removes interrupted staging copies AND sweeps orphans.
+        let active_send = dir.path().join("direct-files").join("tx-interrupted").join("send");
+        std::fs::create_dir_all(&active_send).unwrap();
+        let active_file = active_send.join("0-doc.bin");
+        std::fs::write(&active_file, b"world").unwrap();
+        let active_rec = sample_sender_record(
+            "tx-interrupted",
+            DirectFileTransferStatus::Offered,
+            &active_file,
+        );
+        storage::save(&core.app_store.shared(), &active_rec).unwrap();
+
+        let orphan_send = dir.path().join("direct-files").join("tx-orphan").join("send");
+        std::fs::create_dir_all(&orphan_send).unwrap();
+        std::fs::write(orphan_send.join("0-leak.bin"), b"orphan").unwrap();
+
+        interrupt_stored(&core.app_store.shared(), dir.path());
+        let reloaded = storage::load(&core.app_store.shared(), "tx-interrupted")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.status, DirectFileTransferStatus::Unavailable);
+        assert!(reloaded.paths.is_empty());
+        assert!(!dir.path().join("direct-files").join("tx-interrupted").exists());
+        assert!(!dir.path().join("direct-files").join("tx-orphan").exists());
+    }
 }

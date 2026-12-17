@@ -497,6 +497,121 @@ pub fn run() {
     group_membership_tests::run(&manager, &slot, &header, &target, &files);
     group_member_picker_tests::run(&manager, &slot, &header);
 
+    // Removing the last staged attachment must hide the preview scroller and
+    // "Send directly", and cancelling an edit must reflect actual attachment chips
+    // rather than GtkScrolledWindow's always-present internal GtkViewport.
+    fn find_button(widget: &gtk::Widget, label_or_tooltip: &str) -> Option<gtk::Button> {
+        if let Ok(button) = widget.clone().downcast::<gtk::Button>() {
+            if button.label().as_deref() == Some(label_or_tooltip)
+                || button.tooltip_text().as_deref() == Some(label_or_tooltip)
+            {
+                return Some(button);
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find_button(&widget, label_or_tooltip) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+    let direct_mode = find_label(slot.root.upcast_ref(), "Send directly")
+        .unwrap()
+        .parent()
+        .unwrap()
+        .downcast::<gtk::CheckButton>()
+        .unwrap();
+    let preview_scroll = direct_mode
+        .prev_sibling()
+        .unwrap()
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    assert!(preview_scroll.is_visible() && direct_mode.is_visible());
+    direct_mode.set_active(true);
+    while let Some(remove) = find_button(slot.root.upcast_ref(), "Remove attachment") {
+        remove.emit_clicked();
+    }
+    assert!(manager.staged_attachments(&chat_id).is_empty());
+    assert!(
+        !preview_scroll.is_visible(),
+        "removing last attachment hides preview scroller"
+    );
+    assert!(
+        !direct_mode.is_visible() && !direct_mode.is_active(),
+        "removing last attachment hides and resets direct-send toggle"
+    );
+    let mut edit_state = manager.current_state();
+    let original_messages = edit_state.current_chat.as_ref().unwrap().messages.clone();
+    edit_state
+        .current_chat
+        .as_mut()
+        .unwrap()
+        .messages
+        .push(iris_chat_core::ChatMessageSnapshot {
+            id: "composer-edit-preview".into(),
+            chat_id: chat_id.clone(),
+            kind: iris_chat_core::ChatMessageKind::User,
+            author: "You".into(),
+            author_owner_pubkey_hex: None,
+            author_picture_url: None,
+            body: "Editable body".into(),
+            edit_history: vec![],
+            deleted_for_everyone: false,
+            system_notice_owner_pubkey_hex: None,
+            attachments: vec![],
+            direct_transfer: None,
+            reactions: vec![],
+            reactors: vec![],
+            is_outgoing: true,
+            created_at_secs: 1,
+            expires_at_secs: None,
+            delivery: iris_chat_core::DeliveryState::Sent,
+            recipient_deliveries: vec![],
+            delivery_trace: Default::default(),
+            source_event_id: None,
+            call: None,
+        });
+    apply_drop_state(edit_state.clone());
+    apply_state(&slot, &header, &manager, &manager.current_state());
+    let composer_input = text_view(slot.root.upcast_ref()).unwrap();
+    assert!(composer_input
+        .activate_action("message.edit", Some(&"composer-edit-preview".to_variant()))
+        .is_ok());
+    find_button(slot.root.upcast_ref(), "Cancel")
+        .expect("cancel edit button")
+        .emit_clicked();
+    assert!(
+        !preview_scroll.is_visible() && !direct_mode.is_visible(),
+        "cancelling edit with zero attachments must keep preview scroller hidden"
+    );
+    let current_target =
+        file_drop_target(slot.detail.upcast_ref()).expect("composer file drop target");
+    assert!(current_target.emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(files.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert!(preview_scroll.is_visible() && direct_mode.is_visible());
+    assert!(composer_input
+        .activate_action("message.edit", Some(&"composer-edit-preview".to_variant()))
+        .is_ok());
+    assert!(!preview_scroll.is_visible() && !direct_mode.is_visible());
+    find_button(slot.root.upcast_ref(), "Cancel")
+        .expect("cancel edit button")
+        .emit_clicked();
+    assert!(
+        preview_scroll.is_visible() && direct_mode.is_visible(),
+        "cancelling edit restores preview scroller when attachments are staged"
+    );
+    while let Some(remove) = find_button(slot.root.upcast_ref(), "Remove attachment") {
+        remove.emit_clicked();
+    }
+    edit_state.current_chat.as_mut().unwrap().messages = original_messages;
+    apply_drop_state(edit_state);
+    apply_state(&slot, &header, &manager, &manager.current_state());
+    println!("PASS: attachment chip removal and edit cancel track actual preview_row children");
+
     if let Some(path) = std::env::var_os("IRIS_UI_TEST_SCREENSHOT") {
         pump_until(|| window.width() > 0 && window.height() > 0);
         let paintable = gtk::WidgetPaintable::new(Some(&window));

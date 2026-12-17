@@ -57,7 +57,13 @@ struct ChatDirectFileTransferView: View {
                             Task {
                                 do {
                                     let url = try await irisDirectFileExportURL(path: path, filename: file.filename)
-                                    openFailed = !PlatformDocumentOpener.open(url)
+                                    if !PlatformDocumentOpener.open(url) {
+                                        let exportDir = url.deletingLastPathComponent()
+                                        Task.detached(priority: .utility) {
+                                            try? FileManager.default.removeItem(at: exportDir)
+                                        }
+                                        openFailed = true
+                                    }
                                 } catch { openFailed = true }
                             }
                         } label: { fileLabel(file) }

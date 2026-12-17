@@ -1,9 +1,18 @@
 import CoreBluetooth
 import Foundation
 
+protocol AppleBleStreamChannel: AnyObject {
+    var inputStream: InputStream! { get }
+    var outputStream: OutputStream! { get }
+}
+
+extension CBL2CAPChannel: AppleBleStreamChannel {}
+
 final class AppleBleConnection: NSObject, StreamDelegate {
+    static let streamRunLoopMode: RunLoop.Mode = .common
+
     let id: UInt64
-    private let channel: CBL2CAPChannel
+    private let channel: AppleBleStreamChannel
     private let eventSink: HostBleEventSink
     private let closedSink: (UInt64, String?) -> Void
     private var writes: [PendingWrite] = []
@@ -11,7 +20,7 @@ final class AppleBleConnection: NSObject, StreamDelegate {
 
     init(
         id: UInt64,
-        channel: CBL2CAPChannel,
+        channel: AppleBleStreamChannel,
         eventSink: @escaping HostBleEventSink,
         closed: @escaping (UInt64, String?) -> Void
     ) {
@@ -24,8 +33,8 @@ final class AppleBleConnection: NSObject, StreamDelegate {
     func open() {
         channel.inputStream.delegate = self
         channel.outputStream.delegate = self
-        channel.inputStream.schedule(in: .main, forMode: .default)
-        channel.outputStream.schedule(in: .main, forMode: .default)
+        channel.inputStream.schedule(in: .main, forMode: Self.streamRunLoopMode)
+        channel.outputStream.schedule(in: .main, forMode: Self.streamRunLoopMode)
         channel.inputStream.open()
         channel.outputStream.open()
     }
@@ -46,8 +55,8 @@ final class AppleBleConnection: NSObject, StreamDelegate {
     func close(reason: String?) {
         guard !closed else { return }
         closed = true
-        channel.inputStream.remove(from: .main, forMode: .default)
-        channel.outputStream.remove(from: .main, forMode: .default)
+        channel.inputStream.remove(from: .main, forMode: Self.streamRunLoopMode)
+        channel.outputStream.remove(from: .main, forMode: Self.streamRunLoopMode)
         channel.inputStream.close()
         channel.outputStream.close()
         for write in writes {

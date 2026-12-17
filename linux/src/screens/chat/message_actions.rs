@@ -31,7 +31,7 @@ pub(super) fn append_actions(
     column: &gtk::Box,
     popover: &gtk::Popover,
     message: &ChatMessageSnapshot,
-    chat: &CurrentChatSnapshot,
+    removed_group: bool,
     manager: &Rc<AppManager>,
 ) {
     if !message.deleted_for_everyone {
@@ -52,22 +52,26 @@ pub(super) fn append_actions(
                 .strip_prefix("cashu:")
                 .unwrap_or(&link.uri)
                 .to_owned();
-            let popover = popover.clone();
+            let popover = popover.downgrade();
             copy.connect_clicked(move |_| {
                 crate::platform::clipboard::copy(&token);
-                popover.popdown();
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
             });
             column.append(&copy);
         }
     }
-    if !is_removed_group(chat) && can_edit(message) {
+    if !removed_group && can_edit(message) {
         let edit = gtk::Button::with_label("Edit message");
         edit.add_css_class("flat");
         let id = message.id.clone();
-        let popover = popover.clone();
+        let popover = popover.downgrade();
         edit.connect_clicked(move |button| {
             let _ = button.activate_action("message.edit", Some(&id.to_variant()));
-            popover.popdown();
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
         });
         column.append(&edit);
     }
@@ -78,33 +82,39 @@ pub(super) fn append_actions(
         let target = message.clone();
         let manager = manager.clone();
         let account = account_identity(&manager.current_state());
-        let popover = popover.clone();
+        let popover = popover.downgrade();
         history.connect_clicked(move |button| {
             if account.is_none() || account_identity(&manager.current_state()) != account {
-                popover.popdown();
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
                 return;
             }
             let parent = button
                 .root()
                 .and_then(|root| root.downcast::<gtk::Window>().ok());
             present_history(parent.as_ref(), &target, &manager);
-            popover.popdown();
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
         });
         column.append(&history);
     }
-    if !is_removed_group(chat) && can_delete_for_everyone(message) {
+    if !removed_group && can_delete_for_everyone(message) {
         let delete = gtk::Button::with_label("Delete for everyone");
         delete.add_css_class("flat");
         delete.add_css_class("error");
         let target = message.clone();
         let manager = manager.clone();
-        let popover = popover.clone();
+        let popover = popover.downgrade();
         delete.connect_clicked(move |button| {
             let parent = button
                 .root()
                 .and_then(|root| root.downcast::<gtk::Window>().ok());
             confirm_delete(parent.as_ref(), &target, &manager);
-            popover.popdown();
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
         });
         column.append(&delete);
     }

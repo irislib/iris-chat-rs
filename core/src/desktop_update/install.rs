@@ -2,10 +2,16 @@
 //! place while this one still runs, and hand over to a relaunch that waits
 //! for this process to exit.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
+use hashtree_updater::{HapsInstallInfo, HapsManagedUpdateResult};
+use serde::Deserialize;
+
+static BUNDLE_SWAP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// A downloaded update that passed its checks and is ready to install.
 #[derive(Debug)]
@@ -19,6 +25,15 @@ pub(super) enum Prepared {
     /// Linux: a verified package the user installs themselves.
     #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     Package(PathBuf),
+}
+
+impl Prepared {
+    pub(super) fn set_file_path(&mut self, path: PathBuf) {
+        match self {
+            Self::AppBundle { .. } => {}
+            Self::Installer(existing) | Self::Package(existing) => *existing = path,
+        }
+    }
 }
 
 impl Drop for Prepared {
@@ -251,14 +266,6 @@ pub(super) fn check_signature(_running_app: Option<&Path>, _prepared: &Prepared)
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn check_existing_bundle_signature(
-    _running_app: Option<&Path>,
-    _bundle: &Path,
-) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(target_os = "macos")]
 fn signing_identity(bundle: &Path) -> Option<(String, String)> {
     let output = std::process::Command::new("/usr/bin/codesign")
@@ -337,6 +344,14 @@ fn prepare_linux_package_for_user(_path: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
+fn bundle_swap_paths(parent: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let pid = std::process::id();
+    let nonce = BUNDLE_SWAP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let staged = parent.join(format!(".{name}.update-{pid}-{nonce}"));
+    let previous = parent.join(format!(".{name}.previous-{pid}-{nonce}"));
+    (staged, previous)
+}
+
 fn replace_bundle(bundle: &Path, app: &Path, relaunch: &Relaunch) -> Result<(), InstallError> {
     let parent = app
         .parent()
@@ -345,9 +360,7 @@ fn replace_bundle(bundle: &Path, app: &Path, relaunch: &Relaunch) -> Result<(), 
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| InstallError::Failed(anyhow!("{} has no name", app.display())))?;
-    let pid = std::process::id();
-    let staged = parent.join(format!(".{name}.update-{pid}"));
-    let previous = parent.join(format!(".{name}.previous-{pid}"));
+    let (staged, previous) = bundle_swap_paths(parent, name);
     let no_permission = || InstallError::NoPermission(folder_name(parent));
     let _ = fs::remove_dir_all(&staged);
     let _ = fs::remove_dir_all(&previous);
@@ -399,23 +412,28 @@ fn copy_bundle(_from: &Path, _to: &Path) -> Result<()> {
     Err(anyhow!("app bundles are only installed on macOS"))
 }
 
+#[cfg(unix)]
+const RELAUNCH_SWAP_SCRIPT: &str = r#"pid="$1"; app="$2"; previous="$3"; program="$4"
+tries=0
+while [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
+  exit 1
+fi
+rm -rf "$previous"
+exec "$program" "$app""#;
+
 /// Wait for the running app to exit before reopening it. Reopening earlier
 /// reaches the old process or loses the single-instance lock to it, and then
 /// no app comes back at all.
 #[cfg(unix)]
 fn spawn_relaunch(relaunch: &Relaunch, app: &Path, previous: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    const SCRIPT: &str = r#"pid="$1"; app="$2"; previous="$3"; program="$4"
-tries=0
-while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
-  sleep 0.1
-  tries=$((tries + 1))
-done
-rm -rf "$previous"
-exec "$program" "$app""#;
     std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(SCRIPT)
+        .arg(RELAUNCH_SWAP_SCRIPT)
         .arg("iris-chat-relaunch")
         .arg(relaunch.wait_pid.to_string())
         .arg(app)
@@ -436,6 +454,30 @@ fn spawn_relaunch(_relaunch: &Relaunch, _app: &Path, _previous: &Path) -> Result
     Err(anyhow!("relaunching is only supported on macOS"))
 }
 
+#[cfg(all(unix, target_os = "macos"))]
+const RELAUNCH_HAPS_MACOS_SCRIPT: &str = r#"pid="$1"; app="$2"; program="$3"
+tries=0
+while [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
+  exit 1
+fi
+exec "$program" "$app""#;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const RELAUNCH_HAPS_UNIX_SCRIPT: &str = r#"pid="$1"; app="$2"
+tries=0
+while [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
+  exit 1
+fi
+exec "$app""#;
+
 /// Wait for the running process to exit, then launch a newly installed Haps
 /// slot target without deleting any directory.
 #[cfg(unix)]
@@ -446,16 +488,9 @@ pub(super) fn relaunch_haps_target(relaunch: &Relaunch, target: &Path) -> Result
     }
     #[cfg(target_os = "macos")]
     {
-        const SCRIPT: &str = r#"pid="$1"; app="$2"; program="$3"
-tries=0
-while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
-  sleep 0.1
-  tries=$((tries + 1))
-done
-exec "$program" "$app""#;
         std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(SCRIPT)
+            .arg(RELAUNCH_HAPS_MACOS_SCRIPT)
             .arg("iris-chat-haps-relaunch")
             .arg(relaunch.wait_pid.to_string())
             .arg(target)
@@ -470,16 +505,9 @@ exec "$program" "$app""#;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        const SCRIPT: &str = r#"pid="$1"; app="$2"
-tries=0
-while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 1200 ]; do
-  sleep 0.1
-  tries=$((tries + 1))
-done
-exec "$app""#;
         std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(SCRIPT)
+            .arg(RELAUNCH_HAPS_UNIX_SCRIPT)
             .arg("iris-chat-haps-relaunch")
             .arg(relaunch.wait_pid.to_string())
             .arg(target)
@@ -511,8 +539,9 @@ while (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
 }
 Start-Process -FilePath $App
 ";
+        let nonce = BUNDLE_SWAP_NONCE.fetch_add(1, Ordering::Relaxed);
         let script = std::env::temp_dir().join(format!(
-            "iris-chat-haps-relaunch-{}.ps1",
+            "iris-chat-haps-relaunch-{}-{nonce}.ps1",
             std::process::id()
         ));
         fs::write(&script, SCRIPT).context("write relaunch helper")?;
@@ -544,6 +573,231 @@ Start-Process -FilePath $App
         let _ = (relaunch, target);
         Err(anyhow!("relaunching is not supported on this platform"))
     }
+}
+
+pub(super) fn apply_haps_update_cancellable(
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HapsManagedUpdateResult> {
+    let haps_bin = hashtree_updater::find_haps_binary(&info.home);
+    apply_haps_update_with_bin(&haps_bin, info, release_id, cancel)
+}
+
+fn apply_haps_update_with_bin(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HapsManagedUpdateResult> {
+    let mut cmd = std::process::Command::new(haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("update")
+        .arg(info.package_identity())
+        .arg("--if-current")
+        .arg(&info.current_release_id)
+        .arg("--json");
+    if let Some(release_id) = release_id
+        .map(str::trim)
+        .filter(|id| is_64_lower_hex(id))
+    {
+        cmd.arg("--release").arg(release_id);
+    }
+    let output = super::run_command_cancellable(&mut cmd, cancel).with_context(|| {
+        format!(
+            "failed to run {} for Haps-managed update",
+            haps_bin.display()
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let message = parse_haps_json_error(&stdout)
+            .or_else(|| {
+                let err = stderr.trim();
+                (!err.is_empty()).then(|| err.to_string())
+            })
+            .or_else(|| {
+                let out = stdout.trim();
+                (!out.is_empty()).then(|| out.to_string())
+            })
+            .unwrap_or_else(|| format!("exit status {}", output.status));
+        return Err(anyhow!("haps update failed: {message}"));
+    }
+    parse_haps_update_output(info, &stdout)
+}
+
+pub(super) fn rollback_haps_install_cancellable(
+    info: &HapsInstallInfo,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let haps_bin = hashtree_updater::find_haps_binary(&info.home);
+    rollback_haps_install_with_bin(&haps_bin, info, cancel)
+}
+
+fn rollback_haps_install_with_bin(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut cmd = std::process::Command::new(haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("--non-interactive")
+        .arg("rollback")
+        .arg(info.package_identity());
+    let output = super::run_command_cancellable(&mut cmd, cancel).with_context(|| {
+        format!(
+            "failed to run {} for Haps rollback",
+            haps_bin.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = parse_haps_json_error(&stdout)
+            .or_else(|| {
+                let err = stderr.trim();
+                (!err.is_empty()).then(|| err.to_string())
+            })
+            .or_else(|| {
+                let out = stdout.trim();
+                (!out.is_empty()).then(|| out.to_string())
+            })
+            .unwrap_or_else(|| format!("exit status {}", output.status));
+        return Err(anyhow!("haps rollback failed: {message}"));
+    }
+    Ok(())
+}
+
+pub(super) fn is_64_lower_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Deserialize)]
+struct HapsCliErrorEnvelope {
+    error: Option<HapsCliErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliErrorDetail {
+    message: Option<String>,
+}
+
+fn parse_haps_json_error(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let envelope: HapsCliErrorEnvelope = serde_json::from_str(trimmed).ok()?;
+    envelope
+        .error
+        .and_then(|err| err.message)
+        .map(|msg| msg.trim().to_string())
+        .filter(|msg| !msg.is_empty())
+}
+
+#[derive(Deserialize)]
+struct HapsCliInstallEnvelope {
+    #[serde(default)]
+    status: String,
+    release: HapsCliReleaseJson,
+    #[serde(default)]
+    install_dir: Option<PathBuf>,
+    #[serde(default)]
+    app_path: Option<PathBuf>,
+    #[serde(default)]
+    command_paths: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliReleaseJson {
+    release_id: String,
+    package: HapsCliPackageJson,
+}
+
+#[derive(Deserialize)]
+struct HapsCliPackageJson {
+    name: String,
+    version: String,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    commands: BTreeMap<String, String>,
+}
+
+fn validate_safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.starts_with('/') {
+        return false;
+    }
+    path.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.ends_with(['.', ' '])
+            && !segment
+                .chars()
+                .any(|c| c.is_control() || "\\:<>\"|?*".contains(c))
+    })
+}
+
+fn parse_haps_update_output(
+    info: &HapsInstallInfo,
+    stdout: &str,
+) -> Result<HapsManagedUpdateResult> {
+    let trimmed = stdout.trim();
+    let parsed: HapsCliInstallEnvelope = serde_json::from_str(trimmed)
+        .context("failed to parse `haps update --json` output")?;
+    if !parsed.status.is_empty() && parsed.status != "installed" && parsed.status != "current" {
+        return Err(anyhow!(
+            "unexpected `haps update --json` status: {}",
+            parsed.status
+        ));
+    }
+    let package = parsed.release.package.name;
+    let version = parsed.release.package.version;
+    let release_id = parsed.release.release_id;
+    let tag = if version.starts_with('v') || version.starts_with('V') {
+        version.clone()
+    } else {
+        format!("v{version}")
+    };
+    let install_dir = parsed.install_dir.unwrap_or_else(|| {
+        info.home
+            .join("packages")
+            .join(&info.publisher_hex)
+            .join(&package)
+            .join(&release_id)
+    });
+    let app_path = parsed.app_path.or_else(|| {
+        parsed
+            .release
+            .package
+            .app
+            .as_deref()
+            .filter(|rel| validate_safe_relative_path(rel))
+            .map(|rel| install_dir.join(rel))
+    });
+    let mut command_paths = parsed.command_paths;
+    if command_paths.is_empty() {
+        for (cmd_name, rel) in &parsed.release.package.commands {
+            if validate_safe_relative_path(rel) {
+                command_paths.insert(cmd_name.clone(), install_dir.join(rel));
+            }
+        }
+    }
+    let updated = release_id != info.current_release_id;
+    Ok(HapsManagedUpdateResult {
+        package,
+        version,
+        tag,
+        release_id,
+        updated,
+        install_dir,
+        app_path,
+        command_paths,
+    })
 }
 
 #[cfg(unix)]
@@ -752,5 +1006,95 @@ mod tests {
                 && !msg.contains("No such file or directory"),
             "codesign treated inline requirement as a file path: {msg}"
         );
+    }
+
+    #[test]
+    fn bundle_swap_paths_are_unique_and_unix_relaunch_and_haps_rollback_guards_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staged_a, prev_a) = bundle_swap_paths(dir.path(), "Iris Chat.app");
+        let (staged_b, prev_b) = bundle_swap_paths(dir.path(), "Iris Chat.app");
+        assert_ne!(staged_a, staged_b);
+        assert_ne!(prev_a, prev_b);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // 1. Production Unix relaunch scripts MUST abort instead of deleting `$previous`
+            // or relaunching while the old process is still alive.
+            assert!(RELAUNCH_SWAP_SCRIPT
+                .contains("if [ \"$pid\" -gt 0 ] && kill -0 \"$pid\" 2>/dev/null; then"));
+            let fast_script = RELAUNCH_SWAP_SCRIPT.replace("1200", "2");
+            let prev_dir = dir.path().join("previous-backup");
+            fs::create_dir_all(&prev_dir).unwrap();
+            let marker = dir.path().join("relaunched.marker");
+            let relauncher = dir.path().join("relaunch.sh");
+            fs::write(
+                &relauncher,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&relauncher, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut live = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&fast_script)
+                .arg("iris-chat-relaunch-test")
+                .arg(live.id().to_string())
+                .arg(dir.path().join("Iris Chat.app"))
+                .arg(&prev_dir)
+                .arg(&relauncher)
+                .status()
+                .unwrap();
+            let _ = live.kill();
+            let _ = live.wait();
+            assert!(!status.success(), "timed-out relaunch script must exit non-zero");
+            assert!(
+                prev_dir.exists(),
+                "timed-out relaunch script must NOT delete backup while old PID is alive"
+            );
+            assert!(
+                !marker.exists(),
+                "timed-out relaunch script must NOT relaunch while old PID is alive"
+            );
+
+            // 2. Mock haps verifies --release pinning and rollback invocation.
+            let log_file = dir.path().join("haps.log");
+            let fake_haps = dir.path().join("fake-haps.sh");
+            let old_rel = "11".repeat(32);
+            let new_rel = "22".repeat(32);
+            let pub_hex = "aa".repeat(32);
+            fs::write(
+                &fake_haps,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$3\" = \"update\" ]; then\n  printf '{{\"status\":\"installed\",\"release\":{{\"release_id\":\"{new_rel}\",\"package\":{{\"name\":\"iris-chat\",\"version\":\"2099.1.1\",\"commands\":{{\"iris-chat\":\"bin/iris-chat\"}}}}}}}}'\nfi\n",
+                    log_file.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_haps, fs::Permissions::from_mode(0o755)).unwrap();
+            let info = HapsInstallInfo {
+                home: dir.path().join("haps-home"),
+                publisher_hex: pub_hex.clone(),
+                package: "iris-chat".to_string(),
+                current_release_id: old_rel.clone(),
+            };
+            let applied =
+                apply_haps_update_with_bin(&fake_haps, &info, Some(&new_rel), None).unwrap();
+            assert!(applied.updated);
+            assert_eq!(applied.release_id, new_rel);
+            rollback_haps_install_with_bin(&fake_haps, &info, None).unwrap();
+
+            let log = fs::read_to_string(&log_file).unwrap();
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].contains(&format!("--release {new_rel}")));
+            assert!(lines[0].contains(&format!("--if-current {old_rel}")));
+            assert!(lines[1].contains(&format!("--non-interactive rollback {pub_hex}/iris-chat")));
+        }
     }
 }

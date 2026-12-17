@@ -7,6 +7,7 @@ import UserNotifications
 final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     private let singleInstance = SingleInstanceCoordinator()
     private weak var manager: AppManager?
+    private weak var primaryWindow: NSWindow?
     private var pendingUrls: [URL] = []
     private var startsHidden = false
     private var openMainWindow: (() -> Void)?
@@ -22,10 +23,29 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
         if !singleInstance.claimOrNotifyCurrentLaunch() {
             NSApp.terminate(nil)
         }
-        NotificationCenter.default.addObserver(
+        let center = NotificationCenter.default
+        center.addObserver(
             self,
-            selector: #selector(repurposeMiniaturizeButton(_:)),
+            selector: #selector(windowDidBecomeKey(_:)),
             name: NSWindow.didBecomeKeyNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(windowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(windowDidMiniaturize(_:)),
+            name: NSWindow.didMiniaturizeNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(windowDidDeminiaturize(_:)),
+            name: NSWindow.didDeminiaturizeNotification,
             object: nil
         )
         // Owning the delegate ensures banners display while the app is the
@@ -36,7 +56,11 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         startsHidden = false
-        manager?.appForegrounded()
+        if Self.hasVisibleMainWindow(in: NSApp.windows) {
+            manager?.appForegrounded()
+        } else {
+            manager?.appBackgrounded()
+        }
     }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -48,18 +72,110 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
         manager?.trimMemoryForHide()
     }
 
-    // Redirect the yellow minimize and red close buttons to NSApp.hide so the
-    // window folds into the existing dock icon instead of spawning a second
-    // thumbnail or destroying the WindowGroup window outright.
-    // applicationShouldHandleReopen brings it back when the user clicks the
-    // dock. Without this, closing the window leaves the app running with no
-    // way to surface a window again from the dock icon.
-    @objc private func repurposeMiniaturizeButton(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
+    func handleSceneActiveChange(_ isActive: Bool, windows: [NSWindow]? = nil) {
+        let activeWindows = windows ?? NSApp.windows
+        if isActive {
+            guard !startsHidden, Self.hasVisibleMainWindow(in: activeWindows) else {
+                manager?.appBackgrounded()
+                return
+            }
+            if manager?.appSceneIsActive == false {
+                manager?.appForegrounded()
+            }
+        } else {
+            manager?.appBackgrounded()
+        }
+    }
+
+    static func isEligibleMainWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel)
+            && window.sheetParent == nil
+            && window.parent == nil
+            && window.level == .normal
+            && window.styleMask.contains(.titled)
+            && window.styleMask.contains(.closable)
+            && (window.title == "Iris Chat"
+                || window.identifier?.rawValue.hasPrefix("main") == true
+                || (window.canBecomeKey && window.styleMask.contains(.resizable)))
+    }
+
+    static func hasVisibleMainWindow(
+        in windows: [NSWindow],
+        excluding excludedWindow: NSWindow? = nil
+    ) -> Bool {
+        windows.contains { window in
+            window !== excludedWindow
+                && isEligibleMainWindow(window)
+                && window.isVisible
+                && !window.isMiniaturized
+        }
+    }
+
+    // Redirect the yellow minimize and red close buttons to NSApp.hide only on
+    // the primary app window so it folds into the existing dock icon instead of
+    // spawning a second thumbnail or destroying the WindowGroup window outright.
+    // Auxiliary windows, secondary WindowGroup windows, panels, and sheets keep
+    // their standard close/minimize actions.
+    func repurposeMiniaturizeButtonIfPrimary(_ window: NSWindow, windows: [NSWindow]? = nil) {
+        guard Self.isEligibleMainWindow(window) else { return }
+        let activeWindows = windows ?? NSApp.windows
+        if let existing = primaryWindow, existing !== window, activeWindows.contains(existing) {
+            return
+        }
+        primaryWindow = window
         for kind in [NSWindow.ButtonType.miniaturizeButton, .closeButton] {
             guard let button = window.standardWindowButton(kind) else { continue }
             button.target = NSApp
             button.action = #selector(NSApplication.hide(_:))
+        }
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        repurposeMiniaturizeButtonIfPrimary(window)
+        if Self.isEligibleMainWindow(window), !startsHidden, NSApp.isActive,
+           Self.hasVisibleMainWindow(in: NSApp.windows),
+           manager?.appSceneIsActive == false {
+            manager?.appForegrounded()
+        }
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        handleWindowWillClose(window, windows: NSApp.windows)
+    }
+
+    @objc private func windowDidMiniaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        handleWindowDidMiniaturize(window, windows: NSApp.windows)
+    }
+
+    @objc private func windowDidDeminiaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        handleWindowDidDeminiaturize(window, windows: NSApp.windows, appIsActive: NSApp.isActive)
+    }
+
+    func handleWindowWillClose(_ window: NSWindow, windows: [NSWindow]) {
+        if primaryWindow === window {
+            primaryWindow = nil
+        }
+        guard Self.isEligibleMainWindow(window) else { return }
+        if !Self.hasVisibleMainWindow(in: windows, excluding: window) {
+            manager?.appBackgrounded()
+        }
+    }
+
+    func handleWindowDidMiniaturize(_ window: NSWindow, windows: [NSWindow]) {
+        guard Self.isEligibleMainWindow(window) else { return }
+        if !Self.hasVisibleMainWindow(in: windows, excluding: window) {
+            manager?.appBackgrounded()
+        }
+    }
+
+    func handleWindowDidDeminiaturize(_ window: NSWindow, windows: [NSWindow], appIsActive: Bool) {
+        guard Self.isEligibleMainWindow(window) else { return }
+        if appIsActive && !startsHidden && Self.hasVisibleMainWindow(in: windows) {
+            manager?.appForegrounded()
         }
     }
 
@@ -78,6 +194,7 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
         singleInstance.release()
     }
 
@@ -139,6 +256,9 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
                 window.deminiaturize(nil)
             }
             window.makeKeyAndOrderFront(nil)
+            if manager?.appSceneIsActive == false {
+                manager?.appForegrounded()
+            }
         } else {
             openMainWindow?()
         }
@@ -152,7 +272,10 @@ final class IrisChatAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func mainWindow() -> NSWindow? {
-        let candidates = NSApp.windows.filter { !($0 is NSPanel) }
+        if let primaryWindow, NSApp.windows.contains(primaryWindow), Self.isEligibleMainWindow(primaryWindow) {
+            return primaryWindow
+        }
+        let candidates = NSApp.windows.filter(Self.isEligibleMainWindow)
         return candidates.first(where: { $0.title == "Iris Chat" })
             ?? candidates.first(where: { $0.canBecomeKey && $0.styleMask.contains(.resizable) })
             ?? candidates.first(where: { $0.canBecomeKey })

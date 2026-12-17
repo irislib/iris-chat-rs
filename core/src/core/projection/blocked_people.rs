@@ -47,16 +47,32 @@ impl AppCore {
         if thread.unread_count == 0 {
             return 0;
         }
-        let hidden_unread = thread
-            .messages
-            .iter()
-            .filter(|message| {
-                !message.is_outgoing
-                    && message.delivery != DeliveryState::Seen
-                    && self.message_is_hidden(&thread.chat_id, message)
-            })
-            .count() as u64;
-        thread.unread_count.saturating_sub(hidden_unread)
+        if self.preferences.blocked_owner_pubkeys.is_empty() && self.private_blocks.is_empty() {
+            return thread.unread_count;
+        }
+        let mut loaded_unread: u64 = 0;
+        let mut visible_loaded_unread: u64 = 0;
+        for message in &thread.messages {
+            if !message.is_outgoing
+                && message.delivery != DeliveryState::Seen
+                && !message.deleted_for_everyone
+            {
+                loaded_unread = loaded_unread.saturating_add(1);
+                if !self.message_is_hidden(&thread.chat_id, message) {
+                    visible_loaded_unread = visible_loaded_unread.saturating_add(1);
+                }
+            }
+        }
+        if loaded_unread >= thread.unread_count {
+            // All unread rows are loaded: cap at visible unread rows without
+            // double-subtracting hidden messages already excluded from unread_count.
+            thread.unread_count.min(visible_loaded_unread)
+        } else {
+            // More unread rows exist in SQLite than are loaded in memory.
+            // Visibility changes reconcile `thread.unread_count` against SQLite
+            // directly, so avoid double-subtracting loaded hidden rows here.
+            thread.unread_count
+        }
     }
 
     pub(super) fn message_visibility_revision(&self) -> u64 {

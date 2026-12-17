@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Windows;
@@ -21,7 +22,8 @@ internal static class Program
         Environment.SetEnvironmentVariable("IRIS_UI_TEST_DATA_DIR", Path.Combine(output, "data"));
         var app = new App();
         app.InitializeComponent();
-        var manager = new AppManager(Path.Combine(output, "data"), new SilentNotifications(), Path.Combine(output,"secret.json"));
+        var notifications = new RecordingNotifications();
+        var manager = new AppManager(Path.Combine(output, "data"), notifications, Path.Combine(output,"secret.json"));
         typeof(App).GetProperty(nameof(App.Manager))!.SetValue(app, manager);
         var view = new CallView();
         var window = new Window { Title = "Call UI test", Width = 620, Height = 520, Content = view };
@@ -68,7 +70,7 @@ internal static class Program
             manager.Calls.Update(null);Pump();
             Check(view.Visibility==Visibility.Collapsed,"Logout removes call UI");
             ScreenShareTests.Run(manager, window, call);
-            NotificationNavigationTests.Run(manager, output);
+            NotificationNavigationTests.Run(manager, output, notifications, window);
             AttachmentCacheTests.Run();
             Console.WriteLine("PASS: WPF incoming, decline, stale-state device privacy, ended, audio selectors, hotplug, and logout");
             return 0;
@@ -91,5 +93,11 @@ internal static class Program
         var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(bitmap));
         using var stream=File.Create(path);png.Save(stream);
     }
-    private sealed class SilentNotifications : IDesktopNotificationPoster {public void Post(string title,string body,DesktopNotificationTarget target) {} public void Clear() {}}
+    internal sealed class RecordingNotifications : IDesktopNotificationPoster
+    {
+        public List<(string Title, string Body, DesktopNotificationTarget Target, bool PlaySound)> Posted { get; } = new();
+        public void Post(string title, string body, DesktopNotificationTarget target) => Posted.Add((title, body, target, false));
+        public void Post(string title, string body, DesktopNotificationTarget target, bool playSound) => Posted.Add((title, body, target, playSound));
+        public void Clear() => Posted.Clear();
+    }
 }

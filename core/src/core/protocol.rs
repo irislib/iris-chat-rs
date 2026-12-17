@@ -1160,21 +1160,14 @@ impl AppCore {
             .protocol_engine
             .as_ref()
             .map(ProtocolEngine::session_manager_snapshot);
-        let roster_authors = self
-            .protocol_owner_hexes(snapshot.as_ref())
-            .into_iter()
-            .collect::<HashSet<_>>();
-        let roster_authors = sorted_hexes(roster_authors);
-        let protocol_owners = roster_authors
-            .iter()
-            .filter_map(|hex| PublicKey::parse(hex).ok())
-            .collect::<Vec<_>>();
-        let invite_authors = self
-            .protocol_invite_author_pubkeys(&protocol_owners, snapshot.as_ref())
-            .into_iter()
-            .map(|pubkey| pubkey.to_hex())
-            .collect::<HashSet<_>>();
-        let invite_authors = sorted_hexes(invite_authors);
+        let own_authors = self.own_public_authors();
+        let all_owners = self.protocol_owner_hexes(snapshot.as_ref());
+        let (roster_authors, invite_authors) = self.prioritized_discovery_authors(
+            all_owners,
+            &own_authors,
+            snapshot.as_ref(),
+            private_reads::MAX_PUBLIC_DISCOVERY_AUTHORS,
+        );
         // Most important first: past the subscription limit the tail is left out.
         let message_authors = self.subscribable_message_authors_by_priority();
         // These keys reach only the separate anonymous group reader.
@@ -1526,14 +1519,14 @@ impl AppCore {
             .as_ref()
             .map(|plan| plan.group_sender_key_authors.as_slice())
             .unwrap_or(&[]);
-        let discovery_scopes =
-            self.private_discovery_subscriptions(discovery_filters)
-                .map(|mut scopes| {
-                    if let Some(group_scope) = self.group_data_subscription(group_authors) {
-                        scopes.push(group_scope);
-                    }
-                    scopes
-                });
+        let group_scope = self.group_data_subscription(group_authors);
+        let discovery_scopes = match self.private_discovery_subscriptions(discovery_filters) {
+            Ok(scopes) => Ok(scopes),
+            Err(error) => {
+                self.push_debug_log("protocol.discovery.subscription.error", error.clone());
+                Err(error)
+            }
+        };
         self.protocol_subscription_runtime.refresh_in_flight = true;
         self.protocol_subscription_runtime.refresh_dirty = false;
         self.protocol_subscription_runtime.force_reconnect_dirty = false;
@@ -1565,16 +1558,28 @@ impl AppCore {
                     // each; only chunks whose authors changed are re-sent.
                     let result = subscribe_protocol_filters(&client, filters).await;
                     let result = match result {
-                        Ok(()) => match discovery_scopes {
-                            Ok(scopes) => {
+                        Ok(()) => {
+                            let group_result = if let Some(group_scope) = group_scope {
                                 private_reads::apply_private_discovery_subscriptions(
-                                    scopes,
+                                    vec![group_scope],
                                     &relay_urls,
                                 )
                                 .await
-                            }
-                            Err(error) => Err(error),
-                        },
+                            } else {
+                                Ok(())
+                            };
+                            let discovery_result = match discovery_scopes {
+                                Ok(scopes) => {
+                                    private_reads::apply_private_discovery_subscriptions(
+                                        scopes,
+                                        &relay_urls,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error),
+                            };
+                            group_result.and(discovery_result)
+                        }
                         Err(error) => Err(error),
                     };
                     let connected_after = connected_relay_count_for_client(&client).await as u64;
@@ -1680,6 +1685,140 @@ impl AppCore {
         self.refresh_protocol_sync_busy();
         self.rebuild_state();
         self.emit_state();
+    }
+
+    fn prioritized_discovery_authors(
+        &self,
+        all_owner_hexes: HashSet<String>,
+        own_authors: &HashSet<PublicKey>,
+        snapshot: Option<&SessionManagerSnapshot>,
+        max_peer_authors: usize,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut kept_roster = HashSet::new();
+        let mut kept_invite = HashSet::new();
+        let mut peer_budget_authors: HashSet<PublicKey> = HashSet::new();
+
+        let mut active_owners = HashSet::new();
+        if let Some(active_chat) = self.active_chat_id.as_deref() {
+            if let Some(group_id) = parse_group_id_from_chat_id(active_chat) {
+                if let Some(group) = self.groups.get(&group_id) {
+                    for member in &group.members {
+                        active_owners.insert(member.to_string());
+                    }
+                }
+            } else {
+                active_owners.insert(active_chat.to_string());
+            }
+        }
+
+        let mut urgent_owners: HashSet<String> = self
+            .recent_handshake_peers
+            .values()
+            .map(|peer| peer.owner_hex.clone())
+            .collect();
+        if let Some(protocol_engine) = self.protocol_engine.as_ref() {
+            urgent_owners.extend(
+                protocol_engine
+                    .queued_owner_claim_targets()
+                    .into_iter()
+                    .map(|target| {
+                        target
+                            .strip_prefix("owner:")
+                            .unwrap_or(target.as_str())
+                            .to_string()
+                    }),
+            );
+        }
+        urgent_owners.extend(
+            self.pending_private_invite_responses
+                .values()
+                .map(|pending| pending.claimed_owner.to_hex()),
+        );
+        if let Some(pending) = self.pending_outgoing_invite_acceptance.as_ref() {
+            urgent_owners.insert(pending.claimed_owner.to_hex());
+        }
+
+        let mut member_activity = BTreeMap::<String, u64>::new();
+        for group in self.groups.values() {
+            let group_updated = self
+                .threads
+                .get(&group_chat_id(&group.group_id))
+                .map_or(group.updated_at.get(), |thread| thread.updated_at_secs);
+            for member in &group.members {
+                let hex = member.to_string();
+                member_activity
+                    .entry(hex)
+                    .and_modify(|existing| *existing = (*existing).max(group_updated))
+                    .or_insert(group_updated);
+            }
+        }
+
+        let mut own_owners = Vec::new();
+        let mut peer_owners = Vec::new();
+        for hex in all_owner_hexes {
+            let Ok(pubkey) = PublicKey::parse(&hex) else {
+                continue;
+            };
+            if own_authors.contains(&pubkey) {
+                own_owners.push((hex, pubkey));
+            } else {
+                let tier: u8 = if active_owners.contains(&hex) {
+                    3
+                } else if urgent_owners.contains(&hex) {
+                    2
+                } else if self.threads.contains_key(&hex) || member_activity.contains_key(&hex) {
+                    1
+                } else {
+                    0
+                };
+                let recency = self
+                    .threads
+                    .get(&hex)
+                    .map_or(0, |thread| thread.updated_at_secs)
+                    .max(member_activity.get(&hex).copied().unwrap_or(0));
+                peer_owners.push((tier, recency, hex, pubkey));
+            }
+        }
+
+        for (hex, pubkey) in own_owners {
+            kept_roster.insert(hex);
+            for device in self.protocol_invite_author_pubkeys(&[pubkey], snapshot) {
+                if own_authors.contains(&device) || peer_budget_authors.contains(&device) {
+                    kept_invite.insert(device.to_hex());
+                } else if peer_budget_authors.len() < max_peer_authors {
+                    peer_budget_authors.insert(device);
+                    kept_invite.insert(device.to_hex());
+                }
+            }
+        }
+
+        peer_owners.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+
+        for (_, _, hex, pubkey) in peer_owners {
+            if !peer_budget_authors.contains(&pubkey) {
+                if peer_budget_authors.len() >= max_peer_authors {
+                    break;
+                }
+                peer_budget_authors.insert(pubkey);
+            }
+            kept_roster.insert(hex);
+            for device in self.protocol_invite_author_pubkeys(&[pubkey], snapshot) {
+                if own_authors.contains(&device) || peer_budget_authors.contains(&device) {
+                    kept_invite.insert(device.to_hex());
+                } else if peer_budget_authors.len() < max_peer_authors {
+                    peer_budget_authors.insert(device);
+                    kept_invite.insert(device.to_hex());
+                }
+            }
+        }
+
+        (sorted_hexes(kept_roster), sorted_hexes(kept_invite))
     }
 
     pub(super) fn can_poll_pending_device_invites(&self) -> bool {

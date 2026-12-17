@@ -35,7 +35,7 @@ pub(super) fn run(manager: &Rc<AppManager>, slot: &Content, header: &HeaderWidge
     state.group_details = Some(GroupDetailsSnapshot {
         invite_links: Vec::new(),
         group_id: "picker-test".into(),
-        name: "People".into(),
+        name: "People & <friends>".into(),
         picture_url: None,
         about: None,
         created_by_display_name: "You".into(),
@@ -55,6 +55,38 @@ pub(super) fn run(manager: &Rc<AppManager>, slot: &Content, header: &HeaderWidge
     };
     for added in 0..=2 {
         apply(state.clone());
+        if added == 0 {
+            let about = named(slot.root.upcast_ref(), "group-details-about")
+                .expect("group description entry")
+                .downcast::<adw::EntryRow>()
+                .unwrap();
+            assert!(
+                about.shows_apply_button(),
+                "group description must be saveable via apply button"
+            );
+            about.set_text("Draft description");
+            about.select_region(0, 5);
+            let mut background = state.clone();
+            background.busy.syncing_network = !background.busy.syncing_network;
+            apply(background);
+            assert_eq!(
+                named(slot.root.upcast_ref(), "group-details-about").unwrap(),
+                about.clone().upcast::<gtk::Widget>(),
+                "unrelated FullState must not rebuild GroupDetails"
+            );
+            assert_eq!(about.text(), "Draft description");
+            assert_eq!(about.selection_bounds(), Some((0, 5)));
+        } else {
+            let about = named(slot.root.upcast_ref(), "group-details-about")
+                .expect("group description entry")
+                .downcast::<adw::EntryRow>()
+                .unwrap();
+            assert_eq!(
+                about.text(),
+                "Draft description",
+                "in-progress description edit must survive membership updates"
+            );
+        }
         let scroll = named(slot.root.upcast_ref(), "group-member-candidates")
             .expect("member candidates")
             .downcast::<gtk::ScrolledWindow>()

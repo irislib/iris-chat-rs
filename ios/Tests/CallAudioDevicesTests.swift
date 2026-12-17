@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 import SwiftUI
 #if os(iOS)
@@ -205,5 +206,85 @@ final class CallAudioDevicesTests: XCTestCase {
         renderer.scale = 2
         _ = try XCTUnwrap(renderer.nsImage)
     }
+
+    @MainActor
+    func testSystemDefaultDeviceChangeTriggersAudioGraphRebuild() {
+        var applied: [IrisMacAudioDeviceSelection] = []
+        let devices = IrisMacCallAudioDevices(defaults: nil) { selection, done in
+            applied.append(selection)
+            done(true)
+        }
+        devices.update(available)
+        let initial = applied.last
+        XCTAssertEqual(initial, .init())
+
+        // Unrelated device hotplug with unchanged defaults must not force a rebuild.
+        let extraMic = IrisMacAudioDevice(id: "extra-mic", name: "Extra Mic", deviceID: 35)
+        devices.update(.init(inputs: [extraMic, mic], outputs: [speaker], defaultInput: 10, defaultOutput: 20))
+        XCTAssertEqual(applied.last, initial)
+
+        // Switching OS default (e.g. AirPods connect/disconnect) while on "System default" must produce a distinct selection.
+        devices.update(.init(inputs: [extraMic, mic], outputs: [speaker], defaultInput: 50, defaultOutput: 60))
+        let airpods = applied.last
+        XCTAssertNotEqual(airpods, initial)
+        XCTAssertNil(airpods?.input)
+        XCTAssertNil(airpods?.output)
+
+        devices.update(available)
+        XCTAssertNotEqual(applied.last, airpods)
+    }
+
+    @MainActor
+    func testMacCameraTracksResolvedActiveDeviceAndRejectsMissingExplicitDevice() {
+        XCTAssertFalse(IrisCallCamera.shouldRestartSession(
+            isRunning: true, currentHeight: 720, requestedHeight: 720,
+            activeDeviceID: "cam-usb", resolvedDeviceID: "cam-usb"
+        ))
+        XCTAssertTrue(IrisCallCamera.shouldRestartSession(
+            isRunning: true, currentHeight: 720, requestedHeight: 720,
+            activeDeviceID: "cam-usb", resolvedDeviceID: "cam-builtin"
+        ), "System default camera switch on unplug must restart the session")
+        XCTAssertTrue(IrisCallCamera.shouldRestartSession(
+            isRunning: false, currentHeight: 720, requestedHeight: 720,
+            activeDeviceID: "cam-builtin", resolvedDeviceID: "cam-builtin"
+        ), "A stopped capture session must restart")
+
+        XCTAssertNil(IrisCallCamera.resolveDeviceID(
+            targetID: "missing-usb",
+            lookupSpecific: { _ in nil },
+            defaultDeviceID: { "cam-builtin" }
+        ), "Missing explicit camera ID must fail rather than silently falling back to default")
+        XCTAssertEqual(IrisCallCamera.resolveDeviceID(
+            targetID: "",
+            lookupSpecific: { _ in nil },
+            defaultDeviceID: { "cam-builtin" }
+        ), "cam-builtin")
+
+        var applied: [String] = []
+        let cameras = IrisMacCallCameraDevices(defaults: nil) { id, done in
+            applied.append(id)
+            done(true)
+        }
+        let builtIn = IrisMacCameraDevice(id: "cam-builtin", name: "FaceTime HD Camera")
+        let usb = IrisMacCameraDevice(id: "cam-usb", name: "USB Webcam")
+        cameras.update([builtIn, usb], defaultID: usb.id)
+        XCTAssertEqual(applied.count, 1)
+        cameras.update([builtIn, usb], defaultID: builtIn.id)
+        XCTAssertEqual(applied.count, 2, "Default camera change must re-apply even when the list is unchanged")
+    }
 #endif
+
+    func testCameraPresetSelectionFallsBackSafelyWithoutUnsupportedPreset() {
+        var probed: [AVCaptureSession.Preset] = []
+        let selected = IrisCallCamera.selectPreset(forHeight: 1080) { preset in
+            probed.append(preset)
+            return preset == .medium
+        }
+        XCTAssertEqual(probed, [.hd1920x1080, .hd1280x720, .vga640x480, .medium])
+        XCTAssertEqual(selected, .medium)
+
+        XCTAssertEqual(IrisCallCamera.preferredPresets(forHeight: 720), [.hd1280x720, .vga640x480, .medium])
+        XCTAssertNil(IrisCallCamera.selectPreset(forHeight: 1080, canSet: { _ in false }),
+                     "Unsupported presets must never be assigned unconditionally")
+    }
 }

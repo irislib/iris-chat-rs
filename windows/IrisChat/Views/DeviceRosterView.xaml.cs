@@ -36,7 +36,11 @@ public partial class DeviceRosterView : UserControl
         }
     }
 
-    private void OnChanged(object? sender, PropertyChangedEventArgs e) => Refresh();
+    private void OnChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(AppManager.State))
+            Refresh();
+    }
 
     private void Refresh()
     {
@@ -167,7 +171,7 @@ public partial class DeviceRosterView : UserControl
         else if (!d.isAuthorized) parts.Add("Pending");
         if (d.addedAtSecs is { } secs && secs > 0)
         {
-            var t = DateTimeOffset.FromUnixTimeSeconds((long)secs).LocalDateTime;
+            var t = SafeUnixTime.FromUnixTimeSeconds(secs).LocalDateTime;
             var ago = DateTime.Now - t;
             string when = ago.TotalMinutes < 1 ? "just now"
                        : ago.TotalHours < 1 ? $"{(int)ago.TotalMinutes}m ago"

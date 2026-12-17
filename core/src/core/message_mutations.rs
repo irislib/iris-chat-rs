@@ -104,10 +104,11 @@ impl AppCore {
         } else {
             MESSAGE_DELETE_KIND
         };
+        let base_millis = unix_now_ms().max(message.created_at_secs.saturating_mul(1000));
         let millis = self
             .message_mutation_records(&chat, id)
             .iter()
-            .fold(unix_now_ms(), |ms, record| {
+            .fold(base_millis, |ms, record| {
                 ms.max(record.millis().saturating_add(1))
             });
         let event = (|| -> anyhow::Result<UnsignedEvent> {
@@ -252,8 +253,35 @@ impl AppCore {
         mutations.sort_by(|a, b| (a.millis(), &a.id).cmp(&(b.millis(), &b.id)));
         // A stored deletion was accepted under the preference at receipt time.
         // Changing that preference later cannot undo an accepted retraction.
-        let deleted =
-            message.deleted_for_everyone || mutations.iter().any(|m| m.operation == "delete");
+        let was_deleted = message.deleted_for_everyone;
+        let deleted = was_deleted || mutations.iter().any(|m| m.operation == "delete");
+        let became_deleted_unread = !was_deleted
+            && deleted
+            && !message.is_outgoing
+            && message.delivery != DeliveryState::Seen;
+        let should_decrement_unread = if became_deleted_unread {
+            let in_memory_unread = self.threads.get(chat).is_some_and(|thread| {
+                thread.unread_count > 0
+                    && thread
+                        .messages
+                        .iter()
+                        .rev()
+                        .filter(|m| {
+                            !m.is_outgoing
+                                && m.delivery != DeliveryState::Seen
+                                && !m.deleted_for_everyone
+                        })
+                        .take(usize::try_from(thread.unread_count).unwrap_or(usize::MAX))
+                        .any(|m| m.id == target)
+            });
+            in_memory_unread
+                || self
+                    .app_store
+                    .message_is_in_unread_tail(chat, target)
+                    .unwrap_or(false)
+        } else {
+            false
+        };
         if deleted {
             message.deleted_for_everyone = true;
             message.body.clear();
@@ -311,6 +339,15 @@ impl AppCore {
             .and_then(|t| t.messages.iter_mut().find(|m| m.id == target))
         {
             *current = message;
+        }
+        if should_decrement_unread {
+            if let Some(thread) = self.threads.get_mut(chat) {
+                thread.unread_count = thread.unread_count.saturating_sub(1);
+                let next_unread = thread.unread_count;
+                let _ = self.app_store.sync_thread_unread_count(chat, next_unread);
+            } else {
+                let _ = self.app_store.decrement_thread_unread_count(chat);
+            }
         }
         true
     }

@@ -231,12 +231,14 @@ pub fn render(state: &AppState, manager: &Rc<AppManager>) -> gtk::Widget {
         let name = name.clone();
         let members = members.clone();
         let selected_photo = selected_photo.clone();
-        create.connect_clicked(move |btn| {
+        create.connect_clicked(move |_| {
+            if manager.current_state().busy.creating_group {
+                return;
+            }
             let group_name = name.text().trim().to_string();
             if group_name.is_empty() {
                 return;
             }
-            btn.set_sensitive(false);
             let action = match selected_photo.borrow().clone() {
                 Some((file_path, filename)) => AppAction::CreateGroupWithPicture {
                     name: group_name,
@@ -277,7 +279,7 @@ where
         .activatable(true)
         .build();
     if let Some(sub) = chat.subtitle.as_ref().filter(|s| !s.is_empty()) {
-        row.set_subtitle(sub);
+        row.set_subtitle(&gtk::glib::markup_escape_text(sub));
     }
     let avatar = adw::Avatar::new(32, Some(&chat.display_name), true);
     row.add_prefix(&crate::widgets::social_badge::user_avatar(

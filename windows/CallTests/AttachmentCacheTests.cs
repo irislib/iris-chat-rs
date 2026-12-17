@@ -38,7 +38,18 @@ internal static class AttachmentCacheTests
             if (current == null || !current.SequenceEqual(new byte[] { 4, 5, 6 })) throw new Exception("New account download lost");
             var cached = await cache.ResolvePictureAsync("same-image").ConfigureAwait(false);
             if (calls != 2 || cached == null || !cached.SequenceEqual(current)) throw new Exception("Current cache must still work");
-            Console.WriteLine("PASS: logout discards in-flight attachment writes while preserving new-session downloads");
+
+            var source = Path.Combine(directory, "sample.txt");
+            File.WriteAllText(source, "outgoing payload");
+            var firstStaged = cache.StageOutgoing(source);
+            var secondStaged = cache.StageOutgoing(source);
+            if (!File.Exists(firstStaged.Path) || !File.Exists(secondStaged.Path)) throw new Exception("StageOutgoing did not create staged files");
+            cache.RemoveOutgoing(new[] { firstStaged.Path });
+            if (File.Exists(firstStaged.Path) || !File.Exists(secondStaged.Path)) throw new Exception("RemoveOutgoing must remove only targeted staged file");
+            cache.SweepOutgoing();
+            if (Directory.GetFiles(cache.OutgoingDir).Length != 0) throw new Exception("SweepOutgoing must clear remaining outgoing files");
+
+            Console.WriteLine("PASS: logout discards in-flight attachment writes, preserves new-session downloads, and cleans outgoing staged files");
         }
         finally { oldBytes.TrySetResult(null); newBytes.TrySetResult(null); if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     }

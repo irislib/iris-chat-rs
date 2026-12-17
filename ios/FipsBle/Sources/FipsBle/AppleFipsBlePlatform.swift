@@ -9,16 +9,43 @@ private let fipsBootstrapUuid = CBUUID(string: "9c90b793-2cc5-42c0-9f87-c9cc4064
 let appleSegmentMtu: UInt16 = 512
 private let maxPlatformConnections = 64
 
+protocol AppleBleCentralManaging: AnyObject, AppleBleScanner {
+    var state: CBManagerState { get }
+    func connect(_ peripheral: CBPeripheral, options: [String: Any]?)
+    func cancelPeripheralConnection(_ peripheral: CBPeripheral)
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [CBPeripheral]
+    func retrieveConnectedPeripherals(withServices serviceUUIDs: [CBUUID]) -> [CBPeripheral]
+}
+
+extension CBCentralManager: AppleBleCentralManaging {}
+
+protocol AppleBlePeripheralManaging: AnyObject {
+    var state: CBManagerState { get }
+    func publishL2CAPChannel(withEncryption encryptionRequired: Bool)
+    func unpublishL2CAPChannel(_ PSM: CBL2CAPPSM)
+    func add(_ service: CBMutableService)
+    func remove(_ service: CBMutableService)
+    func removeAllServices()
+    func startAdvertising(_ advertisementData: [String: Any]?)
+    func stopAdvertising()
+}
+
+extension CBPeripheralManager: AppleBlePeripheralManaging {}
+
 public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
     public var eventSink: HostBleEventSink = { _ in }
 
-    private var central: CBCentralManager!
-    private var peripheralManager: CBPeripheralManager!
+    private var central: AppleBleCentralManaging!
+    private var peripheralManager: AppleBlePeripheralManaging!
     private var deferredCommands: [HostBleCommand] = []
     private var listenRequest: UInt64?
+    private var wantsListening = false
+    private var republishingListener = false
     private var publishedPsm: CBL2CAPPSM?
-    private var pendingAdvertising: (requestId: UInt64, service: CBMutableService)?
+    private var pendingAdvertising: (requestId: UInt64, service: CBMutableService, bootstrap: Data)?
+    private var readvertisingService: CBMutableService?
     private var advertisedService: CBMutableService?
+    private var advertisedBootstrap: Data?
     private var scanRequest: UInt64?
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var bootstrapDiscovery = AppleBleBootstrapDiscovery()
@@ -29,6 +56,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
     #endif
     private var connectRequests: [UUID: (requestId: UInt64, psm: UInt16, peerToken: String)] = [:]
     private var outgoingConnections = AppleBlePeripheralConnections()
+    private var outgoingConnectionIds: Set<UInt64> = []
     private var nextConnectionId: UInt64 = 1
     private var connections: [UInt64: AppleBleConnection] = [:]
     private var locallyClosedConnections: Set<UInt64> = []
@@ -75,6 +103,12 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
             bluetoothAudio.start()
             #endif
         }
+    }
+
+    init(central: AppleBleCentralManaging, peripheralManager: AppleBlePeripheralManaging) {
+        super.init()
+        self.central = central
+        self.peripheralManager = peripheralManager
     }
 
     public func submit(_ command: HostBleCommand) {
@@ -147,7 +181,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
             emit(.failed(requestId: requestId, message: peripheralStateMessage()))
             return
         }
-        guard listenRequest == nil, publishedPsm == nil else {
+        guard listenRequest == nil, publishedPsm == nil, !republishingListener else {
             emit(.failed(requestId: requestId, message: "BLE listener is already running"))
             return
         }
@@ -156,7 +190,9 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
     }
 
     private func stopListening() {
-        if let psm = publishedPsm {
+        wantsListening = false
+        republishingListener = false
+        if let psm = publishedPsm, peripheralManager.state == .poweredOn {
             peripheralManager.unpublishL2CAPChannel(psm)
         }
         publishedPsm = nil
@@ -168,10 +204,24 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
             emit(.failed(requestId: requestId, message: peripheralStateMessage()))
             return
         }
-        guard pendingAdvertising == nil, advertisedService == nil else {
+        guard pendingAdvertising == nil, advertisedService == nil, readvertisingService == nil else {
             emit(.failed(requestId: requestId, message: "BLE advertising is already running"))
             return
         }
+        let service = Self.makeBootstrapService(bootstrap: bootstrap)
+        pendingAdvertising = (requestId, service, bootstrap)
+        peripheralManager.add(service)
+    }
+
+    private func startInternalReadvertising(bootstrap: Data) {
+        guard !isClosed, peripheralManager.state == .poweredOn,
+              pendingAdvertising == nil, advertisedService == nil, readvertisingService == nil else { return }
+        let service = Self.makeBootstrapService(bootstrap: bootstrap)
+        readvertisingService = service
+        peripheralManager.add(service)
+    }
+
+    private static func makeBootstrapService(bootstrap: Data) -> CBMutableService {
         let characteristic = CBMutableCharacteristic(
             type: fipsBootstrapUuid,
             properties: [.read],
@@ -180,16 +230,32 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         )
         let service = CBMutableService(type: fipsServiceUuid, primary: true)
         service.characteristics = [characteristic]
-        pendingAdvertising = (requestId, service)
-        peripheralManager.add(service)
+        return service
+    }
+
+    static func updatingBootstrapPsm(_ bootstrap: Data, psm: UInt16) -> Data {
+        guard bootstrap.count == 8,
+              bootstrap[bootstrap.startIndex] == UInt8(ascii: "F"),
+              bootstrap[bootstrap.startIndex + 1] == UInt8(ascii: "B"),
+              bootstrap[bootstrap.startIndex + 2] == 2 else {
+            return bootstrap
+        }
+        var updated = bootstrap
+        updated[updated.startIndex + 4] = UInt8((psm >> 8) & 0xff)
+        updated[updated.startIndex + 5] = UInt8(psm & 0xff)
+        return updated
     }
 
     private func stopAdvertising(requestId: UInt64) {
-        peripheralManager.stopAdvertising()
-        if let service = pendingAdvertising?.service ?? advertisedService {
-            peripheralManager.remove(service)
+        advertisedBootstrap = nil
+        if peripheralManager.state == .poweredOn {
+            peripheralManager.stopAdvertising()
+            if let service = pendingAdvertising?.service ?? readvertisingService ?? advertisedService {
+                peripheralManager.remove(service)
+            }
         }
         pendingAdvertising = nil
+        readvertisingService = nil
         advertisedService = nil
         emit(.advertisingStopped(requestId: requestId))
     }
@@ -216,7 +282,9 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
     private func stopScanning() {
         bootstrapRetry?.cancel()
         bootstrapRetry = nil
-        central.stopScan()
+        if central.state == .poweredOn {
+            central.stopScan()
+        }
         scanRequest = nil
         for (identifier, peripheral) in peripherals {
             if bootstrapDiscovery.isPending(identifier)
@@ -261,7 +329,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         if peripheral.state == .connected {
             peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
         } else {
-            central.connect(peripheral)
+            central.connect(peripheral, options: nil)
         }
     }
 
@@ -278,6 +346,20 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         outgoingRequest: UInt64?,
         outgoingPeerToken: String? = nil
     ) {
+        registerStreamChannel(
+            channel,
+            peerIdentifier: channel.peer.identifier,
+            outgoingRequest: outgoingRequest,
+            outgoingPeerToken: outgoingPeerToken
+        )
+    }
+
+    func registerStreamChannel(
+        _ channel: AppleBleStreamChannel,
+        peerIdentifier: UUID,
+        outgoingRequest: UInt64?,
+        outgoingPeerToken: String? = nil
+    ) {
         guard connections.count < maxPlatformConnections else {
             channel.inputStream.close()
             channel.outputStream.close()
@@ -288,10 +370,10 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         }
         let connectionId = nextConnectionId
         nextConnectionId &+= 1
-        let peerIdentifier = channel.peer.identifier
         let isOutgoing = outgoingRequest != nil
         if isOutgoing {
             outgoingConnections.insert(connectionId, peer: peerIdentifier)
+            outgoingConnectionIds.insert(connectionId)
         }
         let connection = AppleBleConnection(
             id: connectionId,
@@ -301,6 +383,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
                 guard let self else { return }
                 let wasLocallyClosed = locallyClosedConnections.remove(id) != nil
                 connections.removeValue(forKey: id)
+                outgoingConnectionIds.remove(id)
                 if isOutgoing, outgoingConnections.remove(id) {
                     // L2CAP channels share a peripheral connection. Cancelling
                     // it here races a queued replacement open and disconnects
@@ -328,7 +411,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         )
         connections[connectionId] = connection
         connection.open()
-        let token = outgoingPeerToken ?? channel.peer.identifier.uuidString
+        let token = outgoingPeerToken ?? peerIdentifier.uuidString
         if let requestId = outgoingRequest {
             emit(.connected(
                 requestId: requestId,
@@ -469,7 +552,7 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         if peripheral.state == .connected && !connectLocally {
             peripheral.discoverServices([fipsServiceUuid])
         } else {
-            central.connect(peripheral)
+            central.connect(peripheral, options: nil)
         }
     }
 
@@ -515,16 +598,25 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         #if os(macOS)
         bluetoothAudio.stop()
         #endif
+        wantsListening = false
+        republishingListener = false
+        advertisedBootstrap = nil
+        readvertisingService = nil
         deferredCommands.removeAll()
         stopScanning()
-        peripheralManager.stopAdvertising()
-        peripheralManager.removeAllServices()
+        if peripheralManager.state == .poweredOn {
+            peripheralManager.stopAdvertising()
+            peripheralManager.removeAllServices()
+        }
         stopListening()
-        for peripheral in peripherals.values where peripheral.state != .disconnected {
-            central.cancelPeripheralConnection(peripheral)
+        if central.state == .poweredOn {
+            for peripheral in peripherals.values where peripheral.state != .disconnected {
+                central.cancelPeripheralConnection(peripheral)
+            }
         }
         connections.values.forEach { $0.close(reason: nil) }
         connections.removeAll()
+        outgoingConnectionIds.removeAll()
         locallyClosedConnections.removeAll()
         connectRequests.removeAll()
         outgoingConnections.reset()
@@ -588,20 +680,191 @@ public final class AppleFipsBlePlatform: NSObject, FipsBlePlatform {
         }
     }
 #endif
+    func handlePeripheralStateUpdate() {
+        guard !isClosed else { return }
+        switch peripheralManager.state {
+        case .poweredOn:
+#if os(iOS)
+            if restoredServices {
+                // A restored bootstrap contains the previous process's L2CAP PSM.
+                // Publish a fresh channel and service through the new Rust bridge.
+                peripheralManager.stopAdvertising()
+                peripheralManager.removeAllServices()
+                restoredServices = false
+            }
+#endif
+            replayDeferredCommands()
+            recoverPeripheralAfterPowerOn()
+        case .poweredOff, .resetting, .unauthorized, .unsupported:
+            let message = peripheralStateMessage()
+            if let requestId = listenRequest {
+                listenRequest = nil
+                emit(.failed(requestId: requestId, message: message))
+            }
+            if let pending = pendingAdvertising {
+                pendingAdvertising = nil
+                emit(.failed(requestId: pending.requestId, message: message))
+            }
+            publishedPsm = nil
+            advertisedService = nil
+            republishingListener = false
+            readvertisingService = nil
+            let activeIncoming = connections.values.filter { !outgoingConnectionIds.contains($0.id) }
+            for connection in activeIncoming {
+                connection.close(reason: message)
+            }
+            replayDeferredCommands()
+        case .unknown:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func recoverPeripheralAfterPowerOn() {
+        guard !isClosed, peripheralManager.state == .poweredOn else { return }
+        if wantsListening, publishedPsm == nil, listenRequest == nil, !republishingListener {
+            republishingListener = true
+            peripheralManager.publishL2CAPChannel(withEncryption: false)
+            return
+        }
+        if !wantsListening || publishedPsm != nil,
+           let bootstrap = advertisedBootstrap,
+           advertisedService == nil,
+           pendingAdvertising == nil,
+           readvertisingService == nil {
+            startInternalReadvertising(bootstrap: bootstrap)
+        }
+    }
+
+    func handlePublishedL2CAPChannel(psm: CBL2CAPPSM, error: Error?) {
+        if let requestId = listenRequest {
+            listenRequest = nil
+            if let error {
+                emit(.failed(requestId: requestId, message: "BLE listen failed: \(error.localizedDescription)"))
+            } else {
+                wantsListening = true
+                publishedPsm = psm
+                emit(.listening(requestId: requestId, psm: UInt16(psm)))
+            }
+            return
+        }
+        if republishingListener {
+            republishingListener = false
+            guard !isClosed, wantsListening else {
+                if error == nil, peripheralManager.state == .poweredOn {
+                    peripheralManager.unpublishL2CAPChannel(psm)
+                }
+                return
+            }
+            guard error == nil else { return }
+            publishedPsm = psm
+            if let bootstrap = advertisedBootstrap, advertisedService == nil, pendingAdvertising == nil, readvertisingService == nil {
+                let updated = Self.updatingBootstrapPsm(bootstrap, psm: UInt16(psm))
+                advertisedBootstrap = updated
+                startInternalReadvertising(bootstrap: updated)
+            }
+            return
+        }
+        if error == nil, peripheralManager.state == .poweredOn {
+            peripheralManager.unpublishL2CAPChannel(psm)
+        }
+    }
+
+    func handleAddedService(uuid: CBUUID, error: Error?) {
+        if let pending = pendingAdvertising, pending.service.uuid == uuid {
+            if let error {
+                pendingAdvertising = nil
+                if peripheralManager.state == .poweredOn { peripheralManager.remove(pending.service) }
+                emit(.failed(
+                    requestId: pending.requestId,
+                    message: "BLE bootstrap service failed: \(error.localizedDescription)"
+                ))
+            } else {
+                peripheralManager.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [fipsServiceUuid]])
+            }
+            return
+        }
+        if let service = readvertisingService, service.uuid == uuid {
+            if error != nil {
+                readvertisingService = nil
+                if peripheralManager.state == .poweredOn { peripheralManager.remove(service) }
+            } else {
+                peripheralManager.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [fipsServiceUuid]])
+            }
+        }
+    }
+
+    func handleStartedAdvertising(error: Error?) {
+        if let pending = pendingAdvertising {
+            pendingAdvertising = nil
+            if let error {
+                if peripheralManager.state == .poweredOn { peripheralManager.remove(pending.service) }
+                emit(.failed(
+                    requestId: pending.requestId,
+                    message: "BLE advertising failed: \(error.localizedDescription)"
+                ))
+            } else {
+                advertisedService = pending.service
+                advertisedBootstrap = pending.bootstrap
+                emit(.advertisingStarted(requestId: pending.requestId))
+            }
+            return
+        }
+        if let service = readvertisingService {
+            readvertisingService = nil
+            if error != nil {
+                if peripheralManager.state == .poweredOn { peripheralManager.remove(service) }
+            } else {
+                advertisedService = service
+            }
+        }
+    }
+
+    func handleCentralStateUpdate() {
+        guard !isClosed else { return }
+        switch central.state {
+        case .poweredOn:
+            replayDeferredCommands()
+            if !central.isScanning { updateRadioScan() }
+            scheduleBootstrapRetry()
+#if os(iOS)
+            resumeRestoredPeers()
+            if backgrounded { armBackgroundReconnects() }
+#endif
+        case .poweredOff, .resetting, .unauthorized, .unsupported:
+            let message = centralStateMessage()
+            bootstrapRetry?.cancel()
+            bootstrapRetry = nil
+            bootstrapReads.removeAll()
+            bootstrapDiscovery.reset()
+            outgoingConnections.reset()
+            peripherals.removeAll()
+#if os(iOS)
+            restoredPeers.removeAll()
+            recentPeers.removeAll()
+#endif
+            let pendingConnects = connectRequests
+            connectRequests.removeAll()
+            for (_, request) in pendingConnects {
+                emit(.failed(requestId: request.requestId, message: message))
+            }
+            let activeOutgoing = outgoingConnectionIds.compactMap { connections[$0] }
+            for connection in activeOutgoing {
+                connection.close(reason: message)
+            }
+            replayDeferredCommands()
+        case .unknown:
+            break
+        @unknown default:
+            break
+        }
+    }
 }
 
 extension AppleFipsBlePlatform: CBPeripheralManagerDelegate {
     public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-#if os(iOS)
-        if peripheral.state == .poweredOn, restoredServices {
-            // A restored bootstrap contains the previous process's L2CAP PSM.
-            // Publish a fresh channel and service through the new Rust bridge.
-            peripheral.stopAdvertising()
-            peripheral.removeAllServices()
-            restoredServices = false
-        }
-#endif
-        replayDeferredCommands()
+        handlePeripheralStateUpdate()
     }
 
 #if os(iOS)
@@ -615,17 +878,7 @@ extension AppleFipsBlePlatform: CBPeripheralManagerDelegate {
         didPublishL2CAPChannel psm: CBL2CAPPSM,
         error: Error?
     ) {
-        guard let requestId = listenRequest else {
-            if error == nil { peripheral.unpublishL2CAPChannel(psm) }
-            return
-        }
-        listenRequest = nil
-        if let error {
-            emit(.failed(requestId: requestId, message: "BLE listen failed: \(error.localizedDescription)"))
-        } else {
-            publishedPsm = psm
-            emit(.listening(requestId: requestId, psm: UInt16(psm)))
-        }
+        handlePublishedL2CAPChannel(psm: psm, error: error)
     }
 
     public func peripheralManager(
@@ -633,35 +886,14 @@ extension AppleFipsBlePlatform: CBPeripheralManagerDelegate {
         didAdd service: CBService,
         error: Error?
     ) {
-        guard let pending = pendingAdvertising, pending.service.uuid == service.uuid else { return }
-        if let error {
-            pendingAdvertising = nil
-            peripheral.remove(pending.service)
-            emit(.failed(
-                requestId: pending.requestId,
-                message: "BLE bootstrap service failed: \(error.localizedDescription)"
-            ))
-        } else {
-            peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [fipsServiceUuid]])
-        }
+        handleAddedService(uuid: service.uuid, error: error)
     }
 
     public func peripheralManagerDidStartAdvertising(
         _ peripheral: CBPeripheralManager,
         error: Error?
     ) {
-        guard let pending = pendingAdvertising else { return }
-        pendingAdvertising = nil
-        if let error {
-            peripheral.remove(pending.service)
-            emit(.failed(
-                requestId: pending.requestId,
-                message: "BLE advertising failed: \(error.localizedDescription)"
-            ))
-        } else {
-            advertisedService = pending.service
-            emit(.advertisingStarted(requestId: pending.requestId))
-        }
+        handleStartedAdvertising(error: error)
     }
 
     public func peripheralManager(
@@ -676,15 +908,7 @@ extension AppleFipsBlePlatform: CBPeripheralManagerDelegate {
 
 extension AppleFipsBlePlatform: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        replayDeferredCommands()
-        #if os(macOS)
-        if !central.isScanning { updateRadioScan() }
-        #endif
-        scheduleBootstrapRetry()
-#if os(iOS)
-        resumeRestoredPeers()
-        if backgrounded { armBackgroundReconnects() }
-#endif
+        handleCentralStateUpdate()
     }
 
 #if os(iOS)

@@ -416,7 +416,12 @@ private fun IrisAvatarImage(
     }
 }
 
-private fun decodeAvatarBitmap(data: ByteArray, targetSizePx: Int): Bitmap? {
+internal const val MAX_AVATAR_RENDER_DIMENSION = 4096
+internal const val MAX_AVATAR_RENDER_BYTES = 48 * 1024 * 1024
+
+internal fun decodeAvatarBitmap(data: ByteArray, targetSizePx: Int): Bitmap? {
+    if (data.isEmpty()) return null
+    val safeTarget = targetSizePx.coerceIn(1, MAX_AVATAR_RENDER_DIMENSION)
     val bounds =
         BitmapFactory.Options().apply {
             inJustDecodeBounds = true
@@ -425,24 +430,74 @@ private fun decodeAvatarBitmap(data: ByteArray, targetSizePx: Int): Bitmap? {
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
         return null
     }
-    val options =
-        BitmapFactory.Options().apply {
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inSampleSize = avatarSampleSize(bounds.outWidth, bounds.outHeight, targetSizePx)
+    var sampleSize = avatarSampleSize(bounds.outWidth, bounds.outHeight, safeTarget)
+    for (attempt in 0 until 4) {
+        val options =
+            BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = sampleSize
+            }
+        try {
+            val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options) ?: return null
+            return clampAvatarBitmap(bitmap)
+        } catch (_: OutOfMemoryError) {
+            sampleSize = (sampleSize * 2).coerceAtLeast(2)
         }
-    return BitmapFactory.decodeByteArray(data, 0, data.size, options)
+    }
+    return null
 }
 
-private fun avatarSampleSize(
+internal fun avatarSampleSize(
     width: Int,
     height: Int,
     targetSizePx: Int,
 ): Int {
+    val safeTarget = targetSizePx.coerceAtLeast(1)
     var sampleSize = 1
-    while (width / (sampleSize * 2) >= targetSizePx && height / (sampleSize * 2) >= targetSizePx) {
+    while (width / (sampleSize * 2) >= safeTarget || height / (sampleSize * 2) >= safeTarget) {
         sampleSize *= 2
     }
     return sampleSize
+}
+
+internal fun clampedBitmapDimensions(
+    width: Int,
+    height: Int,
+    byteCount: Int,
+    maxDimension: Int = MAX_AVATAR_RENDER_DIMENSION,
+    maxBytes: Int = MAX_AVATAR_RENDER_BYTES,
+): Pair<Int, Int> {
+    val maxDim = maxOf(width, height)
+    if (maxDim <= maxDimension && byteCount <= maxBytes) {
+        return width to height
+    }
+    var scale = 1f
+    if (maxDim > maxDimension && maxDim > 0) {
+        scale = minOf(scale, maxDimension.toFloat() / maxDim.toFloat())
+    }
+    if (byteCount > maxBytes && byteCount > 0) {
+        scale = minOf(scale, kotlin.math.sqrt(maxBytes.toDouble() / byteCount.toDouble()).toFloat())
+    }
+    val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+    val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+    return targetWidth to targetHeight
+}
+
+private fun clampAvatarBitmap(source: Bitmap): Bitmap? {
+    val (targetWidth, targetHeight) = clampedBitmapDimensions(source.width, source.height, source.byteCount)
+    if (targetWidth == source.width && targetHeight == source.height) {
+        return source
+    }
+    return try {
+        val scaled = Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true)
+        if (scaled !== source) {
+            source.recycle()
+        }
+        scaled
+    } catch (_: OutOfMemoryError) {
+        source.recycle()
+        null
+    }
 }
 
 internal object IrisAvatarBitmapCache {

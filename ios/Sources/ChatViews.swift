@@ -18,7 +18,7 @@ struct ChatScreen: View {
     @State private var composerState = IrisComposerState()
     @State private var selectedAttachments: [StagedAttachment] = []
     @State private var sendFilesDirectly = false
-    @State private var fileDropAvailable = false
+    @State private var fileDropBlockingComposers = Set<UUID>()
     @State private var isPreparingDroppedAttachments = false
     @State var isNearBottom = true
     @State var shouldFollowLatest = true
@@ -256,6 +256,8 @@ struct ChatScreen: View {
                                     timelineDaySeparatorFrames = [:]
                                     composerState.lastTypingSentAt = nil
                                     composerState.sentTypingIndicator = false
+                                    composerState.invalidatePendingAttachments()
+                                    discardSelectedAttachments()
                                     editTarget = nil
                                     editHistorySelection = nil
                                     deleteForEveryoneTarget = nil
@@ -582,7 +584,16 @@ struct ChatScreen: View {
                                             sendAllowed: !capabilityBlocked,
                                             isEditing: editTarget != nil,
                                             isPreparingDroppedAttachments: isPreparingDroppedAttachments,
-                                            onFileDropAvailabilityChange: { fileDropAvailable = $0 }
+                                            onDiscardAttachments: { discarded in
+                                                Task { await manager.discardOutgoingAttachments(discarded) }
+                                            },
+                                            onFileDropBlockedChange: { composerID, blocked in
+                                                if blocked {
+                                                    fileDropBlockingComposers.insert(composerID)
+                                                } else {
+                                                    fileDropBlockingComposers.remove(composerID)
+                                                }
+                                            }
                                         ) { composerText in
                                             guard canAttachToCurrentChat else { return }
                                             let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -691,7 +702,7 @@ struct ChatScreen: View {
             }
         }
         .modifier(IrisAttachmentDropModifier(
-            enabled: editTarget == nil && fileDropAvailable && canAttachToCurrentChat,
+            enabled: isFileDropEnabled,
             isPreparing: $isPreparingDroppedAttachments,
             onAttach: stageAttachments
         ))
@@ -722,6 +733,7 @@ struct ChatScreen: View {
             timelineChatGeneration += 1
             timelineScrollSettleGeneration += 1
             composerState.invalidatePendingAttachments()
+            discardSelectedAttachments()
             pendingScrollSettle?.cancel()
             pendingScrollSettle = nil
             stopTypingIfNeeded()
@@ -739,6 +751,21 @@ struct ChatScreen: View {
             guard !incomingIds.isEmpty else { return }
             manager.dispatch(.markMessagesSeen(chatId: chat.chatId, messageIds: incomingIds))
         }
+    }
+
+    private var isFileDropEnabled: Bool {
+        editTarget == nil && canAttachToCurrentChat && !isPreparingDroppedAttachments && fileDropBlockingComposers.isEmpty
+    }
+
+    private func discardSelectedAttachments() {
+        guard !selectedAttachments.isEmpty else {
+            sendFilesDirectly = false
+            return
+        }
+        let discarded = selectedAttachments
+        selectedAttachments = []
+        sendFilesDirectly = false
+        Task { await manager.discardOutgoingAttachments(discarded) }
     }
 
     private var canAttachToCurrentChat: Bool {

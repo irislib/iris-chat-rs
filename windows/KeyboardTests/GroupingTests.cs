@@ -1,8 +1,10 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using IrisChat;
 using IrisChat.Bindings;
 using IrisChat.Chrome;
+using IrisChat.Views;
 
 internal static class GroupingTests
 {
@@ -44,7 +46,32 @@ internal static class GroupingTests
         Check(((StackPanel)bubble.FindName("MetaRow")).Visibility == Visibility.Collapsed, "Actual footer hidden");
         bubble.Bind(first with { isOutgoing = true }, clusterStart: true, clusterEnd: false);
         Check(border.CornerRadius == new CornerRadius(18, 18, 4, 18) && border.Margin == new Thickness(0, 6, 0, 1), "Outgoing cluster start shape");
-        Console.WriteLine("PASS: message grouping boundaries, stable authors, reactions/calls, independent metadata, actual WPF corners");
+
+        Check(MessageGrouping.Breaks(first, next with { createdAtSecs = ulong.MaxValue }, ChatKind.Group), "Extreme peer timestamp clamps safely in grouping");
+        bubble.Bind(first with { createdAtSecs = 300000000000UL });
+
+        var groupChat = App.CurrentManager.CurrentChat! with
+        {
+            kind = ChatKind.Group,
+            participants = new[] { new ChatParticipantSnapshot(null, "person-a", "Alice", null, false) },
+        };
+        var aliceMsg = first with { author = "Alice", authorOwnerPubkeyHex = "person-a" };
+        var aliceLabel = ChatView.AuthorLabel(groupChat, aliceMsg);
+        Check(aliceLabel == "Alice" && ChatView.AuthorLabel(groupChat, aliceMsg with { author = "" }) == "Alice",
+            "Group author label resolves sender display name instead of Iris user");
+        bubble.Bind(aliceMsg, showAuthor: true, authorLabel: aliceLabel);
+        var authorText = (TextBlock)bubble.FindName("AuthorText");
+        Check(authorText.Visibility == Visibility.Visible && authorText.Text == "Alice" && authorText.FontStyle == FontStyles.Normal,
+            "Known group sender renders real display name");
+
+        var unknownHex = new string('f', 64);
+        var unknownMsg = first with { author = "", authorOwnerPubkeyHex = unknownHex };
+        bubble.Bind(unknownMsg, showAuthor: true, authorLabel: ChatView.AuthorLabel(groupChat, unknownMsg));
+        Check(authorText.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(authorText.Text)
+            && authorText.Text != "Iris user" && authorText.FontStyle == FontStyles.Italic,
+            "Unknown group sender renders italic fallback name");
+
+        Console.WriteLine("PASS: message grouping boundaries, stable authors, group sender labels, extreme timestamps, and actual WPF corners");
     }
     private static void Check(bool value, string context) { if (!value) throw new Exception(context); }
 }

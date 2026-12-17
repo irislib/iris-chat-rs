@@ -367,16 +367,15 @@ impl AppCore {
                         .unwrap_or(true)
             }
             DeviceSyncRecord::GroupSettings { settings: s } => {
+                let chat_id = format!("group:{}", s.group_id);
                 !s.id.is_empty()
                     && s.id.len() <= 128
                     && valid_time(s.created_at, s.created_at_ms)
+                    && !self.is_owner_blocked(&s.author)
+                    && self.block_allows_history(&chat_id, &s.author, s.created_at)
                     && s.message_ttl_seconds
                         .is_none_or(|ttl| ttl > 0 && ttl <= 9_007_199_254_740_991)
-                    && self.sync_record_author_allowed(
-                        &format!("group:{}", s.group_id),
-                        &s.author,
-                        true,
-                    )
+                    && self.sync_record_author_allowed(&chat_id, &s.author, true)
             }
             DeviceSyncRecord::PrivateContactFact { fact } => {
                 self.logged_in.as_ref().is_some_and(|login| {

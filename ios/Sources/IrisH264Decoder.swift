@@ -2,6 +2,8 @@ import AVFoundation
 import VideoToolbox
 
 final class IrisH264Decoder {
+    private let stateLock = NSLock()
+    private var sessionInvalidated = false
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var parameterSets: [Data] = []
@@ -11,17 +13,21 @@ final class IrisH264Decoder {
 
     init(output: @escaping (CVPixelBuffer, UInt64) -> Void) { self.output = output }
 
-    func discontinuity() { needsKeyFrame = true }
+    func discontinuity() {
+        if takeSessionInvalidated() { stop() }
+        else { needsKeyFrame = true }
+    }
 
     /// Returns false when the sender should refresh the decoder with an IDR.
     func decode(_ data: Data, timestampUs: UInt64, keyFrame: Bool) -> Bool {
+        if takeSessionInvalidated() { stop() }
         guard let units = IrisH264Wire.units(data) else { return false }
         let isIDR = units.contains { $0.first.map { $0 & 0x1f == 5 } == true }
         guard keyFrame == isIDR, !needsKeyFrame || isIDR else { return false }
         if isIDR {
             guard let sps = units.first(where: { $0.first.map { $0 & 0x1f == 7 } == true }),
                   let pps = units.first(where: { $0.first.map { $0 & 0x1f == 8 } == true }) else { return false }
-            if parameterSets != [sps, pps] {
+            if session == nil || parameterSets != [sps, pps] {
                 guard create(sps: sps, pps: pps) else { return false }
             }
         }
@@ -51,8 +57,12 @@ final class IrisH264Decoder {
             let sample else { return false }
         let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
             flags: [._EnableAsynchronousDecompression, ._1xRealTimePlayback], frameRefcon: nil, infoFlagsOut: nil)
-        needsKeyFrame = status != noErr
-        return status == noErr
+        if status != noErr {
+            stop()
+            return false
+        }
+        needsKeyFrame = false
+        return true
     }
 
     private func create(sps: Data, pps: Data) -> Bool {
@@ -74,7 +84,11 @@ final class IrisH264Decoder {
         var callback = VTDecompressionOutputCallbackRecord(decompressionOutputCallback: { refcon, _, status, _, buffer, timestamp, _ in
             guard let refcon else { return }
             let decoder = Unmanaged<IrisH264Decoder>.fromOpaque(refcon).takeUnretainedValue()
-            guard status == noErr, let buffer else { decoder.onFailure?(); return }
+            guard status == noErr, let buffer else {
+                if status != noErr { decoder.markSessionInvalidated() }
+                decoder.onFailure?()
+                return
+            }
             let micros = CMTimeConvertScale(timestamp, timescale: 1_000_000, method: .default).value
             decoder.output(buffer, UInt64(max(0, micros)))
         }, decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque())
@@ -103,6 +117,31 @@ final class IrisH264Decoder {
         format = nil
         parameterSets = []
         needsKeyFrame = true
+        clearSessionInvalidated()
+    }
+
+    func invalidateSessionForTesting() {
+        if let session { VTDecompressionSessionInvalidate(session) }
+    }
+
+    private func markSessionInvalidated() {
+        stateLock.lock()
+        sessionInvalidated = true
+        stateLock.unlock()
+    }
+
+    private func takeSessionInvalidated() -> Bool {
+        stateLock.lock()
+        let invalidated = sessionInvalidated
+        sessionInvalidated = false
+        stateLock.unlock()
+        return invalidated
+    }
+
+    private func clearSessionInvalidated() {
+        stateLock.lock()
+        sessionInvalidated = false
+        stateLock.unlock()
     }
 
     deinit { stop() }

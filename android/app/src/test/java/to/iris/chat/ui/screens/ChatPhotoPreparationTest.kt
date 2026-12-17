@@ -104,4 +104,81 @@ class ChatPhotoPreparationTest {
         assertTrue(cachedB.endsWith(".png"))
         assertNotEquals(cachedA, cachedB)
     }
+
+    @Test
+    fun attachmentCacheNamesSanitizeDotSegmentsAndBoundMultibytePrefixes() {
+        assertEquals("attachment", safeAttachmentCacheComponent("."))
+        assertEquals("attachment", safeAttachmentCacheComponent(".."))
+        assertEquals("attachment", safeAttachmentCacheComponent("  ..  "))
+
+        val dotName = boundedAttachmentCacheName("prefix", "..")
+        assertFalse(dotName == "." || dotName == ".." || dotName.endsWith("-.."))
+
+        val longEmojiPrefix = "😀".repeat(80)
+        val longName = boundedAttachmentCacheName(longEmojiPrefix, "ä".repeat(120) + ".jpg")
+        assertTrue(longName.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(longName.endsWith(".jpg"))
+    }
+
+    @Test
+    fun pendingCameraPhotoRoundTripsAndCleansTempFileOnLaunchFailure() {
+        val tempFile = java.io.File.createTempFile("iris-cam-", ".jpg")
+        assertTrue(tempFile.exists())
+        val saved = serializePendingCameraPhoto("content://to.iris.chat.fileprovider/photo.jpg", PickedAttachment(tempFile.absolutePath, "photo.jpg"))
+        val restored = restorePendingCameraPhoto(saved)
+        assertEquals("content://to.iris.chat.fileprovider/photo.jpg", restored?.first)
+        assertEquals(tempFile.absolutePath, restored?.second?.path)
+
+        val launched = launchCameraCaptureOrCleanUp(tempFile.absolutePath) {
+            throw SecurityException("missing camera permission")
+        }
+        assertFalse(launched)
+        assertFalse(tempFile.exists())
+    }
+
+    @Test
+    fun temporaryAttachmentCleanupPrunesStaleAndOverBudgetWhilePreservingProtectedAndDownloaded() {
+        val cacheDir = java.nio.file.Files.createTempDirectory("iris-temp-cache-").toFile()
+        try {
+            val now = 100_000_000L
+            val outgoing = java.io.File(cacheDir, "attachments/outgoing").apply { mkdirs() }
+            val share = java.io.File(cacheDir, "attachments/share").apply { mkdirs() }
+            val downloaded = java.io.File(cacheDir, "attachments/downloaded").apply { mkdirs() }
+            val staleDirect = java.io.File(cacheDir, "attachments/direct-old").apply { mkdirs() }
+
+            val expiredOutgoing = java.io.File(outgoing, "expired.jpg").apply { writeBytes(ByteArray(32)); setLastModified(now - 50_000L) }
+            val protectedOutgoing = java.io.File(outgoing, "active.jpg").apply { writeBytes(ByteArray(32)); setLastModified(now - 50_000L) }
+            val lruShare = java.io.File(share, "old-share.png").apply { writeBytes(ByteArray(40)); setLastModified(now - 5_000L) }
+            val freshShare = java.io.File(share, "fresh-share.png").apply { writeBytes(ByteArray(40)); setLastModified(now - 100L) }
+            val directFile = java.io.File(staleDirect, "doc.pdf").apply { writeBytes(ByteArray(24)); setLastModified(now - 50_000L) }
+            staleDirect.setLastModified(now - 50_000L)
+            val downloadedFile = java.io.File(downloaded, "keep.jpg").apply { writeBytes(ByteArray(64)); setLastModified(now - 50_000L) }
+            val outsideFile = java.io.File(cacheDir, "outside.txt").apply { writeBytes(ByteArray(8)) }
+
+            assertFalse(deleteCachedOutgoingAttachment(cacheDir, outsideFile.absolutePath))
+            assertTrue(outsideFile.exists())
+
+            pruneTemporaryAttachmentCache(
+                cacheDir = cacheDir,
+                protectedPaths = setOf(protectedOutgoing.absolutePath),
+                nowMs = now,
+                maxAgeMs = 10_000L,
+                recentGraceMs = 1_000L,
+                maxTotalBytes = 50L,
+            )
+
+            assertFalse(expiredOutgoing.exists())
+            assertFalse(staleDirect.exists())
+            assertFalse(directFile.exists())
+            assertFalse(lruShare.exists())
+            assertTrue(protectedOutgoing.exists())
+            assertTrue(freshShare.exists())
+            assertTrue(downloadedFile.exists())
+
+            assertTrue(deleteCachedOutgoingAttachment(cacheDir, protectedOutgoing.absolutePath))
+            assertFalse(protectedOutgoing.exists())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
 }

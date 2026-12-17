@@ -101,7 +101,9 @@ class IrisCallRuntime(private val context: Context, private val app: AppManager,
         if (call.phase == "connected") tones.stop()
         IrisConnectionService.updateCurrent(call)
         try {
-            ContextCompat.startForegroundService(context, Intent(context, IrisCallService::class.java))
+            val serviceIntent = Intent(context, IrisCallService::class.java)
+                .putExtra(IrisCallService.EXTRA_FOREGROUND_START, true)
+            ContextCompat.startForegroundService(context, serviceIntent)
         } catch (_: RuntimeException) {
             // Some devices reject a background start; the call stays answerable in the app.
             if (call.phase == "connected") fail("Audio unavailable")
@@ -154,9 +156,10 @@ class IrisCallRuntime(private val context: Context, private val app: AppManager,
             }
         }
         audio?.muted = call.muted
-        if (call.video && !granted(Manifest.permission.CAMERA)) failCamera()
-        video?.update(call.video && granted(Manifest.permission.CAMERA), quality, call.targetBitrateBps.toInt(), call.keyFrameGeneration)
-        mutableLocalVideo.value = video?.localVideo?.takeIf { call.video }
+        val cameraGranted = granted(Manifest.permission.CAMERA)
+        if (call.video && !cameraGranted) failCamera()
+        video?.update(call.video && cameraGranted, quality, call.targetBitrateBps.toInt(), call.keyFrameGeneration)
+        mutableLocalVideo.value = video?.localVideo?.takeIf { call.video && cameraGranted }
         mutableRemoteVideo.value = video?.remoteVideo?.takeIf { call.remoteVideo }
     }
 
@@ -203,7 +206,8 @@ class IrisCallRuntime(private val context: Context, private val app: AppManager,
         }
     }
     fun flipCamera() {
-        if (!canFlipCamera || current?.video != true) return
+        val call = current ?: return
+        if (!canFlipCamera || call.phase != "connected" || !call.video) return
         video?.flipCamera {
             scope.launch(Dispatchers.Main) {
                 android.widget.Toast.makeText(context, "Couldn’t flip camera", android.widget.Toast.LENGTH_SHORT).show()

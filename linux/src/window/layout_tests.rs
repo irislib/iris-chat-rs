@@ -144,6 +144,18 @@ fn check_new_chat_form(
     assert_eq!(peer.text(), "Still entering a user ID");
     assert_eq!(peer.selection_bounds(), Some((6, 14)));
     assert!(owns_focus(window, peer.upcast_ref()));
+    let submit = descendants(slot.detail.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.label().as_deref() == Some("Open chat"))
+        .expect("new-chat submit button");
+    submit.emit_clicked();
+    state.toast = Some("Invalid peer key.".into());
+    apply_state(slot, header, manager, &state);
+    assert!(
+        submit.is_sensitive(),
+        "validation toast without busy toggle must not permanently disable Open chat"
+    );
 }
 
 fn screenshot(window: &adw::Window, filename: &str) {

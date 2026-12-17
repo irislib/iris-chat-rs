@@ -29,6 +29,7 @@ pub(super) fn install(picture: &gtk::Picture) -> gtk::Popover {
     });
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak_picture = picture.downgrade();
     let weak_popover = popover.downgrade();
     gesture.connect_pressed(move |gesture, _, x, y| {
@@ -36,16 +37,17 @@ pub(super) fn install(picture: &gtk::Picture) -> gtk::Popover {
         else {
             return;
         };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
         copy.set_sensitive(picture.paintable().is_some_and(|p| p.is::<gdk::Texture>()));
+        crate::widgets::dialogs::popdown_open_popovers_in_root(&picture);
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         popover.popup();
-        gesture.set_state(gtk::EventSequenceState::Claimed);
     });
     picture.add_controller(gesture);
     let weak_popover = popover.downgrade();
     picture.connect_destroy(move |_| {
         if let Some(popover) = weak_popover.upgrade() {
-            popover.unparent();
+            crate::widgets::dialogs::unparent_popover_safely(&popover);
         }
     });
     popover

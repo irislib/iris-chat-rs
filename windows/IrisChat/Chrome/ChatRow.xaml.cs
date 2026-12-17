@@ -74,7 +74,7 @@ public partial class ChatRow : UserControl
 
         if (chat.lastMessageAtSecs is { } secs && secs > 0)
         {
-            var t = DateTimeOffset.FromUnixTimeSeconds((long)secs).LocalDateTime;
+            var t = SafeUnixTime.FromUnixTimeSeconds(secs).LocalDateTime;
             TimeText.Text = (DateTime.Now - t) < TimeSpan.FromHours(24)
                 ? t.ToString("HH:mm")
                 : t.ToString("MMM d");

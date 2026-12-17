@@ -153,7 +153,7 @@ pub fn verify_edit_history_ui(manager: Rc<AppManager>) {
     content.set_margin_start(24);
     content.set_margin_end(24);
     let menu_button = gtk::MenuButton::builder().label("Message actions").build();
-    let menu = build_message_popover(&message, &chat, &manager);
+    let menu = build_message_popover(&message, is_removed_group(&chat), &manager);
     menu_button.set_popover(Some(&menu));
     content.append(&menu_button);
     let edited = history_button(&message, &manager);
@@ -282,7 +282,7 @@ pub fn verify_edit_history_ui(manager: Rc<AppManager>) {
             current.edit_history.clear();
         }
         apply(&manager, &changed);
-        present_message_info(Some(window.upcast_ref()), &message, &chat, &manager);
+        present_message_info(Some(window.upcast_ref()), &message, &manager);
         assert!(find(
             dialog(&window, "Message Details").upcast_ref(),
             "messageInfoEditHistory"
@@ -402,7 +402,7 @@ pub fn verify_edit_history_ui(manager: Rc<AppManager>) {
     assert_eq!(manager.current_state().rev, revision);
     present_history(Some(window.upcast_ref()), &message, &manager);
     assert!(window.visible_dialog().is_none());
-    present_message_info(Some(window.upcast_ref()), &message, &chat, &manager);
+    present_message_info(Some(window.upcast_ref()), &message, &manager);
     assert!(window.visible_dialog().is_none());
 
     check_attachment_receipts(&window, &manager, &state);
@@ -427,7 +427,7 @@ fn check_attachment_receipts(window: &adw::Window, manager: &Rc<AppManager>, sta
     let message = message.clone();
     let chat = state.current_chat.as_ref().unwrap().clone();
     apply(manager, &state);
-    present_message_info(Some(window.upcast_ref()), &message, &chat, manager);
+    present_message_info(Some(window.upcast_ref()), &message, manager);
     let details = dialog(window, "Message Details");
     let first_url = format!("https://files.example/{}.bin", "a".repeat(64));
     let second_url = format!("https://backup.example/{}.bin", "a".repeat(64));

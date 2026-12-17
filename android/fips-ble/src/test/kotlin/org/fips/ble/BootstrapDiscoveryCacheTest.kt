@@ -183,4 +183,54 @@ class BootstrapDiscoveryCacheTest {
         assertEquals(android.bluetooth.le.ScanSettings.SCAN_MODE_BALANCED, bleScanModeForPower(false))
         assertEquals(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_POWER, bleScanModeForPower(true))
     }
+
+    @Test
+    fun scanRestartThrottleRespectsAndroidThirtySecondBudget() {
+        var now = 1_000L
+        val throttle = BleScanRestartThrottle(maxStartsPerWindow = 4, windowMs = 30_000L, clock = { now })
+        repeat(4) {
+            assertEquals(0L, throttle.delayUntilAllowedMs())
+            throttle.recordStart()
+            now += 2_000L
+        }
+        // 4 starts at t=1s, 3s, 5s, 7s; at t=9s the oldest expires at t=31s (22s remaining).
+        assertEquals(22_000L, throttle.delayUntilAllowedMs())
+        now = 31_000L
+        assertEquals(0L, throttle.delayUntilAllowedMs())
+    }
+
+    @Test
+    fun advertiseRestartTrackerClearsActiveStateAndCapsRetries() {
+        val tracker = BleAdvertiseRestartTracker(maxRetries = 3, baseDelayMs = 1_000L, maxDelayMs = 8_000L)
+        tracker.onStartSuccess()
+        assertTrue(tracker.active)
+
+        tracker.onStopOrRestartBegin()
+        assertFalse(tracker.active)
+        assertTrue(tracker.restartInFlight)
+
+        assertEquals(1_000L, tracker.onStartFailure())
+        assertFalse(tracker.active)
+        assertEquals(2_000L, tracker.onStartFailure())
+        assertEquals(4_000L, tracker.onStartFailure())
+        assertNull(tracker.onStartFailure())
+
+        tracker.onStartSuccess()
+        assertTrue(tracker.active)
+        assertEquals(1_000L, tracker.onStartFailure())
+    }
+
+    @Test
+    fun scheduleRediscoveryReplacesInFlightPendingReadCleanly() {
+        var now = 1_000L
+        val cache = BootstrapDiscoveryCache(clock = { now })
+        val peer = "AA:BB:CC:DD:EE:FF"
+
+        assertTrue(cache.begin(peer))
+        cache.scheduleRediscovery(peer, delayMs = 2_000L)
+        assertFalse(cache.complete(peer))
+        now = 3_000L
+        assertEquals(listOf(peer), cache.dueRetries())
+        assertTrue(cache.begin(peer))
+    }
 }

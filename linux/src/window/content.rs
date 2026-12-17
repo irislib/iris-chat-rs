@@ -15,6 +15,7 @@ pub(super) struct Content {
     navigating: Rc<Cell<bool>>,
     screen: Rc<RefCell<Option<Screen>>>,
     chat: Rc<RefCell<Option<screens::chat::ChatView>>>,
+    group_details: Rc<RefCell<Option<screens::group_details::GroupDetailsView>>>,
     settings: Rc<RefCell<Option<screens::settings::SettingsView>>>,
     form: Rc<RefCell<Option<(Screen, bool, Option<String>)>>>,
     section: Rc<RefCell<SectionFocus>>,
@@ -98,6 +99,7 @@ impl Content {
             navigating: Rc::new(Cell::new(false)),
             screen: Rc::new(RefCell::new(None)),
             chat: Rc::new(RefCell::new(None)),
+            group_details: Rc::new(RefCell::new(None)),
             settings: Rc::new(RefCell::new(None)),
             form: Rc::new(RefCell::new(None)),
             section: Rc::new(RefCell::new(SectionFocus::default())),
@@ -320,6 +322,7 @@ impl Content {
     pub fn replace(&self, widget: &impl IsA<gtk::Widget>) {
         let focus = crate::widgets::keyboard_list::FocusBookmark::capture(self.detail.upcast_ref());
         self.chat.borrow_mut().take();
+        self.group_details.borrow_mut().take();
         self.settings.borrow_mut().take();
         self.form.borrow_mut().take();
         while let Some(child) = self.detail.first_child() {
@@ -381,6 +384,7 @@ impl Content {
         if state.account.is_none() || !same_account {
             *self.section.borrow_mut() = SectionFocus::default();
             self.chat.borrow_mut().take();
+            self.group_details.borrow_mut().take();
             self.settings.borrow_mut().take();
         }
         if let (Some(account), Some(chat)) = (&state.account, &state.current_chat) {
@@ -402,6 +406,14 @@ impl Content {
         if let Screen::Chat { chat_id } | Screen::DirectChatInfo { chat_id } = screen {
             let mut chat = self.chat.borrow_mut();
             if let Some(view) = chat.as_mut().filter(|view| view.chat_id == *chat_id) {
+                view.update(state, manager);
+                self.focus_pending_section();
+                return;
+            }
+        }
+        if let Screen::GroupDetails { group_id } = screen {
+            let mut details = self.group_details.borrow_mut();
+            if let Some(view) = details.as_mut().filter(|view| view.group_id == *group_id) {
                 view.update(state, manager);
                 self.focus_pending_section();
                 return;
@@ -436,12 +448,21 @@ impl Content {
             }
             _ => None,
         };
+        let mut group_details = match screen {
+            Screen::GroupDetails { group_id } => {
+                Some(screens::group_details::GroupDetailsView::new(group_id))
+            }
+            _ => None,
+        };
         let settings = matches!(screen, Screen::Settings)
             .then(|| screens::settings::SettingsView::new(state, manager));
         let wide = chat.is_some() || settings.is_some();
         let widget = if let Some(chat) = chat.as_mut() {
             chat.update(state, manager);
             chat.root.clone().upcast()
+        } else if let Some(details) = group_details.as_mut() {
+            details.update(state, manager);
+            details.root.clone().upcast()
         } else if let Some(settings) = settings.as_ref() {
             settings.root.clone().upcast()
         } else if matches!(screen, Screen::ChatList) {
@@ -461,6 +482,7 @@ impl Content {
         clamp.set_vexpand(true);
         self.replace(&clamp);
         *self.chat.borrow_mut() = chat;
+        *self.group_details.borrow_mut() = group_details;
         *self.settings.borrow_mut() = settings;
         *self.form.borrow_mut() = form;
         self.focus_pending_section();

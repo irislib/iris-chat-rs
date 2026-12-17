@@ -33,5 +33,5 @@ internal static class MessageGrouping
     private static string Author(ChatMessageSnapshot message) =>
         string.IsNullOrEmpty(message.authorOwnerPubkeyHex) ? message.author : message.authorOwnerPubkeyHex;
     private static DateTime LocalDay(ulong seconds) =>
-        DateTimeOffset.FromUnixTimeSeconds((long)seconds).LocalDateTime.Date;
+        SafeUnixTime.FromUnixTimeSeconds(seconds).LocalDateTime.Date;
 }

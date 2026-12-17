@@ -42,25 +42,28 @@ pub fn render(state: &AppState, manager: &Rc<AppManager>) -> gtk::Widget {
 
     let manager_for_submit = manager.clone();
     let invite_for_submit = invite.clone();
-    submit.connect_clicked(move |btn| {
+    submit.connect_clicked(move |_| {
+        if manager_for_submit.current_state().busy.accepting_invite {
+            return;
+        }
         let value = invite_for_submit.text().trim().to_string();
         if value.is_empty() {
             return;
         }
-        btn.set_sensitive(false);
         manager_for_submit.dispatch(AppAction::AcceptInvite {
             invite_input: value,
         });
     });
 
     let manager_for_enter = manager.clone();
-    let submit_for_enter = submit.clone();
     invite.connect_activate(move |entry| {
-        let value = entry.text().trim().to_string();
-        if value.is_empty() || !submit_for_enter.is_sensitive() {
+        if manager_for_enter.current_state().busy.accepting_invite {
             return;
         }
-        submit_for_enter.set_sensitive(false);
+        let value = entry.text().trim().to_string();
+        if value.is_empty() {
+            return;
+        }
         manager_for_enter.dispatch(AppAction::AcceptInvite {
             invite_input: value,
         });

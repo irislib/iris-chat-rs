@@ -9,6 +9,11 @@ impl AppCore {
         let Some(normalized_chat_id) = self.normalize_chat_id(chat_id) else {
             return;
         };
+        if !is_group_chat_id(&normalized_chat_id) && self.is_owner_blocked(&normalized_chat_id) {
+            self.state.toast = Some("User is blocked.".to_string());
+            self.emit_state();
+            return;
+        }
         if self.reject_removed_group_send(&normalized_chat_id) {
             return;
         }
@@ -19,20 +24,33 @@ impl AppCore {
         else {
             return;
         };
-        let Some(thread) = self.threads.get_mut(&normalized_chat_id) else {
+        let Some(mut message) = self.message_for_mutation(&normalized_chat_id, message_id) else {
             return;
         };
-        let Some(message) = thread
-            .messages
-            .iter_mut()
-            .find(|message| message.id == message_id)
-        else {
-            return;
-        };
-        if message.deleted_for_everyone {
+        if message.deleted_for_everyone
+            || message
+                .expires_at_secs
+                .is_some_and(|until| until <= unix_now().get())
+        {
             return;
         }
-        let outgoing_emoji = toggle_local_reaction(message, &local_owner, emoji);
+        let outgoing_emoji = toggle_local_reaction(&mut message, &local_owner, emoji);
+        if let Some(loaded) = self
+            .threads
+            .get_mut(&normalized_chat_id)
+            .and_then(|thread| thread.messages.iter_mut().find(|m| m.id == message_id))
+        {
+            loaded.reactions = message.reactions.clone();
+            loaded.reactors = message.reactors.clone();
+        }
+        if let Err(error) = self.app_store.save_message_reactions(
+            &normalized_chat_id,
+            message_id,
+            &message.reactions,
+            &message.reactors,
+        ) {
+            self.push_debug_log("storage.messages.reaction.error", error.to_string());
+        }
         self.sync_request_acceptance(&normalized_chat_id);
         self.send_reaction(&normalized_chat_id, message_id, &outgoing_emoji);
         self.persist_best_effort();
@@ -105,20 +123,33 @@ impl AppCore {
             .logged_in
             .as_ref()
             .map(|logged_in| logged_in.owner_pubkey.to_hex());
-        let Some(thread) = self.threads.get_mut(chat_id) else {
+        let Some(mut message) = self.message_for_mutation(chat_id, message_id) else {
             return;
         };
-        let Some(message) = thread
-            .messages
-            .iter_mut()
-            .find(|message| message.id == message_id)
-        else {
-            return;
-        };
-        if message.deleted_for_everyone {
+        if message.deleted_for_everyone
+            || message
+                .expires_at_secs
+                .is_some_and(|until| until <= unix_now().get())
+        {
             return;
         }
-        apply_reaction_from(message, sender_hex, emoji, local_owner.as_deref());
+        apply_reaction_from(&mut message, sender_hex, emoji, local_owner.as_deref());
+        if let Some(loaded) = self
+            .threads
+            .get_mut(chat_id)
+            .and_then(|thread| thread.messages.iter_mut().find(|m| m.id == message_id))
+        {
+            loaded.reactions = message.reactions.clone();
+            loaded.reactors = message.reactors.clone();
+        }
+        if let Err(error) = self.app_store.save_message_reactions(
+            chat_id,
+            message_id,
+            &message.reactions,
+            &message.reactors,
+        ) {
+            self.push_debug_log("storage.messages.reaction.error", error.to_string());
+        }
     }
 }
 

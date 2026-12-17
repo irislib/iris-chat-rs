@@ -59,7 +59,12 @@ pub(super) fn prepare(
         Ok(record)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(&directory);
+        if directory.file_name() == Some(std::ffi::OsStr::new("send")) {
+            if let Some(parent) = directory.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
     }
     result
 }

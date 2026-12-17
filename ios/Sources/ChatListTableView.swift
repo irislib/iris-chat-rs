@@ -81,6 +81,23 @@ struct ChatListRowContainer: View {
 }
 
 #if os(iOS)
+func chatListPaletteFingerprint(
+    colorScheme: ColorScheme,
+    palette: IrisPalette
+) -> String {
+    let scheme = colorScheme == .dark ? "dark" : "light"
+    let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+    func rgba(_ color: Color) -> String {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        UIColor(color).resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "%.3f,%.3f,%.3f,%.3f", r, g, b, a)
+    }
+    return "appearance:\(scheme):\(rgba(palette.background)):\(rgba(palette.textPrimary))"
+}
+
 struct ChatListTableView: UIViewRepresentable {
     @Binding var searchText: String
     let manager: AppManager
@@ -120,7 +137,7 @@ struct ChatListTableView: UIViewRepresentable {
 
     func updateUIView(_ tableView: UITableView, context: Context) {
         let sections = makeSections()
-        let fingerprint = makeFingerprint()
+        let fingerprint = makeFingerprint(colorScheme: context.environment.colorScheme)
         updateContentInset(in: tableView)
         updateSearchHeader(in: tableView, context: context)
         context.coordinator.manager = manager
@@ -225,9 +242,10 @@ struct ChatListTableView: UIViewRepresentable {
         return sections
     }
 
-    private func makeFingerprint() -> [String] {
+    private func makeFingerprint(colorScheme: ColorScheme) -> [String] {
         let expanded = expandedSearchSections.map(\.rawValue).sorted().joined(separator: ",")
         var values = [
+            chatListPaletteFingerprint(colorScheme: colorScheme, palette: palette),
             "time:\(Int(relativeNow.timeIntervalSince1970 / 30))",
             "search:\(isSearchActive):\(searchText):\(messageLimit):\(expanded)",
             "nearby:\(preferences.nearbyShowInChatList):\(preferences.nearbyEnabled):\(manager.nearbyIris.sidebarSubtitle):" +

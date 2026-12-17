@@ -234,12 +234,29 @@ pub(super) fn message_request_bar(
     outer.upcast()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockDialogOutcome {
+    Blocked,
+    DeletedChat,
+}
+
 pub(super) fn present_block_user_dialog(
     parent: Option<&gtk::Window>,
     chat_id: String,
     display_name: String,
     manager: Rc<AppManager>,
 ) {
+    present_block_user_dialog_with_outcome(parent, chat_id, display_name, manager, |_| {});
+}
+
+pub(super) fn present_block_user_dialog_with_outcome(
+    parent: Option<&gtk::Window>,
+    chat_id: String,
+    display_name: String,
+    manager: Rc<AppManager>,
+    on_outcome: impl Fn(BlockDialogOutcome) + 'static,
+) {
+    let on_outcome = Rc::new(on_outcome);
     let title = format!("Block {display_name}?");
     let dialog = adw::Dialog::builder()
         .title(&title)
@@ -262,13 +279,17 @@ pub(super) fn present_block_user_dialog(
     let block = dialog_action_button("Block", true);
     let manager_for_block = manager.clone();
     let chat_id_for_block = chat_id.clone();
-    let dialog_for_block = dialog.clone();
+    let dialog_for_block = dialog.downgrade();
+    let outcome_for_block = on_outcome.clone();
     block.connect_clicked(move |_| {
         manager_for_block.dispatch(AppAction::SetUserBlocked {
             owner_pubkey_hex: chat_id_for_block.clone(),
             blocked: true,
         });
-        dialog_for_block.close();
+        outcome_for_block(BlockDialogOutcome::Blocked);
+        if let Some(dialog) = dialog_for_block.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&block);
 
@@ -276,7 +297,8 @@ pub(super) fn present_block_user_dialog(
     let manager_for_report = manager.clone();
     let chat_id_for_report = chat_id.clone();
     let display_name_for_report = display_name.clone();
-    let dialog_for_report = dialog.clone();
+    let dialog_for_report = dialog.downgrade();
+    let outcome_for_report = on_outcome.clone();
     report.connect_clicked(move |_| {
         report_user(
             &chat_id_for_report,
@@ -284,27 +306,36 @@ pub(super) fn present_block_user_dialog(
             true,
             &manager_for_report,
         );
-        dialog_for_report.close();
+        outcome_for_report(BlockDialogOutcome::Blocked);
+        if let Some(dialog) = dialog_for_report.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&report);
 
     let delete = dialog_action_button("Delete chat", true);
     let manager_for_delete = manager.clone();
     let chat_id_for_delete = chat_id.clone();
-    let dialog_for_delete = dialog.clone();
+    let dialog_for_delete = dialog.downgrade();
+    let outcome_for_delete = on_outcome;
     delete.connect_clicked(move |_| {
         manager_for_delete.dispatch(AppAction::DeleteChat {
             chat_id: chat_id_for_delete.clone(),
         });
         manager_for_delete.dispatch(AppAction::NavigateBack);
-        dialog_for_delete.close();
+        outcome_for_delete(BlockDialogOutcome::DeletedChat);
+        if let Some(dialog) = dialog_for_delete.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&delete);
 
     let cancel = dialog_action_button("Cancel", false);
-    let dialog_for_cancel = dialog.clone();
+    let dialog_for_cancel = dialog.downgrade();
     cancel.connect_clicked(move |_| {
-        dialog_for_cancel.close();
+        if let Some(dialog) = dialog_for_cancel.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&cancel);
 
@@ -317,7 +348,9 @@ pub(super) fn present_report_user_dialog(
     chat_id: String,
     display_name: String,
     manager: Rc<AppManager>,
+    on_outcome: impl Fn(BlockDialogOutcome) + 'static,
 ) {
+    let on_outcome = Rc::new(on_outcome);
     let title = format!("Report {display_name}?");
     let dialog = adw::Dialog::builder()
         .title(&title)
@@ -339,7 +372,7 @@ pub(super) fn present_report_user_dialog(
     let manager_for_report = manager.clone();
     let chat_id_for_report = chat_id.clone();
     let display_name_for_report = display_name.clone();
-    let dialog_for_report = dialog.clone();
+    let dialog_for_report = dialog.downgrade();
     report.connect_clicked(move |_| {
         report_user(
             &chat_id_for_report,
@@ -347,7 +380,9 @@ pub(super) fn present_report_user_dialog(
             false,
             &manager_for_report,
         );
-        dialog_for_report.close();
+        if let Some(dialog) = dialog_for_report.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&report);
 
@@ -355,7 +390,8 @@ pub(super) fn present_report_user_dialog(
     let manager_for_report_block = manager.clone();
     let chat_id_for_report_block = chat_id.clone();
     let display_name_for_report_block = display_name.clone();
-    let dialog_for_report_block = dialog.clone();
+    let dialog_for_report_block = dialog.downgrade();
+    let outcome_for_report_block = on_outcome.clone();
     report_block.connect_clicked(move |_| {
         report_user(
             &chat_id_for_report_block,
@@ -363,27 +399,36 @@ pub(super) fn present_report_user_dialog(
             true,
             &manager_for_report_block,
         );
-        dialog_for_report_block.close();
+        outcome_for_report_block(BlockDialogOutcome::Blocked);
+        if let Some(dialog) = dialog_for_report_block.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&report_block);
 
     let delete = dialog_action_button("Delete chat", true);
     let manager_for_delete = manager.clone();
     let chat_id_for_delete = chat_id.clone();
-    let dialog_for_delete = dialog.clone();
+    let dialog_for_delete = dialog.downgrade();
+    let outcome_for_delete = on_outcome;
     delete.connect_clicked(move |_| {
         manager_for_delete.dispatch(AppAction::DeleteChat {
             chat_id: chat_id_for_delete.clone(),
         });
         manager_for_delete.dispatch(AppAction::NavigateBack);
-        dialog_for_delete.close();
+        outcome_for_delete(BlockDialogOutcome::DeletedChat);
+        if let Some(dialog) = dialog_for_delete.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&delete);
 
     let cancel = dialog_action_button("Cancel", false);
-    let dialog_for_cancel = dialog.clone();
+    let dialog_for_cancel = dialog.downgrade();
     cancel.connect_clicked(move |_| {
-        dialog_for_cancel.close();
+        if let Some(dialog) = dialog_for_cancel.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&cancel);
 

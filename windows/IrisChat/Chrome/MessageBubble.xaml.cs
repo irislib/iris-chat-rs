@@ -57,7 +57,7 @@ public partial class MessageBubble : UserControl
         SystemNoticeProfile.Visibility = Visibility.Collapsed;
         BuildContextMenu(message);
 
-        if (showAuthor && !string.IsNullOrEmpty(authorLabel))
+        if (showAuthor && (!string.IsNullOrEmpty(authorLabel) || !string.IsNullOrEmpty(message.authorOwnerPubkeyHex)))
         {
             var name = PersonNames.Present(authorLabel, message.authorOwnerPubkeyHex, PersonNames.Explicit(message.authorOwnerPubkeyHex));
             AuthorText.Text = name.name;
@@ -104,7 +104,7 @@ public partial class MessageBubble : UserControl
             DeliveryText.Visibility = Visibility.Collapsed;
         }
 
-        TimeText.Text = DateTimeOffset.FromUnixTimeSeconds((long)message.createdAtSecs)
+        TimeText.Text = SafeUnixTime.FromUnixTimeSeconds(message.createdAtSecs)
             .LocalDateTime.ToString("HH:mm");
         DeliveryText.Text = message.delivery switch
         {

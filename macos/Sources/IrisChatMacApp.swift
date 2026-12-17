@@ -36,9 +36,7 @@ struct IrisChatMacApp: App {
                     manager.handleChatLink(url)
                 }
                 .irisOnChange(of: scenePhase) { phase in
-                    if phase == .active {
-                        manager.appForegrounded()
-                    }
+                    appDelegate.handleSceneActiveChange(phase == .active)
                 }
         }
         .commands { IrisDesktopZoomCommands(level: $desktopZoomLevel) }

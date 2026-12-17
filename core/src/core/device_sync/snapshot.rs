@@ -324,12 +324,28 @@ impl AppCore {
             let message_id = message.id.clone();
             let is_outgoing = message.author == local_owner_hex;
             let chat_id = message.chat_id.clone();
-            let (body, attachments) = extract_message_attachments(&message.body);
+            let already_deleted_for_everyone = self
+                .message_mutation_records(&chat_id, &message_id)
+                .iter()
+                .any(|mutation| {
+                    mutation.operation == "delete"
+                        && mutation.author == message.author
+                        && mutation.created_at >= message.created_at
+                        && mutation.expires_at.is_none_or(|expiry| expiry > now)
+                });
+            let (body, attachments) = if already_deleted_for_everyone {
+                (String::new(), Vec::new())
+            } else {
+                extract_message_attachments(&message.body)
+            };
             let already_seen = !is_outgoing
                 && self.message_was_seen_on_own_device(&chat_id, message.created_at, &message.id);
             let direct_blocked = !is_group_chat_id(&chat_id) && self.is_owner_blocked(&chat_id);
-            let count_unread =
-                !is_outgoing && !direct_blocked && !already_seen && !self.is_chat_visible(&chat_id);
+            let count_unread = !is_outgoing
+                && !direct_blocked
+                && !already_seen
+                && !already_deleted_for_everyone
+                && !self.is_chat_visible(&chat_id);
             if is_outgoing {
                 self.observe_chat_engagement(
                     &chat_id,
@@ -338,13 +354,15 @@ impl AppCore {
                 );
             }
             let thread = self.ensure_thread_record(&chat_id, message.created_at);
-            thread.updated_at_secs = thread.updated_at_secs.max(message.created_at);
+            if !already_deleted_for_everyone {
+                thread.updated_at_secs = thread.updated_at_secs.max(message.created_at);
+            }
             if count_unread {
                 thread.unread_count = thread.unread_count.saturating_add(1);
             }
             thread.insert_message_sorted(ChatMessageSnapshot {
                 edit_history: Vec::new(),
-                deleted_for_everyone: false,
+                deleted_for_everyone: already_deleted_for_everyone,
                 system_notice_owner_pubkey_hex: None,
                 direct_transfer: None,
                 call: None,

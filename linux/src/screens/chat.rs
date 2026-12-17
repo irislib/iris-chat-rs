@@ -47,6 +47,8 @@ pub use emoji_completion_tests::verify_ui as verify_emoji_completion_ui;
 mod direct_files;
 mod expiry;
 #[cfg(feature = "ui-tests")]
+pub use direct_files::open_target_for_path as direct_files_open_target;
+#[cfg(feature = "ui-tests")]
 pub use direct_files::verify_ui as verify_direct_files_ui;
 pub(super) use expiry::settings_row as disappearing_messages_row;
 mod grouping;
@@ -64,7 +66,8 @@ pub use view::ChatView;
 use chat_links::{install_link_actions, linkified_text};
 use safety::{
     blocked_bar, can_change_chat, delayed_capability_bar, is_removed_group, is_user_blocked,
-    message_request_bar, present_block_user_dialog, present_report_user_dialog, removed_group_bar,
+    message_request_bar, present_block_user_dialog_with_outcome, present_report_user_dialog,
+    removed_group_bar, BlockDialogOutcome,
 };
 
 #[derive(Clone)]
@@ -235,72 +238,96 @@ pub fn present_chat_info(
         message.set_halign(gtk::Align::Start);
         let manager_for_message = manager.clone();
         let chat_id_for_message = info.chat_id.clone();
-        let dialog_for_message = dialog.clone();
+        let dialog_for_message = dialog.downgrade();
         message.connect_clicked(move |_| {
             manager_for_message.dispatch(AppAction::OpenChat {
                 chat_id: chat_id_for_message.clone(),
             });
-            dialog_for_message.close();
+            if let Some(dialog) = dialog_for_message.upgrade() {
+                dialog.close();
+            }
         });
         content.append(&message);
     }
 
-    let closing = dialog.clone();
+    let closing = dialog.downgrade();
     content.append(&super::chat_details_actions(
         &manager,
         &info.chat_id,
         &info.display_name,
         move || {
-            closing.close();
+            if let Some(closing) = closing.upgrade() {
+                closing.close();
+            }
         },
     ));
     let mute = gtk::Button::with_label("Mute notifications…");
     mute.set_halign(gtk::Align::Start);
     let manager_for_mute = manager.clone();
     let chat_id_for_mute = info.chat_id.clone();
-    let muted_for_mute = info.is_muted;
+    let initial_muted = info.is_muted;
     mute.connect_clicked(move |button| {
         let parent = button
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
+        let muted = chat_is_muted(&manager_for_mute.current_state(), &chat_id_for_mute)
+            .unwrap_or(initial_muted);
         super::show_chat_mute_options(
             parent.as_ref(),
             &manager_for_mute,
             &chat_id_for_mute,
-            muted_for_mute,
+            muted,
         );
     });
     content.append(&mute);
 
-    let blocked = is_user_blocked(&info.preferences, &info.chat_id);
-    let block = gtk::Button::with_label(if blocked {
-        "Unblock user"
-    } else {
-        "Block user"
-    });
-    if !blocked {
-        block.add_css_class("destructive-action");
-    }
+    let blocked = is_user_blocked(&manager.current_state().preferences, &info.chat_id);
+    let block = gtk::Button::new();
+    apply_block_button_state(&block, blocked);
     block.set_halign(gtk::Align::Start);
+    let handle_block_outcome: Rc<dyn Fn(BlockDialogOutcome)> = {
+        let block = block.downgrade();
+        let dialog = dialog.downgrade();
+        Rc::new(move |outcome| match outcome {
+            BlockDialogOutcome::Blocked => {
+                if let Some(block) = block.upgrade() {
+                    apply_block_button_state(&block, true);
+                }
+            }
+            BlockDialogOutcome::DeletedChat => {
+                if let Some(dialog) = dialog.upgrade() {
+                    dialog.close();
+                }
+            }
+        })
+    };
     let manager_for_block = manager.clone();
     let chat_id_for_block = info.chat_id.clone();
     let display_name_for_block = info.display_name.clone();
+    let outcome_for_block = handle_block_outcome.clone();
     block.connect_clicked(move |btn| {
+        let blocked = is_user_blocked(
+            &manager_for_block.current_state().preferences,
+            &chat_id_for_block,
+        );
         if blocked {
             manager_for_block.dispatch(AppAction::SetUserBlocked {
                 owner_pubkey_hex: chat_id_for_block.clone(),
                 blocked: false,
             });
+            apply_block_button_state(btn, false);
             return;
         }
         let parent = btn
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
-        present_block_user_dialog(
+        let outcome = outcome_for_block.clone();
+        present_block_user_dialog_with_outcome(
             parent.as_ref(),
             chat_id_for_block.clone(),
             display_name_for_block.clone(),
             manager_for_block.clone(),
+            move |event| outcome(event),
         );
     });
     content.append(&block);
@@ -311,15 +338,18 @@ pub fn present_chat_info(
     let manager_for_report = manager.clone();
     let chat_id_for_report = info.chat_id.clone();
     let display_name_for_report = info.display_name.clone();
+    let outcome_for_report = handle_block_outcome;
     report.connect_clicked(move |btn| {
         let parent = btn
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
+        let outcome = outcome_for_report.clone();
         present_report_user_dialog(
             parent.as_ref(),
             chat_id_for_report.clone(),
             display_name_for_report.clone(),
             manager_for_report.clone(),
+            move |event| outcome(event),
         );
     });
     content.append(&report);
@@ -329,17 +359,47 @@ pub fn present_chat_info(
     delete.set_halign(gtk::Align::Start);
     let manager_for_delete = manager.clone();
     let chat_id_for_delete = info.chat_id.clone();
-    let dialog_for_delete = dialog.clone();
+    let dialog_for_delete = dialog.downgrade();
     delete.connect_clicked(move |_| {
         manager_for_delete.dispatch(AppAction::DeleteChat {
             chat_id: chat_id_for_delete.clone(),
         });
-        dialog_for_delete.close();
+        if let Some(dialog) = dialog_for_delete.upgrade() {
+            dialog.close();
+        }
     });
     content.append(&delete);
 
     dialog.set_child(Some(&content));
     crate::widgets::dialogs::present(&dialog, parent);
+}
+
+fn chat_is_muted(state: &AppState, chat_id: &str) -> Option<bool> {
+    state
+        .current_chat
+        .as_ref()
+        .filter(|chat| chat.chat_id == chat_id)
+        .map(|chat| chat.is_muted)
+        .or_else(|| {
+            state
+                .chat_list
+                .iter()
+                .find(|chat| chat.chat_id == chat_id)
+                .map(|chat| chat.is_muted)
+        })
+}
+
+fn apply_block_button_state(button: &gtk::Button, blocked: bool) {
+    button.set_label(if blocked {
+        "Unblock user"
+    } else {
+        "Block user"
+    });
+    if blocked {
+        button.remove_css_class("destructive-action");
+    } else {
+        button.add_css_class("destructive-action");
+    }
 }
 
 fn profile_about_card(about: &str) -> gtk::Widget {
@@ -393,6 +453,7 @@ fn common_groups_card(
         };
         let row = adw::ActionRow::builder()
             .title(title)
+            .use_markup(false)
             .activatable(true)
             .build();
         row.set_subtitle(&format!("{} people", group.member_count));
@@ -408,13 +469,15 @@ fn common_groups_card(
         row.add_suffix(&chevron);
 
         let manager_for_row = manager.clone();
-        let dialog_for_row = dialog.clone();
+        let dialog_for_row = dialog.downgrade();
         let chat_id = group.chat_id.clone();
         row.connect_activated(move |_| {
             let Some(group_id) = group_id_from_chat_id(&chat_id) else {
                 return;
             };
-            dialog_for_row.close();
+            if let Some(dialog) = dialog_for_row.upgrade() {
+                dialog.close();
+            }
             manager_for_row.dispatch(AppAction::PushScreen {
                 screen: iris_chat_core::Screen::GroupDetails { group_id },
             });
@@ -445,7 +508,6 @@ fn group_id_from_chat_id(chat_id: &str) -> Option<String> {
 fn present_message_info(
     parent: Option<&gtk::Window>,
     message: &ChatMessageSnapshot,
-    _chat: &CurrentChatSnapshot,
     manager: &Rc<AppManager>,
 ) {
     let state = manager.current_state();
@@ -1206,7 +1268,7 @@ fn is_emoji_base(code: u32) -> bool {
 
 fn build_message_popover(
     message: &ChatMessageSnapshot,
-    chat: &CurrentChatSnapshot,
+    removed_group: bool,
     manager: &Rc<AppManager>,
 ) -> gtk::Popover {
     let popover = gtk::Popover::new();
@@ -1220,7 +1282,7 @@ fn build_message_popover(
     column.set_margin_end(6);
 
     let reactions_row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    reactions_row.set_visible(!message.deleted_for_everyone && !is_removed_group(chat));
+    reactions_row.set_visible(!message.deleted_for_everyone && !removed_group);
     for emoji in reaction_picker_emojis() {
         let btn = gtk::Button::with_label(&emoji);
         btn.add_css_class("flat");
@@ -1229,7 +1291,7 @@ fn build_message_popover(
         let chat_id = message.chat_id.clone();
         let message_id = message.id.clone();
         let emoji_owned = emoji.to_string();
-        let popover_for_close = popover.clone();
+        let popover_for_close = popover.downgrade();
         btn.connect_clicked(move |_| {
             if !can_change_chat(&manager, &chat_id) {
                 return;
@@ -1240,7 +1302,9 @@ fn build_message_popover(
                 message_id: message_id.clone(),
                 emoji: emoji_owned.clone(),
             });
-            popover_for_close.popdown();
+            if let Some(popover) = popover_for_close.upgrade() {
+                popover.popdown();
+            }
         });
         reactions_row.append(&btn);
     }
@@ -1248,11 +1312,16 @@ fn build_message_popover(
     more.add_css_class("flat");
     more.add_css_class("circular");
     more.set_tooltip_text(Some("More emoji"));
-    let chooser = build_reaction_emoji_popover(message, manager, &popover);
-    chooser.set_parent(&more);
+    let chooser_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(&more);
     {
-        let chooser_for_click = chooser.clone();
-        more.connect_clicked(move |_| chooser_for_click.popup());
+        let message = message.clone();
+        let manager = manager.clone();
+        let owner_popover = popover.downgrade();
+        more.connect_clicked(move |more| {
+            let chooser =
+                build_reaction_emoji_popover(&message, &manager, Some(owner_popover.clone()));
+            chooser_slot.present(more, &chooser, None);
+        });
     }
     reactions_row.append(&more);
     column.append(&reactions_row);
@@ -1262,7 +1331,7 @@ fn build_message_popover(
     forward.set_halign(gtk::Align::Fill);
     let forward_message = message.clone();
     let manager_for_forward = manager.clone();
-    let popover_for_forward = popover.clone();
+    let popover_for_forward = popover.downgrade();
     forward.connect_clicked(move |btn| {
         let parent = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
         present_forward_dialog(
@@ -1270,7 +1339,9 @@ fn build_message_popover(
             &forwardable_message_text(&forward_message),
             &manager_for_forward,
         );
-        popover_for_forward.popdown();
+        if let Some(popover) = popover_for_forward.upgrade() {
+            popover.popdown();
+        }
     });
     column.append(&forward);
     forward.set_visible(!message.deleted_for_everyone);
@@ -1279,10 +1350,12 @@ fn build_message_popover(
     copy.add_css_class("flat");
     copy.set_halign(gtk::Align::Fill);
     let body = iris_chat_core::display_message_mentions(message.body.clone());
-    let popover_for_copy = popover.clone();
+    let popover_for_copy = popover.downgrade();
     copy.connect_clicked(move |_| {
         crate::platform::clipboard::copy(&body);
-        popover_for_copy.popdown();
+        if let Some(popover) = popover_for_copy.upgrade() {
+            popover.popdown();
+        }
     });
     column.append(&copy);
     copy.set_visible(!message.deleted_for_everyone);
@@ -1290,30 +1363,28 @@ fn build_message_popover(
     let info_btn = gtk::Button::with_label("Info");
     info_btn.add_css_class("flat");
     info_btn.set_halign(gtk::Align::Fill);
-    let popover_for_info = popover.clone();
+    let popover_for_info = popover.downgrade();
     let info_message = message.clone();
-    let info_chat = chat.clone();
     let manager_for_info = manager.clone();
     let info_account = message_actions::account_identity(&manager.current_state());
     info_btn.connect_clicked(move |btn| {
         if info_account.is_none()
             || message_actions::account_identity(&manager_for_info.current_state()) != info_account
         {
-            popover_for_info.popdown();
+            if let Some(popover) = popover_for_info.upgrade() {
+                popover.popdown();
+            }
             return;
         }
         let parent = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
-        present_message_info(
-            parent.as_ref(),
-            &info_message,
-            &info_chat,
-            &manager_for_info,
-        );
-        popover_for_info.popdown();
+        present_message_info(parent.as_ref(), &info_message, &manager_for_info);
+        if let Some(popover) = popover_for_info.upgrade() {
+            popover.popdown();
+        }
     });
     column.append(&info_btn);
 
-    message_actions::append_actions(&column, &popover, message, chat, manager);
+    message_actions::append_actions(&column, &popover, message, removed_group, manager);
 
     let delete = gtk::Button::with_label("Delete for me");
     delete.add_css_class("flat");
@@ -1322,13 +1393,15 @@ fn build_message_popover(
     let manager_for_delete = manager.clone();
     let chat_id = message.chat_id.clone();
     let message_id = message.id.clone();
-    let popover_for_delete = popover.clone();
+    let popover_for_delete = popover.downgrade();
     delete.connect_clicked(move |_| {
         manager_for_delete.dispatch(AppAction::DeleteLocalMessage {
             chat_id: chat_id.clone(),
             message_id: message_id.clone(),
         });
-        popover_for_delete.popdown();
+        if let Some(popover) = popover_for_delete.upgrade() {
+            popover.popdown();
+        }
     });
     column.append(&delete);
 
@@ -1339,7 +1412,7 @@ fn build_message_popover(
 fn build_reaction_emoji_popover(
     message: &ChatMessageSnapshot,
     manager: &Rc<AppManager>,
-    owner_popover: &gtk::Popover,
+    owner_popover: Option<glib::WeakRef<gtk::Popover>>,
 ) -> gtk::Popover {
     let popover = gtk::Popover::new();
     popover.set_has_arrow(false);
@@ -1367,7 +1440,7 @@ fn build_reaction_emoji_popover(
             message,
             manager,
             &popover,
-            owner_popover,
+            owner_popover.as_ref(),
         );
         shown.extend(message_emojis);
     }
@@ -1384,7 +1457,7 @@ fn build_reaction_emoji_popover(
             message,
             manager,
             &popover,
-            owner_popover,
+            owner_popover.as_ref(),
         );
         shown.extend(recent);
     }
@@ -1401,7 +1474,7 @@ fn build_reaction_emoji_popover(
             message,
             manager,
             &popover,
-            owner_popover,
+            owner_popover.as_ref(),
         );
     }
 
@@ -1417,7 +1490,7 @@ fn append_reaction_emoji_section(
     message: &ChatMessageSnapshot,
     manager: &Rc<AppManager>,
     picker_popover: &gtk::Popover,
-    owner_popover: &gtk::Popover,
+    owner_popover: Option<&glib::WeakRef<gtk::Popover>>,
 ) {
     let header = gtk::Label::new(Some(title));
     header.add_css_class("caption");
@@ -1440,8 +1513,8 @@ fn append_reaction_emoji_section(
         let chat_id = message.chat_id.clone();
         let message_id = message.id.clone();
         let emoji = emoji.clone();
-        let picker_for_close = picker_popover.clone();
-        let owner_for_close = owner_popover.clone();
+        let picker_for_close = picker_popover.downgrade();
+        let owner_for_close = owner_popover.cloned();
         btn.connect_clicked(move |_| {
             if !can_change_chat(&manager, &chat_id) {
                 return;
@@ -1452,8 +1525,12 @@ fn append_reaction_emoji_section(
                 message_id: message_id.clone(),
                 emoji: emoji.clone(),
             });
-            picker_for_close.popdown();
-            owner_for_close.popdown();
+            if let Some(picker) = picker_for_close.upgrade() {
+                picker.popdown();
+            }
+            if let Some(owner) = owner_for_close.as_ref().and_then(|owner| owner.upgrade()) {
+                owner.popdown();
+            }
         });
         flow.insert(&btn, -1);
     }
@@ -2037,24 +2114,37 @@ fn attachment_summary_widget(
         return label.upcast();
     }
 
-    let popover = build_attachment_text_popover(text, manager);
-    popover.set_parent(&label);
+    let popover_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(&label);
 
-    let popover_for_click = popover.clone();
+    let text_for_click = text.clone();
+    let manager_for_click = manager.clone();
+    let slot_for_click = popover_slot.clone();
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
-    gesture.connect_pressed(move |_, _, x, y| {
-        popover_for_click
-            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_for_click.popup();
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    gesture.connect_pressed(move |gesture, _, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let popover = build_attachment_text_popover(text_for_click.clone(), &manager_for_click);
+        popover.set_widget_name("chatAttachmentMenu");
+        slot_for_click.present(&widget, &popover, Some((x, y)));
     });
     label.add_controller(gesture);
 
-    let popover_for_long = popover.clone();
+    let manager_for_long = manager.clone();
     let long_press = gtk::GestureLongPress::new();
-    long_press.connect_pressed(move |_, x, y| {
-        popover_for_long.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_for_long.popup();
+    long_press.set_touch_only(true);
+    long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    long_press.connect_pressed(move |gesture, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let popover = build_attachment_text_popover(text.clone(), &manager_for_long);
+        popover.set_widget_name("chatAttachmentMenu");
+        popover_slot.present(&widget, &popover, Some((x, y)));
     });
     label.add_controller(long_press);
 
@@ -2227,18 +2317,6 @@ fn image_album(
             shade.set_halign(gtk::Align::Fill);
             shade.set_valign(gtk::Align::Fill);
             shade.add_css_class("iris-album-overflow");
-            let css = gtk::CssProvider::new();
-            css.load_from_string(
-                "box.iris-album-overflow { background-color: rgba(0,0,0,0.45); border-radius: 4px; }
-                 label.iris-album-overflow-label { color: #fff; font-weight: 700; font-size: 18pt; }",
-            );
-            if let Some(display) = shade.display().into() {
-                gtk::style_context_add_provider_for_display(
-                    &display,
-                    &css,
-                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-                );
-            }
             let label = gtk::Label::new(Some(&format!("+{extra}")));
             label.add_css_class("iris-album-overflow-label");
             label.set_halign(gtk::Align::Center);
@@ -2395,35 +2473,50 @@ fn image_bubble_sized(
     );
     image_cache::fetch_into_picture(&picture, &attachment.htree_url, &urls, prefs);
 
-    let popover = build_attachment_popover(attachment, manager);
-    popover.set_parent(&picture);
-    let popover_for_click = popover.clone();
+    let attachment_text = forwardable_attachment_text(attachment);
+    let popover_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(&picture);
+
+    let text_for_click = attachment_text.clone();
+    let manager_for_click = manager.clone();
+    let slot_for_click = popover_slot.clone();
     let right_click = gtk::GestureClick::new();
     right_click.set_button(3);
-    right_click.connect_pressed(move |_, _, x, y| {
-        popover_for_click
-            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_for_click.popup();
+    right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    right_click.connect_pressed(move |gesture, _, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let popover = build_attachment_text_popover(text_for_click.clone(), &manager_for_click);
+        popover.set_widget_name("chatAttachmentMenu");
+        slot_for_click.present(&widget, &popover, Some((x, y)));
     });
     picture.add_controller(right_click);
 
-    let popover_for_long = popover.clone();
+    let manager_for_long = manager.clone();
     let long_press = gtk::GestureLongPress::new();
-    long_press.connect_pressed(move |_, x, y| {
-        popover_for_long.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_for_long.popup();
+    long_press.set_touch_only(true);
+    long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    long_press.connect_pressed(move |gesture, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let popover = build_attachment_text_popover(attachment_text.clone(), &manager_for_long);
+        popover.set_widget_name("chatAttachmentMenu");
+        popover_slot.present(&widget, &popover, Some((x, y)));
     });
     picture.add_controller(long_press);
 
     let album_for_click = album.to_vec();
     let prefs_for_click = prefs.clone();
-    let picture_for_click = picture.clone();
     let left_click = gtk::GestureClick::new();
     left_click.set_button(1);
     left_click.connect_released(move |gesture, _, _, _| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
-        if let Some(window) = picture_for_click
-            .root()
+        if let Some(window) = gesture
+            .widget()
+            .and_then(|w| w.root())
             .and_then(|r| r.downcast::<gtk::Window>().ok())
         {
             present_image_viewer(&window, &album_for_click, index, &prefs_for_click);
@@ -2455,15 +2548,6 @@ fn present_image_viewer(
     stage.set_hexpand(true);
     stage.set_vexpand(true);
     stage.add_css_class("iris-image-viewer-stage");
-    let backdrop_css = gtk::CssProvider::new();
-    backdrop_css.load_from_string("box.iris-image-viewer-stage { background-color: #000; }");
-    if let Some(display) = stage.display().into() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &backdrop_css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
 
     let picture = gtk::Picture::new();
     picture.set_can_shrink(true);
@@ -2481,9 +2565,11 @@ fn present_image_viewer(
     close_btn.set_valign(gtk::Align::Start);
     close_btn.set_margin_top(10);
     close_btn.set_margin_end(10);
-    let dialog_for_close = dialog.clone();
+    let dialog_for_close = dialog.downgrade();
     close_btn.connect_clicked(move |_| {
-        dialog_for_close.close();
+        if let Some(dialog) = dialog_for_close.upgrade() {
+            dialog.close();
+        }
     });
     overlay.add_overlay(&close_btn);
 
@@ -2501,6 +2587,7 @@ fn present_image_viewer(
                 None,
                 false,
             );
+            picture_for_state.set_paintable(None::<&gtk::gdk::Paintable>);
             image_cache::fetch_into_picture(
                 &picture_for_state,
                 &attachment.htree_url,
@@ -2590,7 +2677,7 @@ fn present_image_viewer(
     overlay.add_overlay(&prev_btn);
     overlay.add_overlay(&next_btn);
 
-    let dialog_for_keys = dialog.clone();
+    let dialog_for_keys = dialog.downgrade();
     let key_controller = gtk::EventControllerKey::new();
     let current_index_for_keys = current_index.clone();
     let load_current_for_keys = load_current.clone();
@@ -2598,7 +2685,9 @@ fn present_image_viewer(
     let album_len_for_keys = album.len();
     key_controller.connect_key_pressed(move |_, keyval, _, _| match keyval {
         gtk::gdk::Key::Escape => {
-            dialog_for_keys.close();
+            if let Some(dialog) = dialog_for_keys.upgrade() {
+                dialog.close();
+            }
             glib::Propagation::Stop
         }
         gtk::gdk::Key::Left => {
@@ -2623,23 +2712,18 @@ fn present_image_viewer(
     });
     dialog.add_controller(key_controller);
 
-    let dialog_for_backdrop = dialog.clone();
+    let dialog_for_backdrop = dialog.downgrade();
     let backdrop_click = gtk::GestureClick::new();
     backdrop_click.set_button(1);
     backdrop_click.connect_released(move |_, _, _, _| {
-        dialog_for_backdrop.close();
+        if let Some(dialog) = dialog_for_backdrop.upgrade() {
+            dialog.close();
+        }
     });
     stage.add_controller(backdrop_click);
 
     dialog.set_child(Some(&overlay));
     dialog.present();
-}
-
-fn build_attachment_popover(
-    attachment: &MessageAttachmentSnapshot,
-    manager: &Rc<AppManager>,
-) -> gtk::Popover {
-    build_attachment_text_popover(forwardable_attachment_text(attachment), manager)
 }
 
 fn build_attachment_text_popover(text: String, manager: &Rc<AppManager>) -> gtk::Popover {
@@ -2658,11 +2742,13 @@ fn build_attachment_text_popover(text: String, manager: &Rc<AppManager>) -> gtk:
     forward.set_halign(gtk::Align::Fill);
     let manager_for_forward = manager.clone();
     let text_for_forward = text.clone();
-    let popover_for_forward = popover.clone();
+    let popover_for_forward = popover.downgrade();
     forward.connect_clicked(move |btn| {
         let parent = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
         present_forward_dialog(parent.as_ref(), &text_for_forward, &manager_for_forward);
-        popover_for_forward.popdown();
+        if let Some(popover) = popover_for_forward.upgrade() {
+            popover.popdown();
+        }
     });
     column.append(&forward);
 
@@ -2670,10 +2756,12 @@ fn build_attachment_text_popover(text: String, manager: &Rc<AppManager>) -> gtk:
     copy.add_css_class("flat");
     copy.set_halign(gtk::Align::Fill);
     let text_for_copy = text;
-    let popover_for_copy = popover.clone();
+    let popover_for_copy = popover.downgrade();
     copy.connect_clicked(move |_| {
         crate::platform::clipboard::copy(&text_for_copy);
-        popover_for_copy.popdown();
+        if let Some(popover) = popover_for_copy.upgrade() {
+            popover.popdown();
+        }
     });
     column.append(&copy);
 

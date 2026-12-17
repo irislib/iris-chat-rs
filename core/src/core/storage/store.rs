@@ -1,12 +1,12 @@
 use super::super::{
-    ChatReadState, KnownAppKeyDevice, KnownAppKeys, OwnerProfileRecord,
+    unix_now, ChatReadState, KnownAppKeyDevice, KnownAppKeys, OwnerProfileRecord,
     PersistedAuthorizationState, PersistedDeliveryState, PersistedMessage, PersistedPreferences,
     PersistedState, PersistedThread, ThreadRecord, PERSISTED_STATE_VERSION,
 };
 use super::SharedConnection;
 use crate::state::{
     ChatMessageKind, ChatMessageSnapshot, DeliveryState, MessageDeliveryTraceSnapshot,
-    MessageRecipientDeliverySnapshot, PreferencesSnapshot,
+    MessageReactionSnapshot, MessageReactor, MessageRecipientDeliverySnapshot, PreferencesSnapshot,
 };
 use nostr_double_ratchet::GroupSnapshot;
 use rusqlite::{params, OptionalExtension, Row, Transaction};
@@ -354,7 +354,15 @@ impl AppStore {
     }
 
     pub(crate) fn delete_expired_messages(&mut self, now_secs: u64) -> anyhow::Result<usize> {
-        let (deleted, chat_ids) = {
+        Ok(self.delete_expired_messages_with_details(now_secs)?.deleted)
+    }
+
+    pub(crate) fn delete_expired_messages_with_details(
+        &mut self,
+        now_secs: u64,
+    ) -> anyhow::Result<ExpiredMessagesPruneResult> {
+        let cutoff = now_secs.min(i64::MAX as u64) as i64;
+        let result = {
             let mut conn = self
                 .conn
                 .lock()
@@ -365,24 +373,92 @@ impl AppStore {
                     "SELECT DISTINCT chat_id FROM messages
                      WHERE expires_at_secs IS NOT NULL AND expires_at_secs <= ?1",
                 )?;
-                let rows = stmt.query_map([now_secs as i64], |row| row.get::<_, String>(0))?;
+                let rows = stmt.query_map([cutoff], |row| row.get::<_, String>(0))?;
                 let mut chat_ids = Vec::new();
                 for row in rows {
                     chat_ids.push(row?);
                 }
                 chat_ids
             };
+            let mut affected_chats = BTreeMap::<String, ExpiredChatPruneUpdate>::new();
+            for chat_id in &chat_ids {
+                let current_unread: Option<u64> = tx
+                    .query_row(
+                        "SELECT unread_count FROM threads WHERE chat_id = ?1",
+                        [chat_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .map(|count| count.max(0) as u64);
+                let mut expired_unread_ids = Vec::new();
+                let mut remaining_unread = current_unread.unwrap_or(0);
+                if let Some(unread_count) = current_unread.filter(|count| *count > 0) {
+                    {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT id FROM (
+                                 SELECT id, expires_at_secs FROM messages
+                                 WHERE chat_id = ?1
+                                   AND is_outgoing = 0
+                                   AND delivery != 'seen'
+                                   AND deleted_for_everyone = 0
+                                 ORDER BY created_at_secs DESC, rowid DESC
+                                 LIMIT ?2
+                             )
+                             WHERE expires_at_secs IS NOT NULL AND expires_at_secs <= ?3",
+                        )?;
+                        let rows = stmt.query_map(
+                            params![chat_id, unread_count.min(i64::MAX as u64) as i64, cutoff],
+                            |row| row.get::<_, String>(0),
+                        )?;
+                        for row in rows {
+                            expired_unread_ids.push(row?);
+                        }
+                    }
+                    if !expired_unread_ids.is_empty() {
+                        remaining_unread =
+                            unread_count.saturating_sub(expired_unread_ids.len() as u64);
+                        tx.execute(
+                            "UPDATE threads SET unread_count = ?2 WHERE chat_id = ?1",
+                            params![chat_id, remaining_unread.min(i64::MAX as u64) as i64],
+                        )?;
+                    }
+                }
+                affected_chats.insert(
+                    chat_id.clone(),
+                    ExpiredChatPruneUpdate {
+                        expired_unread_ids,
+                        remaining_unread,
+                        latest_message_at_secs: None,
+                    },
+                );
+            }
             tx.execute(
                 "DELETE FROM pending_message_reads WHERE expires_at_secs <= ?1",
-                [now_secs as i64],
+                [cutoff],
             )?;
             store_message_deletions::mark_expired(&tx, now_secs)?;
             store_message_deletions::purge_expired_controls(&tx, now_secs)?;
             let deleted = tx.execute(
                 "DELETE FROM messages
                  WHERE expires_at_secs IS NOT NULL AND expires_at_secs <= ?1",
-                [now_secs as i64],
+                [cutoff],
             )?;
+            for (chat_id, update) in &mut affected_chats {
+                let latest: Option<u64> = tx
+                    .query_row(
+                        "SELECT MAX(created_at_secs) FROM messages WHERE chat_id = ?1",
+                        [chat_id],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )?
+                    .map(|secs| secs.max(0) as u64);
+                update.latest_message_at_secs = latest;
+                if let Some(latest_secs) = latest {
+                    tx.execute(
+                        "UPDATE threads SET updated_at_secs = ?2 WHERE chat_id = ?1",
+                        params![chat_id, latest_secs.min(i64::MAX as u64) as i64],
+                    )?;
+                }
+            }
             if deleted > 0 {
                 let _ = tx.execute(
                     "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
@@ -390,15 +466,38 @@ impl AppStore {
                 );
             }
             tx.commit()?;
-            (deleted, chat_ids)
+            ExpiredMessagesPruneResult {
+                deleted,
+                affected_chats,
+            }
         };
 
-        for chat_id in chat_ids {
-            self.cache.threads.remove(&chat_id);
+        for chat_id in result.affected_chats.keys() {
+            self.cache.threads.remove(chat_id);
         }
-        Ok(deleted)
+        Ok(result)
     }
 
+    pub(crate) fn next_message_expiration(&self) -> anyhow::Result<Option<u64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        let expires_at = conn.query_row(
+            "SELECT MIN(expires_at_secs) FROM messages
+             WHERE expires_at_secs IS NOT NULL",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+        let control_expiry = store_message_deletions::next_control_expiration_after(&conn, 0)?;
+        Ok(expires_at
+            .map(|secs| secs.max(0) as u64)
+            .into_iter()
+            .chain(control_expiry)
+            .min())
+    }
+
+    #[cfg(test)]
     pub(crate) fn next_message_expiration_after(
         &self,
         now_secs: u64,
@@ -410,13 +509,13 @@ impl AppStore {
         let expires_at = conn.query_row(
             "SELECT MIN(expires_at_secs) FROM messages
              WHERE expires_at_secs IS NOT NULL AND expires_at_secs > ?1",
-            [now_secs as i64],
+            [now_secs.min(i64::MAX as u64) as i64],
             |row| row.get::<_, Option<i64>>(0),
         )?;
         let control_expiry =
             store_message_deletions::next_control_expiration_after(&conn, now_secs)?;
         Ok(expires_at
-            .map(|secs| secs as u64)
+            .map(|secs| secs.max(0) as u64)
             .into_iter()
             .chain(control_expiry)
             .min())
@@ -444,6 +543,322 @@ impl AppStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
         load_thread(&conn, chat_id, limit)
+    }
+
+    pub(crate) fn load_thread_with_visibility(
+        &self,
+        chat_id: &str,
+        limit: usize,
+        hidden_authors_json: Option<&str>,
+        blocked_intervals_json: Option<&str>,
+    ) -> anyhow::Result<Option<PersistedThread>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        load_thread_with_visibility(
+            &conn,
+            chat_id,
+            limit,
+            hidden_authors_json,
+            blocked_intervals_json,
+        )
+    }
+
+    pub(crate) fn visible_unread_count_in_tail(
+        &self,
+        chat_id: &str,
+        unread_count: u64,
+        hidden_authors_json: Option<&str>,
+        blocked_intervals_json: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        if unread_count == 0 {
+            return Ok(0);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        let now_secs = unix_now().get().min(i64::MAX as u64) as i64;
+        let visible: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT chat_id, kind, is_outgoing, author_owner_pubkey_hex, created_at_secs
+                 FROM messages
+                 WHERE chat_id = ?1
+                   AND is_outgoing = 0
+                   AND delivery != 'seen'
+                   AND deleted_for_everyone = 0
+                   AND (expires_at_secs IS NULL OR expires_at_secs > ?5)
+                 ORDER BY created_at_secs DESC, rowid DESC
+                 LIMIT ?2
+             )
+             WHERE (?3 IS NULL OR kind != 'user' OR is_outgoing != 0 OR author_owner_pubkey_hex IS NULL
+                    OR author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?3)))
+               AND (?4 IS NULL OR kind != 'user' OR is_outgoing != 0 OR NOT EXISTS (
+                   SELECT 1 FROM json_each(?4) AS blocked
+                   WHERE (json_extract(blocked.value, '$.author') = author_owner_pubkey_hex
+                          OR (chat_id NOT LIKE 'group:%' AND json_extract(blocked.value, '$.author') = chat_id))
+                     AND created_at_secs >= json_extract(blocked.value, '$.since')
+                     AND (json_extract(blocked.value, '$.until') IS NULL
+                          OR created_at_secs < json_extract(blocked.value, '$.until'))))",
+            params![
+                chat_id,
+                unread_count.min(i64::MAX as u64) as i64,
+                hidden_authors_json,
+                blocked_intervals_json,
+                now_secs
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(visible.max(0) as u64)
+    }
+
+    pub(crate) fn update_thread_unread_and_updated(
+        &mut self,
+        chat_id: &str,
+        unread_count: u64,
+        updated_at_secs: u64,
+    ) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        conn.execute(
+            "UPDATE threads SET unread_count = ?2, updated_at_secs = ?3 WHERE chat_id = ?1",
+            params![
+                chat_id,
+                unread_count.min(i64::MAX as u64) as i64,
+                updated_at_secs.min(i64::MAX as u64) as i64,
+            ],
+        )?;
+        if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+            entry.header_hash = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn message_is_in_unread_tail(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        let in_tail: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM (
+                     SELECT id FROM messages
+                     WHERE chat_id = ?1
+                       AND is_outgoing = 0
+                       AND delivery != 'seen'
+                       AND deleted_for_everyone = 0
+                     ORDER BY created_at_secs DESC, rowid DESC
+                     LIMIT COALESCE((SELECT MAX(0, unread_count) FROM threads WHERE chat_id = ?1), 0)
+                 ) WHERE id = ?2
+             )",
+            params![chat_id, message_id],
+            |row| row.get(0),
+        )?;
+        Ok(in_tail)
+    }
+
+    pub(crate) fn sync_thread_unread_count(
+        &mut self,
+        chat_id: &str,
+        unread_count: u64,
+    ) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        conn.execute(
+            "UPDATE threads SET unread_count = ?2 WHERE chat_id = ?1",
+            params![chat_id, unread_count.min(i64::MAX as u64) as i64],
+        )?;
+        if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+            entry.header_hash = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decrement_thread_unread_count(&mut self, chat_id: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        conn.execute(
+            "UPDATE threads SET unread_count = MAX(0, unread_count - 1) WHERE chat_id = ?1",
+            [chat_id],
+        )?;
+        if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+            entry.header_hash = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_message_reactions(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        reactions: &[MessageReactionSnapshot],
+        reactors: &[MessageReactor],
+    ) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        let updated = conn.execute(
+            "UPDATE messages
+             SET reactions_json = ?3, reactors_json = ?4
+             WHERE chat_id = ?1 AND id = ?2 AND deleted_for_everyone = 0",
+            params![
+                chat_id,
+                message_id,
+                serde_json::to_string(reactions)?,
+                serde_json::to_string(reactors)?,
+            ],
+        )?;
+        if updated > 0 {
+            if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+                entry.messages.remove(message_id);
+            }
+        }
+        Ok(updated > 0)
+    }
+
+    pub(crate) fn update_system_notice_body(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        let updated = conn.execute(
+            "UPDATE messages
+             SET body = ?3
+             WHERE chat_id = ?1 AND id = ?2 AND kind = 'system' AND author = 'Iris'",
+            params![chat_id, message_id, body],
+        )?;
+        if updated > 0 {
+            if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+                entry.messages.remove(message_id);
+            }
+        }
+        Ok(updated > 0)
+    }
+
+    pub(crate) fn rewrite_latest_local_group_join_notice(
+        &mut self,
+        chat_id: &str,
+    ) -> anyhow::Result<bool> {
+        let updated_id = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, body FROM messages
+                 WHERE chat_id = ?1 AND kind = 'system' AND author = 'Iris'
+                 ORDER BY created_at_secs DESC, rowid DESC",
+            )?;
+            let rows = stmt.query_map([chat_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut target_id = None;
+            for row in rows {
+                let (id, body) = row?;
+                if body == "You were removed from the group"
+                    || body == "You joined via invite link"
+                {
+                    break;
+                }
+                if body.starts_with("Group created: ") {
+                    target_id = Some(id);
+                    break;
+                }
+            }
+            drop(stmt);
+            if let Some(id) = target_id {
+                conn.execute(
+                    "UPDATE messages SET body = 'You joined via invite link'
+                     WHERE chat_id = ?1 AND id = ?2",
+                    params![chat_id, &id],
+                )?;
+                Some(id)
+            } else {
+                None
+            }
+        };
+        if let Some(id) = updated_id {
+            if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+                entry.messages.remove(&id);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn rewrite_latest_member_add_notice_to_invite_join(
+        &mut self,
+        chat_id: &str,
+        member_hex: &str,
+        legacy_left_notice: &str,
+        added_suffix: &str,
+        joined_via_invite_suffix: &str,
+    ) -> anyhow::Result<bool> {
+        let updated_id = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, body, system_notice_owner_pubkey_hex FROM messages
+                 WHERE chat_id = ?1 AND kind = 'system' AND author = 'Iris'
+                 ORDER BY created_at_secs DESC, rowid DESC",
+            )?;
+            let rows = stmt.query_map([chat_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut rewrite = None;
+            for row in rows {
+                let (id, body, owner_hex) = row?;
+                if owner_hex.as_deref() == Some(member_hex) {
+                    if let Some(prefix) = body.strip_suffix(added_suffix) {
+                        rewrite = Some((id, format!("{prefix}{joined_via_invite_suffix}")));
+                    }
+                    break;
+                }
+                if body == legacy_left_notice || body == "You were removed from the group" {
+                    break;
+                }
+            }
+            drop(stmt);
+            if let Some((id, new_body)) = rewrite {
+                conn.execute(
+                    "UPDATE messages SET body = ?3 WHERE chat_id = ?1 AND id = ?2",
+                    params![chat_id, &id, new_body],
+                )?;
+                Some(id)
+            } else {
+                None
+            }
+        };
+        if let Some(id) = updated_id {
+            if let Some(entry) = self.cache.threads.get_mut(chat_id) {
+                entry.messages.remove(&id);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     #[cfg(test)]
@@ -651,7 +1066,11 @@ impl AppStore {
                  ON CONFLICT(chat_id) DO UPDATE SET
                     unread_count = excluded.unread_count,
                     updated_at_secs = MAX(threads.updated_at_secs, excluded.updated_at_secs)",
-                params![chat_id, unread_count as i64, updated_at_secs as i64],
+                params![
+                    chat_id,
+                    unread_count.min(i64::MAX as u64) as i64,
+                    updated_at_secs.min(i64::MAX as u64) as i64
+                ],
             )?;
         }
         upsert_notification_preview_message_row(&tx, chat_id, message)?;
@@ -756,8 +1175,8 @@ fn upsert_thread_header(
     )?
     .execute(params![
         chat_id,
-        thread.unread_count as i64,
-        thread.updated_at_secs as i64,
+        thread.unread_count.min(i64::MAX as u64) as i64,
+        thread.updated_at_secs.min(i64::MAX as u64) as i64,
         thread.draft
     ])?;
     Ok(())
@@ -850,8 +1269,10 @@ fn upsert_message_row(
         message.author_owner_pubkey_hex,
         message.body,
         message.is_outgoing as i64,
-        message.created_at_secs as i64,
-        message.expires_at_secs.map(|secs| secs as i64),
+        message.created_at_secs.min(i64::MAX as u64) as i64,
+        message
+            .expires_at_secs
+            .map(|secs| secs.min(i64::MAX as u64) as i64),
         if pending_seen {
             "seen"
         } else {
@@ -910,8 +1331,10 @@ fn upsert_notification_preview_message_row(
         message.author_owner_pubkey_hex,
         message.body,
         message.is_outgoing as i64,
-        message.created_at_secs as i64,
-        message.expires_at_secs.map(|secs| secs as i64),
+        message.created_at_secs.min(i64::MAX as u64) as i64,
+        message
+            .expires_at_secs
+            .map(|secs| secs.min(i64::MAX as u64) as i64),
         if pending_seen {
             "seen"
         } else {
@@ -1098,12 +1521,18 @@ fn write_groups_diff(
             continue;
         };
         let group_json = serde_json::to_string(group)?;
+        let created_at_ms = group
+            .created_at
+            .get()
+            .min(i64::MAX as u64 / 1000)
+            .saturating_mul(1000) as i64;
+        let updated_at_secs = group.updated_at.get().min(i64::MAX as u64) as i64;
         stmt.execute(params![
             group.group_id,
             group.name,
             group_pictures.get(&group.group_id),
-            group.created_at.get() as i64 * 1000,
-            group.updated_at.get() as i64,
+            created_at_ms,
+            updated_at_secs,
             group_json,
         ])?;
     }
@@ -1206,6 +1635,20 @@ fn load_thread(
     limit: usize,
 ) -> anyhow::Result<Option<PersistedThread>> {
     let (hidden_group_authors_json, intervals_json) = load_visibility_filters(conn)?;
+    let hidden = chat_id
+        .starts_with("group:")
+        .then_some(hidden_group_authors_json.as_deref())
+        .flatten();
+    load_thread_with_visibility(conn, chat_id, limit, hidden, intervals_json.as_deref())
+}
+
+fn load_thread_with_visibility(
+    conn: &rusqlite::Connection,
+    chat_id: &str,
+    limit: usize,
+    hidden_authors_json: Option<&str>,
+    blocked_intervals_json: Option<&str>,
+) -> anyhow::Result<Option<PersistedThread>> {
     let metadata = conn
         .query_row(
             "SELECT unread_count, updated_at_secs, draft FROM threads WHERE chat_id = ?1",
@@ -1219,16 +1662,12 @@ fn load_thread(
             },
         )
         .optional()?;
-    let hidden = chat_id
-        .starts_with("group:")
-        .then_some(hidden_group_authors_json.as_deref())
-        .flatten();
     let messages = load_recent_messages_with_visibility(
         conn,
         chat_id,
         limit,
-        hidden,
-        intervals_json.as_deref(),
+        hidden_authors_json,
+        blocked_intervals_json,
     )?;
     let Some((unread_count, updated_at_secs, draft)) = metadata else {
         if messages.is_empty() {
@@ -1258,6 +1697,19 @@ fn load_thread(
         messages,
         draft,
     }))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExpiredChatPruneUpdate {
+    pub expired_unread_ids: Vec<String>,
+    pub remaining_unread: u64,
+    pub latest_message_at_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExpiredMessagesPruneResult {
+    pub deleted: usize,
+    pub affected_chats: BTreeMap<String, ExpiredChatPruneUpdate>,
 }
 
 #[derive(Clone, Debug)]
@@ -1310,6 +1762,7 @@ pub(crate) fn search_messages_fts(
             kind: parse_message_kind(&row.get::<_, String>(8)?),
         })
     };
+    let now_secs = unix_now().get().min(i64::MAX as u64) as i64;
     let mut stmt = conn.prepare_cached(
         "SELECT messages.chat_id, messages.id,
                 COALESCE(NULLIF(TRIM(author.nickname), ''),
@@ -1323,6 +1776,7 @@ pub(crate) fn search_messages_fts(
          LEFT JOIN owner_profiles AS author
             ON author.owner_pubkey_hex = messages.author_owner_pubkey_hex
          WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR messages.chat_id = ?2)
+         AND (messages.expires_at_secs IS NULL OR messages.expires_at_secs > ?5)
          AND NOT EXISTS (
              SELECT 1 FROM preferences AS prefs,
                  json_each(prefs.blocked_owner_pubkeys_json) AS blocked
@@ -1345,7 +1799,7 @@ pub(crate) fn search_messages_fts(
          LIMIT ?3",
     )?;
     let rows = stmt.query_map(
-        params![&fts_query, scope_chat_id, limit as i64, &intervals],
+        params![&fts_query, scope_chat_id, limit as i64, &intervals, now_secs],
         map_row,
     )?;
     let mut hits = Vec::new();
@@ -2201,14 +2655,15 @@ mod tests {
         let groups = BTreeMap::new();
         let seen_events = VecDeque::new();
         let conn_handle = store.shared();
+        let base = unix_now().get().saturating_add(1_000);
         let mut threads = BTreeMap::new();
         threads.insert(
             "chat-a".to_string(),
             thread_from_messages(
                 "chat-a",
                 vec![
-                    sample_expiring_message("chat-a", "old-a", "gone", 1, Some(10)),
-                    sample_expiring_message("chat-a", "keep-a", "stays", 2, Some(200)),
+                    sample_expiring_message("chat-a", "old-a", "gone", 1, Some(base + 10)),
+                    sample_expiring_message("chat-a", "keep-a", "stays", 2, Some(base + 200)),
                 ],
             ),
         );
@@ -2217,7 +2672,7 @@ mod tests {
             thread_from_messages(
                 "chat-b",
                 vec![
-                    sample_expiring_message("chat-b", "old-b", "gone too", 3, Some(99)),
+                    sample_expiring_message("chat-b", "old-b", "gone too", 3, Some(base + 99)),
                     sample_expiring_message("chat-b", "keep-b", "plain", 4, None),
                 ],
             ),
@@ -2235,15 +2690,24 @@ mod tests {
         );
         store.save_state(&snapshot).unwrap();
         assert_eq!(count(&conn_handle, "messages"), 4);
-        assert_eq!(store.next_message_expiration_after(0).unwrap(), Some(10));
-        assert_eq!(store.next_message_expiration_after(100).unwrap(), Some(200));
+        assert_eq!(
+            store.next_message_expiration_after(base).unwrap(),
+            Some(base + 10)
+        );
+        assert_eq!(
+            store.next_message_expiration_after(base + 100).unwrap(),
+            Some(base + 200)
+        );
 
-        let deleted = store.delete_expired_messages(100).unwrap();
+        let deleted = store.delete_expired_messages(base + 100).unwrap();
 
         assert_eq!(deleted, 2);
         assert_eq!(count(&conn_handle, "messages"), 2);
-        assert_eq!(store.next_message_expiration_after(100).unwrap(), Some(200));
-        assert_eq!(store.next_message_expiration_after(200).unwrap(), None);
+        assert_eq!(
+            store.next_message_expiration_after(base + 100).unwrap(),
+            Some(base + 200)
+        );
+        assert_eq!(store.next_message_expiration_after(base + 200).unwrap(), None);
         let loaded = store.load_state().unwrap().expect("state present");
         let mut loaded_bodies = loaded
             .threads

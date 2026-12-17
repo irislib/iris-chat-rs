@@ -153,12 +153,12 @@ fn pasted_files(value: &glib::Value) -> Option<Pasted> {
     dropped_files(value).map(Pasted::Files)
 }
 
-fn png_file(texture: &gdk::Texture) -> std::io::Result<tempfile::NamedTempFile> {
+fn png_file(texture: &gdk::Texture) -> std::io::Result<tempfile::TempPath> {
     let mut file = tempfile::Builder::new()
         .prefix("iris-clipboard-")
         .suffix(".png")
         .tempfile()?;
     file.write_all(texture.save_to_png_bytes().as_ref())?;
     file.flush()?;
-    Ok(file)
+    Ok(file.into_temp_path())
 }

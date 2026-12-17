@@ -28,6 +28,10 @@ const AVAHI_IF_UNSPEC: i32 = -1;
 const AVAHI_PROTO_UNSPEC: i32 = -1;
 const SERVICE_TYPE: &str = "_fips._udp";
 const DBUS_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_TRACKED_INSTANCES: usize = 128;
+const MAX_TRACKED_PEERS: usize = 64;
+const MAX_ADDRS_PER_INSTANCE: usize = 16;
+const MAX_PENDING_SIGNALS: usize = 256;
 
 enum Command {
     SetAdvertisement(Option<NearbyLanAdvertisement>),
@@ -129,6 +133,187 @@ type InstanceKey = (i32, i32, String, String);
 struct ResolvedInstance {
     npub: String,
     addresses: BTreeSet<SocketAddr>,
+    seq: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PeerEffects {
+    report: Vec<(String, Vec<String>)>,
+    remove: Vec<String>,
+}
+
+#[derive(Default)]
+struct PeerRegistry {
+    next_seq: u64,
+    instances: BTreeMap<InstanceKey, ResolvedInstance>,
+    peer_instances: BTreeMap<String, BTreeSet<InstanceKey>>,
+}
+
+impl PeerRegistry {
+    fn clear(&mut self) -> Vec<String> {
+        let previous: Vec<String> = self.peer_instances.keys().cloned().collect();
+        self.instances.clear();
+        self.peer_instances.clear();
+        previous
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn collect_addresses(&self, npub: &str) -> Vec<String> {
+        let Some(keys) = self.peer_instances.get(npub) else {
+            return Vec::new();
+        };
+        let mut addresses = Vec::new();
+        for key in keys {
+            if let Some(instance) = self.instances.get(key) {
+                for addr in &instance.addresses {
+                    addresses.push(addr.to_string());
+                }
+            }
+        }
+        addresses
+    }
+
+    fn oldest_instance_key(&self) -> Option<InstanceKey> {
+        self.instances
+            .iter()
+            .min_by_key(|(_, inst)| inst.seq)
+            .map(|(k, _)| k.clone())
+    }
+
+    fn oldest_peer_npub(&self, exclude: Option<&str>) -> Option<String> {
+        self.peer_instances
+            .iter()
+            .filter(|(npub, _)| exclude != Some(String::as_str(npub)))
+            .min_by_key(|(_, keys)| {
+                keys.iter()
+                    .filter_map(|k| self.instances.get(k).map(|i| i.seq))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .map(|(npub, _)| npub.clone())
+    }
+
+    fn detach_key_from_peer(&mut self, npub: &str, key: &InstanceKey, effects: &mut PeerEffects) {
+        let mut still_present = false;
+        if let Some(keys) = self.peer_instances.get_mut(npub) {
+            keys.remove(key);
+            still_present = !keys.is_empty();
+        }
+        if still_present {
+            let addresses = self.collect_addresses(npub);
+            if addresses.is_empty() {
+                effects.remove.push(npub.to_string());
+            } else {
+                effects.report.push((npub.to_string(), addresses));
+            }
+        } else {
+            self.peer_instances.remove(npub);
+            effects.remove.push(npub.to_string());
+        }
+    }
+
+    fn remove_instance_into(&mut self, key: &InstanceKey, effects: &mut PeerEffects) {
+        if let Some(instance) = self.instances.remove(key) {
+            self.detach_key_from_peer(&instance.npub, key, effects);
+        }
+    }
+
+    fn evict_peer_into(&mut self, npub: &str, effects: &mut PeerEffects) {
+        if let Some(keys) = self.peer_instances.remove(npub) {
+            for key in keys {
+                self.instances.remove(&key);
+            }
+            effects.remove.push(npub.to_string());
+        }
+    }
+
+    fn upsert_address(
+        &mut self,
+        key: InstanceKey,
+        npub: String,
+        sock_addr: SocketAddr,
+    ) -> PeerEffects {
+        let seq = self.bump_seq();
+        let mut effects = PeerEffects::default();
+        let existing_old_npub = if let Some(existing) = self.instances.get_mut(&key) {
+            if existing.npub != npub {
+                let old = std::mem::replace(&mut existing.npub, npub.clone());
+                existing.addresses.clear();
+                existing.addresses.insert(sock_addr);
+                existing.seq = seq;
+                Some(Some(old))
+            } else {
+                existing.seq = seq;
+                if existing.addresses.len() < MAX_ADDRS_PER_INSTANCE {
+                    existing.addresses.insert(sock_addr);
+                }
+                Some(None)
+            }
+        } else {
+            None
+        };
+        if let Some(old_npub_opt) = existing_old_npub {
+            if let Some(old_npub) = old_npub_opt {
+                self.detach_key_from_peer(&old_npub, &key, &mut effects);
+                if !self.peer_instances.contains_key(&npub) {
+                    while self.peer_instances.len() >= MAX_TRACKED_PEERS {
+                        let Some(oldest) = self.oldest_peer_npub(Some(&npub)) else {
+                            break;
+                        };
+                        self.evict_peer_into(&oldest, &mut effects);
+                    }
+                }
+            }
+            self.peer_instances
+                .entry(npub.clone())
+                .or_default()
+                .insert(key);
+        } else {
+            while self.instances.len() >= MAX_TRACKED_INSTANCES {
+                let Some(oldest) = self.oldest_instance_key() else {
+                    break;
+                };
+                self.remove_instance_into(&oldest, &mut effects);
+            }
+            if !self.peer_instances.contains_key(&npub) {
+                while self.peer_instances.len() >= MAX_TRACKED_PEERS {
+                    let Some(oldest) = self.oldest_peer_npub(Some(&npub)) else {
+                        break;
+                    };
+                    self.evict_peer_into(&oldest, &mut effects);
+                }
+            }
+            let mut addresses = BTreeSet::new();
+            addresses.insert(sock_addr);
+            self.instances.insert(
+                key.clone(),
+                ResolvedInstance {
+                    npub: npub.clone(),
+                    addresses,
+                    seq,
+                },
+            );
+            self.peer_instances
+                .entry(npub.clone())
+                .or_default()
+                .insert(key);
+        }
+        let addresses = self.collect_addresses(&npub);
+        if !addresses.is_empty() {
+            effects.report.push((npub, addresses));
+        }
+        effects
+    }
+
+    fn remove_instance(&mut self, key: &InstanceKey) -> PeerEffects {
+        let mut effects = PeerEffects::default();
+        self.remove_instance_into(key, &mut effects);
+        effects
+    }
 }
 
 struct AvahiWorker {
@@ -136,11 +321,19 @@ struct AvahiWorker {
     current_advert: Option<NearbyLanAdvertisement>,
     entry_group: Option<Path<'static>>,
     browser_path: Option<Path<'static>>,
-    instances: BTreeMap<InstanceKey, ResolvedInstance>,
-    peer_instances: BTreeMap<String, BTreeSet<InstanceKey>>,
+    registry: PeerRegistry,
 }
 
 impl AvahiWorker {
+    fn apply_effects(&self, effects: PeerEffects) {
+        for npub in effects.remove {
+            self.app.remove_nearby_lan_peer(npub);
+        }
+        for (npub, addresses) in effects.report {
+            self.app.report_nearby_lan_peer(npub, addresses);
+        }
+    }
+
     fn clear(&mut self, conn: &Connection) {
         if let Some(browser) = self.browser_path.take() {
             let proxy = conn.with_proxy(AVAHI_DEST, browser, DBUS_TIMEOUT);
@@ -151,9 +344,7 @@ impl AvahiWorker {
             let _: Result<(), _> = proxy.method_call(AVAHI_ENTRY_GROUP_IFACE, "Reset", ());
             let _: Result<(), _> = proxy.method_call(AVAHI_ENTRY_GROUP_IFACE, "Free", ());
         }
-        let previous: Vec<String> = self.peer_instances.keys().cloned().collect();
-        self.instances.clear();
-        self.peer_instances.clear();
+        let previous = self.registry.clear();
         for npub in previous {
             self.app.remove_nearby_lan_peer(npub);
         }
@@ -324,54 +515,15 @@ impl AvahiWorker {
             return;
         }
         let key = (iface, proto, name, domain);
-        let entry = self
-            .instances
-            .entry(key.clone())
-            .or_insert_with(|| ResolvedInstance {
-                npub: npub.clone(),
-                addresses: BTreeSet::new(),
-            });
-        entry.npub = npub.clone();
-        entry.addresses.insert(SocketAddr::new(ip, port));
-        self.peer_instances
-            .entry(npub.clone())
-            .or_default()
-            .insert(key);
-        self.report_peer(&npub);
+        let effects = self
+            .registry
+            .upsert_address(key, npub, SocketAddr::new(ip, port));
+        self.apply_effects(effects);
     }
 
     fn remove_instance(&mut self, key: &InstanceKey) {
-        if let Some(instance) = self.instances.remove(key) {
-            let npub = instance.npub;
-            let mut still_present = false;
-            if let Some(keys) = self.peer_instances.get_mut(&npub) {
-                keys.remove(key);
-                still_present = !keys.is_empty();
-            }
-            if still_present {
-                self.report_peer(&npub);
-            } else {
-                self.peer_instances.remove(&npub);
-                self.app.remove_nearby_lan_peer(npub);
-            }
-        }
-    }
-
-    fn report_peer(&self, npub: &str) {
-        let Some(keys) = self.peer_instances.get(npub) else {
-            return;
-        };
-        let mut addresses = Vec::new();
-        for key in keys {
-            if let Some(instance) = self.instances.get(key) {
-                for addr in &instance.addresses {
-                    addresses.push(addr.to_string());
-                }
-            }
-        }
-        if !addresses.is_empty() {
-            self.app.report_nearby_lan_peer(npub.to_string(), addresses);
-        }
+        let effects = self.registry.remove_instance(key);
+        self.apply_effects(effects);
     }
 }
 
@@ -395,8 +547,7 @@ fn run_worker(app: Arc<FfiApp>, rx: flume::Receiver<Command>, wake_read_fd: c_in
         current_advert: None,
         entry_group: None,
         browser_path: None,
-        instances: BTreeMap::new(),
-        peer_instances: BTreeMap::new(),
+        registry: PeerRegistry::default(),
     }));
 
     let pending_signals: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
@@ -405,7 +556,9 @@ fn run_worker(app: Arc<FfiApp>, rx: flume::Receiver<Command>, wake_read_fd: c_in
         MatchRule::new().with_interface(AVAHI_BROWSER_IFACE),
         Box::new(move |msg: Message, _conn: &Connection| {
             if let Ok(mut queue) = signal_queue.lock() {
-                queue.push(msg);
+                if queue.len() < MAX_PENDING_SIGNALS {
+                    queue.push(msg);
+                }
             }
             true
         }),
@@ -528,3 +681,38 @@ fn parse_avahi_txt(records: &[Vec<u8>]) -> BTreeMap<String, String> {
 
 // Keep unused imports silent when dbus generics infer types without direct traits.
 fn _assert_dbus_traits<T: AppendAll + ReadAll + RefArg>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_registry_prevents_npub_cross_pollution_and_enforces_caps() {
+        let mut reg = PeerRegistry::default();
+        let key = (2, 0, "fips-shared".to_string(), "local".to_string());
+        let old_addr: SocketAddr = "192.168.1.10:5000".parse().unwrap();
+        let new_addr: SocketAddr = "192.168.1.20:5001".parse().unwrap();
+
+        let fx = reg.upsert_address(key.clone(), "npub_old".to_string(), old_addr);
+        assert_eq!(
+            fx.report,
+            vec![("npub_old".to_string(), vec![old_addr.to_string()])]
+        );
+
+        let fx = reg.upsert_address(key.clone(), "npub_new".to_string(), new_addr);
+        assert_eq!(fx.remove, vec!["npub_old".to_string()]);
+        assert_eq!(
+            fx.report,
+            vec![("npub_new".to_string(), vec![new_addr.to_string()])]
+        );
+        assert!(!reg.peer_instances.contains_key("npub_old"));
+
+        for i in 0..(MAX_TRACKED_INSTANCES + 40) {
+            let k = (2, 0, format!("fips-flood-{i}"), "local".to_string());
+            let addr: SocketAddr = format!("192.168.1.{}:5000", (i % 250) + 1).parse().unwrap();
+            let _ = reg.upsert_address(k, format!("npub_peer_{i}"), addr);
+        }
+        assert!(reg.instances.len() <= MAX_TRACKED_INSTANCES);
+        assert!(reg.peer_instances.len() <= MAX_TRACKED_PEERS);
+    }
+}

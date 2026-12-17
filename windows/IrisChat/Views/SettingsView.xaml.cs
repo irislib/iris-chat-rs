@@ -54,7 +54,10 @@ public partial class SettingsView : UserControl
         {
             RenderUpdate();
         }
-        else
+        else if (string.IsNullOrEmpty(e.PropertyName)
+            || e.PropertyName is nameof(AppManager.State)
+                or nameof(AppManager.AutoCheckUpdates)
+                or nameof(AppManager.AutoInstallUpdates))
         {
             Refresh();
         }
@@ -163,7 +166,7 @@ public partial class SettingsView : UserControl
         SecondaryUpdateButtonText.Text = secondary ?? string.Empty;
         AutomationProperties.SetName(SecondaryUpdateButton, secondary ?? string.Empty);
         var checkedAt = view.lastCheckedSecs is { } secs && !view.busy
-            ? DateTimeOffset.FromUnixTimeSeconds((long)secs).ToLocalTime()
+            ? SafeUnixTime.FromUnixTimeSeconds(secs).ToLocalTime()
             : (DateTimeOffset?)null;
         UpdateLastCheckedText.Text = checkedAt is { } at ? $"Last checked {at:g}" : string.Empty;
         UpdateLastCheckedText.Visibility = checkedAt is null ? Visibility.Collapsed : Visibility.Visible;

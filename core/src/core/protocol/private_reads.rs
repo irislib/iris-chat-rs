@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(in crate::core) type PrivateDiscoverySubscription =
     (std::sync::Weak<PublicDiscovery>, Vec<Filter>);
+pub(super) const MAX_PUBLIC_DISCOVERY_AUTHORS: usize = 512;
 
 impl AppCore {
     pub(in crate::core) fn reset_public_discovery(&mut self) {
@@ -101,7 +102,7 @@ impl AppCore {
 
     /// Group authors are read on their own anonymous pool. In particular the
     /// device-authenticated receiver and public owner discovery never see this filter.
-    pub(super) fn group_data_subscription(
+    pub(in crate::core) fn group_data_subscription(
         &mut self,
         authors: &[String],
     ) -> Option<PrivateDiscoverySubscription> {
@@ -146,7 +147,7 @@ impl AppCore {
             .filter_map(|filter| filter.authors.as_ref())
             .flatten()
             .collect::<BTreeSet<_>>();
-        if authors.len() > 512 {
+        if authors.len() > MAX_PUBLIC_DISCOVERY_AUTHORS {
             return Err("too many public discovery authors".into());
         }
         let worker = self

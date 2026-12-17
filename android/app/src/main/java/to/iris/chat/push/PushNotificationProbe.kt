@@ -88,8 +88,15 @@ object PushNotificationProbe {
         .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     fun clear(context: Context) {
+        if (!BuildConfig.DEBUG) return
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
         context.getSystemService(NotificationManager::class.java)?.cancelAll()
+    }
+
+    /** Wipes any stale debug-probe preferences on release builds (e.g. after an upgrade). */
+    fun purgeInRelease(context: Context) {
+        if (BuildConfig.DEBUG) return
+        purgeIfRelease(AndroidPushProbeStore(context), debugBuild = false)
     }
 
     fun recordReceived(
@@ -97,17 +104,13 @@ object PushNotificationProbe {
         rawPayloadJson: String,
         resolution: MobilePushNotificationResolution,
     ) {
-        context
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(KEY_RECEIVED_AT_MS, System.currentTimeMillis())
-            .putString(KEY_RAW_PAYLOAD_JSON, rawPayloadJson)
-            .putBoolean(KEY_SHOULD_SHOW, resolution.shouldShow)
-            .putString(KEY_TITLE, resolution.title)
-            .putString(KEY_BODY, resolution.body)
-            .putString(KEY_RESOLVED_PAYLOAD_JSON, resolution.payloadJson)
-            .remove(KEY_ERROR)
-            .apply()
+        if (!BuildConfig.DEBUG) return
+        recordReceived(
+            store = AndroidPushProbeStore(context),
+            rawPayloadJson = rawPayloadJson,
+            resolution = resolution,
+            debugBuild = BuildConfig.DEBUG,
+        )
     }
 
     fun recordError(
@@ -115,56 +118,193 @@ object PushNotificationProbe {
         rawPayloadJson: String,
         error: Throwable,
     ) {
-        context
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(KEY_RECEIVED_AT_MS, System.currentTimeMillis())
-            .putString(KEY_RAW_PAYLOAD_JSON, rawPayloadJson)
-            .putString(KEY_ERROR, error.toString())
-            .apply()
+        if (!BuildConfig.DEBUG) return
+        recordError(
+            store = AndroidPushProbeStore(context),
+            rawPayloadJson = rawPayloadJson,
+            error = error,
+            debugBuild = BuildConfig.DEBUG,
+        )
     }
 
     fun recordNotificationShown(
         context: Context,
         notificationId: Int,
     ) {
-        context
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(KEY_SHOWN_AT_MS, System.currentTimeMillis())
-            .putInt(KEY_NOTIFICATION_ID, notificationId)
-            .remove(KEY_BLOCKED_REASON)
-            .apply()
+        if (!BuildConfig.DEBUG) return
+        recordNotificationShown(
+            store = AndroidPushProbeStore(context),
+            notificationId = notificationId,
+            debugBuild = BuildConfig.DEBUG,
+        )
     }
 
     fun recordNotificationBlocked(
         context: Context,
         reason: String,
     ) {
-        context
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_BLOCKED_REASON, reason)
-            .apply()
+        if (!BuildConfig.DEBUG) return
+        recordNotificationBlocked(
+            store = AndroidPushProbeStore(context),
+            reason = reason,
+            debugBuild = BuildConfig.DEBUG,
+        )
     }
 
     fun snapshot(context: Context): JSONObject {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val activeNotification = activeNotificationSnapshot(context, prefs.getInt(KEY_NOTIFICATION_ID, -1))
+        if (!BuildConfig.DEBUG) return JSONObject()
+        val store = AndroidPushProbeStore(context)
+        val fields = snapshotFields(store, debugBuild = BuildConfig.DEBUG) ?: return JSONObject()
+        val notificationId = fields[KEY_NOTIFICATION_ID] as Int
+        val activeNotification = activeNotificationSnapshot(context, notificationId)
         return JSONObject()
-            .put("received_at_ms", prefs.getLong(KEY_RECEIVED_AT_MS, 0L))
-            .put("shown_at_ms", prefs.getLong(KEY_SHOWN_AT_MS, 0L))
-            .put("notification_id", prefs.getInt(KEY_NOTIFICATION_ID, -1))
-            .put("raw_payload_json", prefs.getString(KEY_RAW_PAYLOAD_JSON, "") ?: "")
-            .put("should_show", prefs.getBoolean(KEY_SHOULD_SHOW, false))
-            .put("title", prefs.getString(KEY_TITLE, "") ?: "")
-            .put("body", prefs.getString(KEY_BODY, "") ?: "")
-            .put("resolved_payload_json", prefs.getString(KEY_RESOLVED_PAYLOAD_JSON, "") ?: "")
-            .put("error", prefs.getString(KEY_ERROR, "") ?: "")
-            .put("blocked_reason", prefs.getString(KEY_BLOCKED_REASON, "") ?: "")
+            .put("received_at_ms", fields[KEY_RECEIVED_AT_MS])
+            .put("shown_at_ms", fields[KEY_SHOWN_AT_MS])
+            .put("notification_id", notificationId)
+            .put("raw_payload_json", fields[KEY_RAW_PAYLOAD_JSON])
+            .put("should_show", fields[KEY_SHOULD_SHOW])
+            .put("title", fields[KEY_TITLE])
+            .put("body", fields[KEY_BODY])
+            .put("resolved_payload_json", fields[KEY_RESOLVED_PAYLOAD_JSON])
+            .put("error", fields[KEY_ERROR])
+            .put("blocked_reason", fields[KEY_BLOCKED_REASON])
             .put("active_notification", activeNotification)
-            .put("call_probe_enabled", BuildConfig.DEBUG && prefs.getBoolean(KEY_CALL_PROBE_ENABLED, false))
-            .put("call_events", JSONArray(prefs.getString(KEY_CALL_EVENTS, "[]")))
+            .put("call_probe_enabled", fields[KEY_CALL_PROBE_ENABLED])
+            .put("call_events", JSONArray(fields[KEY_CALL_EVENTS] as String))
+    }
+
+    internal interface PushProbeStore {
+        fun edit(block: Editor.() -> Unit)
+        fun getLong(key: String, default: Long): Long
+        fun getInt(key: String, default: Int): Int
+        fun getBoolean(key: String, default: Boolean): Boolean
+        fun getString(key: String, default: String): String
+        fun clearAndDelete()
+
+        interface Editor {
+            fun putLong(key: String, value: Long)
+            fun putInt(key: String, value: Int)
+            fun putBoolean(key: String, value: Boolean)
+            fun putString(key: String, value: String)
+            fun remove(key: String)
+        }
+    }
+
+    private class AndroidPushProbeStore(private val context: Context) : PushProbeStore {
+        private val prefs
+            get() = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+        override fun edit(block: PushProbeStore.Editor.() -> Unit) {
+            val editor = prefs.edit()
+            object : PushProbeStore.Editor {
+                override fun putLong(key: String, value: Long) { editor.putLong(key, value) }
+                override fun putInt(key: String, value: Int) { editor.putInt(key, value) }
+                override fun putBoolean(key: String, value: Boolean) { editor.putBoolean(key, value) }
+                override fun putString(key: String, value: String) { editor.putString(key, value) }
+                override fun remove(key: String) { editor.remove(key) }
+            }.block()
+            editor.apply()
+        }
+
+        override fun getLong(key: String, default: Long): Long = prefs.getLong(key, default)
+        override fun getInt(key: String, default: Int): Int = prefs.getInt(key, default)
+        override fun getBoolean(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
+        override fun getString(key: String, default: String): String = prefs.getString(key, default) ?: default
+
+        override fun clearAndDelete() {
+            runCatching {
+                prefs.edit().clear().commit()
+                context.deleteSharedPreferences(PREFS_NAME)
+            }
+        }
+    }
+
+    internal fun purgeIfRelease(
+        store: PushProbeStore,
+        debugBuild: Boolean,
+    ) {
+        if (debugBuild) return
+        store.clearAndDelete()
+    }
+
+    internal fun recordReceived(
+        store: PushProbeStore,
+        rawPayloadJson: String,
+        resolution: MobilePushNotificationResolution,
+        debugBuild: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!debugBuild) return
+        store.edit {
+            putLong(KEY_RECEIVED_AT_MS, nowMs)
+            putString(KEY_RAW_PAYLOAD_JSON, rawPayloadJson)
+            putBoolean(KEY_SHOULD_SHOW, resolution.shouldShow)
+            putString(KEY_TITLE, resolution.title)
+            putString(KEY_BODY, resolution.body)
+            putString(KEY_RESOLVED_PAYLOAD_JSON, resolution.payloadJson)
+            remove(KEY_ERROR)
+        }
+    }
+
+    internal fun recordError(
+        store: PushProbeStore,
+        rawPayloadJson: String,
+        error: Throwable,
+        debugBuild: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!debugBuild) return
+        store.edit {
+            putLong(KEY_RECEIVED_AT_MS, nowMs)
+            putString(KEY_RAW_PAYLOAD_JSON, rawPayloadJson)
+            putString(KEY_ERROR, error.toString())
+        }
+    }
+
+    internal fun recordNotificationShown(
+        store: PushProbeStore,
+        notificationId: Int,
+        debugBuild: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!debugBuild) return
+        store.edit {
+            putLong(KEY_SHOWN_AT_MS, nowMs)
+            putInt(KEY_NOTIFICATION_ID, notificationId)
+            remove(KEY_BLOCKED_REASON)
+        }
+    }
+
+    internal fun recordNotificationBlocked(
+        store: PushProbeStore,
+        reason: String,
+        debugBuild: Boolean,
+    ) {
+        if (!debugBuild) return
+        store.edit {
+            putString(KEY_BLOCKED_REASON, reason)
+        }
+    }
+
+    internal fun snapshotFields(
+        store: PushProbeStore,
+        debugBuild: Boolean,
+    ): Map<String, Any>? {
+        if (!debugBuild) return null
+        return mapOf(
+            KEY_RECEIVED_AT_MS to store.getLong(KEY_RECEIVED_AT_MS, 0L),
+            KEY_SHOWN_AT_MS to store.getLong(KEY_SHOWN_AT_MS, 0L),
+            KEY_NOTIFICATION_ID to store.getInt(KEY_NOTIFICATION_ID, -1),
+            KEY_RAW_PAYLOAD_JSON to store.getString(KEY_RAW_PAYLOAD_JSON, ""),
+            KEY_SHOULD_SHOW to store.getBoolean(KEY_SHOULD_SHOW, false),
+            KEY_TITLE to store.getString(KEY_TITLE, ""),
+            KEY_BODY to store.getString(KEY_BODY, ""),
+            KEY_RESOLVED_PAYLOAD_JSON to store.getString(KEY_RESOLVED_PAYLOAD_JSON, ""),
+            KEY_ERROR to store.getString(KEY_ERROR, ""),
+            KEY_BLOCKED_REASON to store.getString(KEY_BLOCKED_REASON, ""),
+            KEY_CALL_PROBE_ENABLED to store.getBoolean(KEY_CALL_PROBE_ENABLED, false),
+            KEY_CALL_EVENTS to store.getString(KEY_CALL_EVENTS, "[]"),
+        )
     }
 
     private fun activeNotificationSnapshot(

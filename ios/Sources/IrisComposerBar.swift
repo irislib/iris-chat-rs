@@ -27,6 +27,7 @@ struct IrisComposerBar: View {
     var mentionParticipants: [ChatParticipantSnapshot] = []
     @State private var isPreparingAttachments = false
     @State private var attachmentTask: Task<Void, Never>?
+    @State private var composerInstanceID = UUID()
     #if os(iOS)
     @StateObject private var voiceRecorder = IrisVoiceMessageRecorder.forComposer()
     @State private var voiceSendTask: Task<Void, Never>?
@@ -54,7 +55,14 @@ struct IrisComposerBar: View {
     var sendAllowed = true
     var isEditing = false
     var isPreparingDroppedAttachments = false
-    var onFileDropAvailabilityChange: (Bool) -> Void = { _ in }
+    var onDiscardAttachments: ([StagedAttachment]) -> Void = { discarded in
+        Task.detached(priority: .utility) {
+            for attachment in discarded {
+                try? FileManager.default.removeItem(atPath: attachment.path)
+            }
+        }
+    }
+    var onFileDropBlockedChange: (UUID, Bool) -> Void = { _, _ in }
     let onSend: (String) -> Void
 
     private var draft: String { composerState.text }
@@ -95,9 +103,7 @@ struct IrisComposerBar: View {
                                 enabled: !isSending && !isUploading && !isPreparingAttachments && !isPreparingDroppedAttachments
                             ) {
                                 attachments.removeAll { $0 == attachment }
-                                Task.detached(priority: .utility) {
-                                    try? FileManager.default.removeItem(atPath: attachment.path)
-                                }
+                                onDiscardAttachments([attachment])
                                 if attachments.isEmpty { sendFilesDirectly = false }
                             }
                         }
@@ -174,11 +180,11 @@ struct IrisComposerBar: View {
         .irisOnChange(of: isFocused) { if !$0 { emojiCompletion.dismiss(); mentionCompletion.dismiss() } }
         .irisOnChange(of: showingEmojiPicker) { if $0 { emojiCompletion.dismiss(); mentionCompletion.dismiss() } }
         .frame(maxWidth: .infinity)
-        .onAppear { onFileDropAvailabilityChange(canPrepareAttachments) }
+        .onAppear { onFileDropBlockedChange(composerInstanceID, blocksFileDrop) }
         #if os(macOS)
         .modifier(DesktopComposerKeyboardFocus(isFocused: $isFocused))
         #endif
-        .irisOnChange(of: canPrepareAttachments) { onFileDropAvailabilityChange($0) }
+        .irisOnChange(of: blocksFileDrop) { onFileDropBlockedChange(composerInstanceID, $0) }
         .fileImporter(
             isPresented: $showingAttachmentPicker,
             allowedContentTypes: attachmentContentTypes,
@@ -195,7 +201,7 @@ struct IrisComposerBar: View {
             attachmentTask?.cancel()
             attachmentTask = nil
             isPreparingAttachments = false
-            onFileDropAvailabilityChange(false)
+            onFileDropBlockedChange(composerInstanceID, false)
         }
         #if os(iOS)
         .onDisappear { voiceSendTask?.cancel(); voiceRecorder.cancel() }
@@ -356,9 +362,7 @@ struct IrisComposerBar: View {
                       UIApplication.shared.applicationState == .active,
                       voiceRecorder.phase == .ready, voiceRecorder.recordingURL == url,
                       onSendVoice(staged) else {
-                    Task.detached(priority: .utility) {
-                        for attachment in staged { try? FileManager.default.removeItem(atPath: attachment.path) }
-                    }
+                    onDiscardAttachments(staged)
                     return
                 }
                 voiceRecorder.cancel()
@@ -515,6 +519,10 @@ struct IrisComposerBar: View {
         }
     }
     #endif
+
+    private var blocksFileDrop: Bool {
+        isPreparingAttachments || voiceActive
+    }
 
     private var canPrepareAttachments: Bool {
         !isEditing && sendAllowed && !isSending && !isUploading && !voiceActive &&

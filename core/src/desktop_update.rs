@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use hashtree_updater::{
@@ -27,7 +28,9 @@ static VERIFIED_APP_UPDATE: OnceLock<
     Mutex<Option<(UpdateRef, AvailableUpdateResolver, UpdateCheck)>>,
 > = OnceLock::new();
 
-pub(super) fn cached_haps_release_id() -> Option<String> {
+static DOWNLOAD_ATTEMPT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn cached_haps_release_id_for_tag(tag: &str) -> Option<String> {
     let reference = secure_update_ref().ok()?;
     let guard = VERIFIED_APP_UPDATE
         .get_or_init(|| Mutex::new(None))
@@ -35,7 +38,9 @@ pub(super) fn cached_haps_release_id() -> Option<String> {
         .ok()?;
     guard
         .as_ref()
-        .filter(|(key, _, _)| key == &reference)
+        .filter(|(key, _, check)| {
+            key == &reference && display_manifest_tag(&check.manifest) == tag
+        })
         .and_then(|(_, _, check)| hashtree_updater::haps_release_event_id(check))
         .map(str::to_owned)
 }
@@ -81,6 +86,7 @@ pub(crate) struct UpdateRun {
     /// Release manifest to use instead of signed discovery (tests, overrides).
     pub(crate) manifest_url: Option<String>,
     pub(crate) on_event: Option<DownloadCallback>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl UpdateRun {
@@ -187,10 +193,10 @@ fn run_app_update(
 ) -> Result<IrisDesktopUpdateResult> {
     let manifest_override = run.manifest_override();
     if update_source_uses_secure_hashtree(source, manifest_override.as_deref()) {
-        run_secure_update(operation, run.on_event.clone())
+        run_secure_update(operation, run.on_event.clone(), run.cancel.clone())
     } else {
         let url = manifest_override.unwrap_or_else(|| HTREE_MANIFEST_URL.to_string());
-        run_manifest_update(operation, &url, run.on_event.as_ref())
+        run_manifest_update(operation, &url, run.on_event.as_ref(), run.cancel.as_deref())
     }
 }
 
@@ -210,6 +216,7 @@ fn update_source_uses_secure_hashtree(
 fn run_secure_update(
     operation: UpdateOperation,
     on_event: Option<DownloadCallback>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<IrisDesktopUpdateResult> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -220,17 +227,44 @@ fn run_secure_update(
     // Construct and poll the FIPS bootstrap future on a Tokio worker; the
     // caller only waits on the small join handle. Boxing keeps the outer
     // future small while the inner future is constructed on the worker.
-    let task =
-        runtime.spawn(async move { Box::pin(run_secure_update_async(operation, on_event)).await });
+    let task = runtime.spawn(async move {
+        Box::pin(run_secure_update_async_with_cancel(
+            operation, on_event, cancel,
+        ))
+        .await
+    });
     runtime
         .block_on(task)
         .context("update runtime task failed")?
 }
 
+async fn wait_cancelled(cancel: Option<Arc<AtomicBool>>) {
+    match cancel {
+        Some(flag) => {
+            while !flag.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 async fn run_secure_update_async(
     operation: UpdateOperation,
     on_event: Option<DownloadCallback>,
 ) -> Result<IrisDesktopUpdateResult> {
+    run_secure_update_async_with_cancel(operation, on_event, None).await
+}
+
+async fn run_secure_update_async_with_cancel(
+    operation: UpdateOperation,
+    on_event: Option<DownloadCallback>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<IrisDesktopUpdateResult> {
+    if is_cancelled(cancel.as_deref()) {
+        return Err(anyhow!("update cancelled"));
+    }
     let reference = secure_update_ref()?;
     let cached = VERIFIED_APP_UPDATE
         .get_or_init(|| Mutex::new(None))
@@ -245,12 +279,13 @@ async fn run_secure_update_async(
         let updater = build_cached_update_downloader(resolver)?;
         (updater, check)
     } else {
-        check_secure_update(
-            current_version().to_string(),
-            UpdateTarget::new(current_target()),
-        )
-        .await
-        .context("failed to resolve signed release")?
+        tokio::select! {
+            resolved = check_secure_update(
+                current_version().to_string(),
+                UpdateTarget::new(current_target()),
+            ) => resolved.context("failed to resolve signed release")?,
+            () = wait_cancelled(cancel.clone()) => return Err(anyhow!("update check cancelled")),
+        }
     };
     let asset = preferred_secure_app_asset(&check.manifest);
     let tag = display_manifest_tag(&check.manifest);
@@ -286,20 +321,21 @@ async fn run_secure_update_async(
                 .lock()
                 .map_err(|_| anyhow!("update selection lock poisoned"))? =
                 Some((reference, updater.resolver().clone(), check.clone()));
-            let temp_dir = create_temp_dir("iris-update")?;
-            let destination =
-                selected_download_path(download_dir.as_deref(), &asset.name, &temp_dir)?;
-            let downloaded = updater
-                .download(
+            let destination = selected_download_path(download_dir.as_deref(), &asset.name)?;
+            let downloaded = tokio::select! {
+                res = updater.download(
                     &check,
                     DownloadOptions {
                         progress_chunk: Some(UPDATE_PROGRESS_CHUNK),
                         ..DownloadOptions::default()
                     },
                     on_event,
-                )
-                .await
-                .with_context(|| format!("failed to download verified update {}", asset.name))?;
+                ) => res.with_context(|| format!("failed to download verified update {}", asset.name))?,
+                () = wait_cancelled(cancel.clone()) => return Err(anyhow!("update download cancelled")),
+            };
+            if is_cancelled(cancel.as_deref()) {
+                return Err(anyhow!("update download cancelled"));
+            }
             write_downloaded_asset(&destination, &downloaded.bytes)?;
             Ok(update_result(
                 available,
@@ -318,8 +354,9 @@ fn run_manifest_update(
     operation: UpdateOperation,
     manifest_url: &str,
     on_event: Option<&DownloadCallback>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<IrisDesktopUpdateResult> {
-    let selection = manifest_selection(manifest_url)?;
+    let selection = manifest_selection(manifest_url, cancel)?;
     match operation {
         UpdateOperation::Check => Ok(update_result(
             selection.update_available,
@@ -341,10 +378,8 @@ fn run_manifest_update(
                     current_target()
                 ));
             };
-            let temp_dir = create_temp_dir("iris-update")?;
-            let destination =
-                selected_download_path(download_dir.as_deref(), &asset.name, &temp_dir)?;
-            download_asset(asset_url, &destination, on_event)?;
+            let destination = selected_download_path(download_dir.as_deref(), &asset.name)?;
+            download_asset(asset_url, &destination, on_event, cancel)?;
             Ok(update_result(
                 selection.update_available,
                 &selection.manifest.tag,
@@ -382,8 +417,11 @@ fn update_result(
     }
 }
 
-fn manifest_selection(manifest_url: &str) -> Result<SelectedManifestAsset> {
-    let manifest = fetch_manifest(manifest_url)?;
+fn manifest_selection(
+    manifest_url: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<SelectedManifestAsset> {
+    let manifest = fetch_manifest(manifest_url, cancel)?;
     let asset = preferred_app_asset(&manifest.assets);
     let asset_url = asset
         .as_ref()
@@ -397,8 +435,8 @@ fn manifest_selection(manifest_url: &str) -> Result<SelectedManifestAsset> {
     })
 }
 
-fn fetch_manifest(url: &str) -> Result<ReleaseManifest> {
-    let bytes = read_url(url, UPDATE_MANIFEST_TIMEOUT_SECS)
+fn fetch_manifest(url: &str, cancel: Option<&AtomicBool>) -> Result<ReleaseManifest> {
+    let bytes = read_url(url, UPDATE_MANIFEST_TIMEOUT_SECS, cancel)
         .with_context(|| format!("failed to fetch release manifest from {url}"))?;
     serde_json::from_slice(&bytes).context("failed to parse release manifest")
 }
@@ -525,23 +563,96 @@ fn manifest_asset_url(manifest_url: &str, path: &str) -> String {
     format!("{}/{}", base, path.trim_start_matches('/'))
 }
 
+pub(super) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+/// Spawn a subprocess with piped stdout/stderr and kill+reap it promptly if
+/// `cancel` is triggered (e.g., on timeout) so abandoned attempts never race
+/// subsequent retries.
+pub(super) fn run_command_cancellable(
+    command: &mut Command,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    if is_cancelled(cancel) {
+        return Err(anyhow!("operation cancelled"));
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if is_cancelled(cancel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(anyhow!("operation cancelled"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn download_asset(
     url: &str,
     destination: &Path,
     on_event: Option<&DownloadCallback>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    if is_cancelled(cancel) {
+        return Err(anyhow!("update download cancelled"));
+    }
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
+    let part = unique_part_path(destination);
     if let Some(path) = local_file_url_path(url)? {
-        return copy_with_progress(&path, destination, on_event).with_context(|| {
+        let copied = copy_with_progress(&path, &part, on_event, cancel).with_context(|| {
             format!(
                 "failed to copy update from {} to {}",
                 path.display(),
                 destination.display()
             )
         });
+        if let Err(error) = copied {
+            let _ = fs::remove_file(&part);
+            return Err(error);
+        }
+        if is_cancelled(cancel) {
+            let _ = fs::remove_file(&part);
+            return Err(anyhow!("update download cancelled"));
+        }
+        return replace_file_atomically(&part, destination);
     }
     let emit = |event| {
         if let Some(on_event) = on_event {
@@ -551,20 +662,28 @@ fn download_asset(
     emit(DownloadEvent::Started {
         content_length: None,
     });
-    let output = curl_command(url, UPDATE_DOWNLOAD_TIMEOUT_SECS)?
-        .arg("-o")
-        .arg(destination)
-        .arg("--")
-        .arg(url)
-        .output()
-        .with_context(|| format!("failed to run curl for {url}"))?;
+    let mut cmd = curl_command(url, UPDATE_DOWNLOAD_TIMEOUT_SECS)?;
+    cmd.arg("-o").arg(&part).arg("--").arg(url);
+    let output = match run_command_cancellable(&mut cmd, cancel) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = fs::remove_file(&part);
+            return Err(error).with_context(|| format!("failed to run curl for {url}"));
+        }
+    };
     if !output.status.success() {
+        let _ = fs::remove_file(&part);
         return Err(anyhow!(
             "{}",
             command_error("update download failed", &output)
         ));
     }
-    let total = fs::metadata(destination).map_or(0, |meta| meta.len());
+    if is_cancelled(cancel) {
+        let _ = fs::remove_file(&part);
+        return Err(anyhow!("update download cancelled"));
+    }
+    let total = fs::metadata(&part).map_or(0, |meta| meta.len());
+    replace_file_atomically(&part, destination)?;
     emit(DownloadEvent::Finished { total });
     Ok(())
 }
@@ -574,6 +693,7 @@ fn copy_with_progress(
     source: &Path,
     destination: &Path,
     on_event: Option<&DownloadCallback>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     let emit = |event| {
@@ -581,7 +701,13 @@ fn copy_with_progress(
             on_event(event);
         }
     };
+    if is_cancelled(cancel) {
+        return Err(anyhow!("update download cancelled"));
+    }
     let input = fs::File::open(source)?;
+    if is_cancelled(cancel) {
+        return Err(anyhow!("update download cancelled"));
+    }
     let length = input.metadata()?.len();
     emit(DownloadEvent::Started {
         content_length: (length > 0).then_some(length),
@@ -590,9 +716,15 @@ fn copy_with_progress(
     let mut reader = BufReader::with_capacity(256 * 1024, input);
     let mut copied = 0u64;
     loop {
+        if is_cancelled(cancel) {
+            return Err(anyhow!("update download cancelled"));
+        }
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
             break;
+        }
+        if is_cancelled(cancel) {
+            return Err(anyhow!("update download cancelled"));
         }
         output.write_all(chunk)?;
         let read = chunk.len();
@@ -603,19 +735,24 @@ fn copy_with_progress(
             downloaded: copied,
         });
     }
+    if is_cancelled(cancel) {
+        return Err(anyhow!("update download cancelled"));
+    }
     output.flush()?;
     emit(DownloadEvent::Finished { total: copied });
     Ok(())
 }
 
-fn read_url(url: &str, max_time: &str) -> Result<Vec<u8>> {
+fn read_url(url: &str, max_time: &str, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
+    if is_cancelled(cancel) {
+        return Err(anyhow!("update check cancelled"));
+    }
     if let Some(path) = local_file_url_path(url)? {
         return fs::read(&path).with_context(|| format!("failed to read {}", path.display()));
     }
-    let output = curl_command(url, max_time)?
-        .arg("--")
-        .arg(url)
-        .output()
+    let mut cmd = curl_command(url, max_time)?;
+    cmd.arg("--").arg(url);
+    let output = run_command_cancellable(&mut cmd, cancel)
         .with_context(|| format!("failed to run curl for {url}"))?;
     if !output.status.success() {
         return Err(anyhow!("{}", command_error("update check failed", &output)));
@@ -669,23 +806,49 @@ fn curl_command(url: &str, max_time: &str) -> Result<Command> {
     Ok(command)
 }
 
-fn selected_download_path(
-    download_dir: Option<&Path>,
-    asset_name: &str,
-    temp_dir: &Path,
-) -> Result<PathBuf> {
+fn selected_download_path(download_dir: Option<&Path>, asset_name: &str) -> Result<PathBuf> {
     let file_name = safe_file_name(asset_name);
-    let parent = download_dir
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-        })
-        .unwrap_or_else(|| temp_dir.to_path_buf());
+    let parent = match download_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => match std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        {
+            Some(dir) => dir,
+            None => create_temp_dir("iris-update")?,
+        },
+    };
     fs::create_dir_all(&parent)
         .with_context(|| format!("failed to create {}", parent.display()))?;
     Ok(parent.join(file_name))
+}
+
+fn unique_part_path(destination: &Path) -> PathBuf {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let name = destination
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("iris-update");
+    let nonce = DOWNLOAD_ATTEMPT_NONCE.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{name}.part-{}-{nonce}", std::process::id()))
+}
+
+pub(super) fn replace_file_atomically(part: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if destination.exists() {
+        let _ = fs::remove_file(destination);
+    }
+    if let Err(error) = fs::rename(part, destination) {
+        let _ = fs::remove_file(part);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to finalize downloaded update {} -> {}",
+                part.display(),
+                destination.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 fn write_downloaded_asset(destination: &Path, bytes: &[u8]) -> Result<()> {
@@ -693,12 +856,17 @@ fn write_downloaded_asset(destination: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    fs::write(destination, bytes).with_context(|| {
-        format!(
-            "failed to write verified update to {}",
-            destination.display()
-        )
-    })
+    let part = unique_part_path(destination);
+    if let Err(error) = fs::write(&part, bytes) {
+        let _ = fs::remove_file(&part);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to write verified update to {}",
+                destination.display()
+            )
+        });
+    }
+    replace_file_atomically(&part, destination)
 }
 
 fn current_version() -> &'static str {
@@ -850,6 +1018,45 @@ mod tests {
             UpdateSource::Auto,
             Some("  "),
         ));
+    }
+
+    #[test]
+    fn download_uses_atomic_unique_part_and_cancellation_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = selected_download_path(Some(dir.path()), "iris-chat.tar.gz").unwrap();
+        assert_eq!(dest, dir.path().join("iris-chat.tar.gz"));
+
+        let source = dir.path().join("source.bin");
+        fs::write(&source, b"verified-payload").unwrap();
+        let cancel = AtomicBool::new(true);
+        let source_url = url::Url::from_file_path(&source).unwrap().to_string();
+        assert!(download_asset(&source_url, &dest, None, Some(&cancel)).is_err());
+        assert!(!dest.exists());
+        assert!(
+            fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(".part-")),
+            "cancelled download must not leave .part files behind"
+        );
+
+        #[cfg(unix)]
+        {
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let trigger = Arc::clone(&cancel_flag);
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                trigger.store(true, Ordering::Release);
+            });
+            let started = std::time::Instant::now();
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            let err = run_command_cancellable(&mut cmd, Some(&cancel_flag))
+                .expect_err("cancelled subprocess must fail promptly");
+            killer.join().unwrap();
+            assert!(err.to_string().contains("cancelled"));
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
     }
 }
 

@@ -306,28 +306,85 @@ fn camera_format(formats: &[CameraFormat]) -> Option<CameraFormat> {
             )
         })
 }
+const CAMERA_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+trait CameraCapture {
+    fn open(&mut self) -> Result<(), &'static str>;
+    fn next_frame(&mut self) -> Result<image::RgbImage, &'static str>;
+    fn close(&mut self);
+    fn is_open(&self) -> bool;
+}
+
+#[derive(Default)]
+struct SystemCamera {
+    camera: Option<Camera>,
+}
+
+impl CameraCapture for SystemCamera {
+    fn open(&mut self) -> Result<(), &'static str> {
+        let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
+        let cam = Camera::new(CameraIndex::Index(0), format)
+            .and_then(|mut c| {
+                if let Ok(formats) = c.compatible_camera_formats() {
+                    if let Some(format) = camera_format(&formats) {
+                        c.set_camera_requset(RequestedFormat::new::<RgbFormat>(
+                            RequestedFormatType::Exact(format),
+                        ))?;
+                    }
+                }
+                c.open_stream()?;
+                Ok(c)
+            })
+            .map_err(|_| "Couldn’t open the camera.")?;
+        self.camera = Some(cam);
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<image::RgbImage, &'static str> {
+        let cam = self.camera.as_mut().ok_or("Couldn’t read the camera.")?;
+        cam.frame()
+            .and_then(|frame| frame.decode_image::<RgbFormat>())
+            .map_err(|_| "Couldn’t read the camera.")
+    }
+
+    fn close(&mut self) {
+        if let Some(mut camera) = self.camera.take() {
+            let _ = camera.stop_stream();
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.camera.is_some()
+    }
+}
+
 fn run_camera(shared: Arc<Shared>) {
-    let mut camera: Option<Camera> = None;
+    run_camera_with(shared, SystemCamera::default());
+}
+
+fn run_camera_with<C: CameraCapture>(shared: Arc<Shared>, mut camera: C) {
     let mut encoder: Option<VideoEncoder> = None;
     let began = Instant::now();
     let mut pacer = video::FramePacer::default();
     let mut last_key = Instant::now() - Duration::from_secs(1);
     let mut generation = 0;
     let mut capture_generation = u64::MAX;
+    let mut camera_retry_at: Option<Instant> = None;
+    let mut failed_camera_generation: Option<u64> = None;
     while !shared.stopped.load(Ordering::Acquire) {
         let Some(s) = shared.settings() else { break };
         if !s.video {
-            if let Some(mut camera) = camera.take() {
-                let _ = camera.stop_stream();
-            }
+            camera.close();
             encoder = None;
+            camera_retry_at = None;
+            failed_camera_generation = None;
             thread::sleep(Duration::from_millis(20));
             continue;
         }
         let rgb = if s.external_video {
-            if let Some(mut old) = camera.take() {
-                let _ = old.stop_stream();
-            }
+            camera.close();
+            camera_retry_at = None;
+            failed_camera_generation = None;
             let frame = shared
                 .external_frame
                 .lock()
@@ -339,35 +396,37 @@ fn run_camera(shared: Arc<Shared>) {
             };
             frame
         } else {
-            if camera.is_none() {
-                let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
-                match Camera::new(CameraIndex::Index(0), format).and_then(|mut c| {
-                    if let Ok(formats) = c.compatible_camera_formats() {
-                        if let Some(format) = camera_format(&formats) {
-                            c.set_camera_requset(RequestedFormat::new::<RgbFormat>(
-                                RequestedFormatType::Exact(format),
-                            ))?;
-                        }
-                    }
-                    c.open_stream()?;
-                    Ok(c)
-                }) {
-                    Ok(c) => camera = Some(c),
-                    Err(_) => {
-                        shared.fail("Couldn’t open the camera.");
-                        return;
-                    }
+            if camera_retry_at.is_some_and(|at| Instant::now() < at)
+                && failed_camera_generation == Some(s.generation)
+            {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            if !camera.is_open() {
+                if let Err(reason) = camera.open() {
+                    // Preserve the call and keep the video loop alive so audio and
+                    // screen sharing remain usable when a webcam is absent or busy.
+                    crate::perflog!("desktop_call.camera.open_failed reason={reason}");
+                    camera.close();
+                    camera_retry_at = Some(Instant::now() + CAMERA_RETRY_BACKOFF);
+                    failed_camera_generation = Some(s.generation);
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
             }
-            let Some(cam) = camera.as_mut() else { continue };
-            match cam
-                .frame()
-                .and_then(|frame| frame.decode_image::<RgbFormat>())
-            {
-                Ok(frame) => frame,
-                Err(_) => {
-                    shared.fail("Couldn’t read the camera.");
-                    return;
+            match camera.next_frame() {
+                Ok(frame) => {
+                    camera_retry_at = None;
+                    failed_camera_generation = None;
+                    frame
+                }
+                Err(reason) => {
+                    crate::perflog!("desktop_call.camera.read_failed reason={reason}");
+                    camera.close();
+                    camera_retry_at = Some(Instant::now() + CAMERA_RETRY_BACKOFF);
+                    failed_camera_generation = Some(s.generation);
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
             }
         };
@@ -393,6 +452,7 @@ fn run_camera(shared: Arc<Shared>) {
         }
         let Some(enc) = encoder.as_mut() else {
             shared.fail("Couldn’t start call video.");
+            camera.close();
             return;
         };
         match enc.encode(scaled.as_raw(), w, h, s.bitrate, key) {
@@ -419,9 +479,7 @@ fn run_camera(shared: Arc<Shared>) {
             },
         );
     }
-    if let Some(mut camera) = camera {
-        let _ = camera.stop_stream();
-    }
+    camera.close();
 }
 
 fn local_preview_rgba(image: &image::RgbImage, mirror: bool) -> Vec<u8> {
@@ -844,3 +902,94 @@ fn run_audio(shared: &Arc<Shared>, incoming: flume::Receiver<Incoming>) -> Resul
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod camera_resilience_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FailingCamera {
+        open_attempts: Arc<AtomicUsize>,
+        fail_open: bool,
+        opened: bool,
+    }
+
+    impl CameraCapture for FailingCamera {
+        fn open(&mut self) -> Result<(), &'static str> {
+            self.open_attempts.fetch_add(1, Ordering::AcqRel);
+            if self.fail_open {
+                Err("no camera")
+            } else {
+                self.opened = true;
+                Ok(())
+            }
+        }
+
+        fn next_frame(&mut self) -> Result<image::RgbImage, &'static str> {
+            Err("camera disconnected")
+        }
+
+        fn close(&mut self) {
+            self.opened = false;
+        }
+
+        fn is_open(&self) -> bool {
+            self.opened
+        }
+    }
+
+    #[test]
+    fn camera_open_and_read_failures_preserve_call_and_screen_share_loop() {
+        for fail_open in [true, false] {
+            let e = Engine::create(false);
+            e.configure(true, true, 500_000, 1);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let worker = {
+                let state = e.shared.clone();
+                let open_attempts = attempts.clone();
+                thread::spawn(move || {
+                    run_camera_with(
+                        state,
+                        FailingCamera {
+                            open_attempts,
+                            fail_open,
+                            opened: false,
+                        },
+                    )
+                })
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while attempts.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(attempts.load(Ordering::Acquire) >= 1);
+            // Camera failure must NOT emit a fatal call-ending Error event.
+            assert!(!e
+                .poll()
+                .iter()
+                .any(|ev| matches!(ev, DesktopCallEvent::Error { .. })));
+
+            // Switching to screen share must still encode H.264 on the surviving loop.
+            e.set_external_video(true);
+            e.submit_video_frame(64, 32, [30, 140, 220, 255].repeat(64 * 32));
+            let mut encoded = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !encoded && Instant::now() < deadline {
+                for ev in e.poll() {
+                    assert!(!matches!(ev, DesktopCallEvent::Error { .. }));
+                    if matches!(ev, DesktopCallEvent::Encoded { kind: 2, .. }) {
+                        encoded = true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            e.stop();
+            worker.join().unwrap();
+            assert!(
+                encoded,
+                "screen share must remain functional after camera failure (fail_open={fail_open})"
+            );
+        }
+    }
+}

@@ -112,8 +112,18 @@ impl AppCore {
                     }
                     return;
                 }
-                // Deterministic glare resolution when both contacts call at once.
-                if active.outgoing && active.owner == owner && signal.call_id < active.id {
+                let connected = self
+                    .state
+                    .call
+                    .as_ref()
+                    .is_some_and(|c| c.phase == "connected");
+                // Deterministic glare resolution when both contacts call at once
+                // (only while the outgoing call is still ringing/unanswered).
+                if active.outgoing
+                    && !connected
+                    && active.owner == owner
+                    && signal.call_id < active.id
+                {
                     self.finish_call("Call ended");
                 } else {
                     self.call_signal(
@@ -289,5 +299,96 @@ impl AppCore {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected_outgoing_fixture() -> (AppCore, String, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = AppCore::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(RwLock::new(AppState::empty())),
+        );
+        let local_owner = Keys::generate();
+        let local_device = Keys::generate();
+        core.logged_in = Some(LoggedInState {
+            owner_pubkey: local_owner.public_key(),
+            owner_keys: Some(local_owner),
+            device_keys: local_device.clone(),
+            client: Client::new(local_device),
+            relay_urls: Vec::new(),
+            authorization_state: LocalAuthorizationState::Authorized,
+        });
+        let owner = Keys::generate().public_key().to_hex();
+        let device = Keys::generate().public_key().to_hex();
+        core.app_keys.insert(
+            owner.clone(),
+            KnownAppKeys {
+                owner_pubkey_hex: owner.clone(),
+                created_at_secs: 1,
+                devices: vec![KnownAppKeyDevice {
+                    identity_pubkey_hex: device.clone(),
+                    created_at_secs: 1,
+                    device_label: None,
+                    client_label: None,
+                    label_updated_at_secs: 0,
+                }],
+            },
+        );
+        core.preferences.accepted_owner_pubkeys.push(owner.clone());
+        core.ensure_thread_record(&owner, unix_now().get());
+        (core, owner, device, dir)
+    }
+
+    #[test]
+    fn connected_outgoing_call_ignores_glare_offer_with_smaller_call_id() {
+        let (mut core, owner, device, _dir) = connected_outgoing_fixture();
+        let outgoing_id = "ff".repeat(16);
+        let smaller_id = "00".repeat(16);
+
+        core.install_call(
+            outgoing_id.clone(),
+            owner.clone(),
+            vec![device.clone()],
+            None,
+            false,
+            false,
+            true,
+        );
+        let answer = serde_json::to_vec(&Signal::new("answer", &outgoing_id, false, false)).unwrap();
+        core.handle_call_packet(&device, PORT, &answer);
+        assert_eq!(core.state.call.as_ref().unwrap().phase, "connected");
+
+        // A late/glare offer with smaller call_id must NOT drop an already-connected call.
+        let late_offer =
+            serde_json::to_vec(&Signal::new("offer", &smaller_id, false, false)).unwrap();
+        core.handle_call_packet(&device, PORT, &late_offer);
+        assert_eq!(core.state.call.as_ref().unwrap().phase, "connected");
+        assert_eq!(core.calls.active.as_ref().unwrap().id, outgoing_id);
+        assert!(core.calls.ended.iter().any(|(id, _)| id == &smaller_id));
+
+        // While still unanswered/ringing, deterministic glare still yields to smaller call_id.
+        core.finish_call("Call ended");
+        let ringing_id = "ee".repeat(16);
+        let winning_id = "11".repeat(16);
+        core.install_call(
+            ringing_id,
+            owner,
+            vec![device.clone()],
+            None,
+            false,
+            false,
+            true,
+        );
+        let glare_offer =
+            serde_json::to_vec(&Signal::new("offer", &winning_id, false, false)).unwrap();
+        core.handle_call_packet(&device, PORT, &glare_offer);
+        assert_eq!(core.calls.active.as_ref().unwrap().id, winning_id);
+        assert_eq!(core.state.call.as_ref().unwrap().phase, "incoming");
     }
 }

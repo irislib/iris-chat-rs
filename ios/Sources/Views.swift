@@ -9,6 +9,7 @@ import AppKit
 import UIKit
 #endif
 #if canImport(PhotosUI)
+import CoreTransferable
 import PhotosUI
 #endif
 
@@ -181,11 +182,101 @@ struct IrisCameraImagePicker: UIViewControllerRepresentable {
 #endif
 
 #if canImport(PhotosUI)
-func loadPickedPhotoItem(_ item: PhotosPickerItem, directoryName: String) async -> URL? {
-    guard let data = try? await item.loadTransferable(type: Data.self) else {
+func irisPickedMediaExtension(
+    transferredURL: URL?,
+    supportedContentTypes: [UTType]
+) -> String {
+    if let ext = transferredURL?.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines),
+       !ext.isEmpty {
+        return ext.lowercased()
+    }
+    for type in supportedContentTypes {
+        if let ext = type.preferredFilenameExtension?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ext.isEmpty {
+            return ext.lowercased()
+        }
+    }
+    if supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .audiovisualContent) }) {
+        return "mov"
+    }
+    if supportedContentTypes.contains(where: { $0.conforms(to: .image) }) {
+        return "jpg"
+    }
+    return "bin"
+}
+
+private struct IrisPickedMediaFile: Transferable, Sendable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .item) { received in
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("iris-media-imports", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let ext = received.file.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            let filename = ext.isEmpty ? UUID().uuidString : "\(UUID().uuidString).\(ext)"
+            let destination = directory.appendingPathComponent(filename)
+            try FileManager.default.copyItem(at: received.file, to: destination)
+            return Self(url: destination)
+        }
+    }
+}
+
+func irisPreparePickedMediaFile(
+    at sourceURL: URL,
+    supportedContentTypes: [UTType],
+    directoryName: String,
+    fileManager: FileManager = .default
+) -> URL? {
+    defer { try? fileManager.removeItem(at: sourceURL) }
+    let ext = irisPickedMediaExtension(
+        transferredURL: sourceURL,
+        supportedContentTypes: supportedContentTypes
+    )
+    let directory = fileManager.temporaryDirectory
+        .appendingPathComponent(directoryName, isDirectory: true)
+    do {
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let probeFilename = "picked.\(ext)"
+        if let photo = try irisSharedPhotoForConversion(at: sourceURL, filename: probeFilename) {
+            let destination = directory.appendingPathComponent("\(UUID().uuidString).jpg")
+            do {
+                try irisWriteSharedPhoto(photo, to: destination)
+                return destination
+            } catch {
+                try? fileManager.removeItem(at: destination)
+                return nil
+            }
+        }
+        let destination = directory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        try fileManager.moveItem(at: sourceURL, to: destination)
+        return destination
+    } catch {
         return nil
     }
-    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+}
+
+func loadPickedPhotoItem(_ item: PhotosPickerItem, directoryName: String) async -> URL? {
+    if let transferred = try? await item.loadTransferable(type: IrisPickedMediaFile.self) {
+        return irisPreparePickedMediaFile(
+            at: transferred.url,
+            supportedContentTypes: item.supportedContentTypes,
+            directoryName: directoryName
+        )
+    }
+    // Never load videos into RAM via Data.self; only allow a Data fallback for
+    // non-video items when a file representation is unavailable.
+    let isVideo = item.supportedContentTypes.contains {
+        $0.conforms(to: .movie) || $0.conforms(to: .audiovisualContent)
+    }
+    guard !isVideo,
+          let data = try? await item.loadTransferable(type: Data.self) else {
+        return nil
+    }
+    let ext = irisPickedMediaExtension(
+        transferredURL: nil,
+        supportedContentTypes: item.supportedContentTypes
+    )
     guard let prepared = irisPreparePickedPhoto(data: data, filenameExtension: ext) else {
         return nil
     }

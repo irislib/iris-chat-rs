@@ -22,6 +22,13 @@ pub(super) fn save(db: &SharedConnection, record: &Record) -> Result<(), String>
     Ok(())
 }
 
+pub(super) fn delete(db: &SharedConnection, id: &str) -> Result<(), String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM direct_file_transfers WHERE id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// A process/transport restart cannot replay an already accepted capability.
 pub(super) fn all(db: &SharedConnection) -> Result<Vec<Record>, String> {
     let records = {
@@ -52,6 +59,9 @@ pub(super) fn interrupt(db: &SharedConnection, preserve_unregistered: bool) -> R
         if active(&record.status) && !(preserve_unregistered && unregistered) {
             record.status = DirectFileTransferStatus::Unavailable;
             record.error = Some("Transfer interrupted. Send the files again.".into());
+            if record.is_sender {
+                record.paths.clear();
+            }
             save(db, &record)?;
         }
     }

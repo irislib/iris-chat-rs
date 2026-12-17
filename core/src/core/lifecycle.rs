@@ -67,7 +67,7 @@ impl AppCore {
         let active_core_lock = ActiveCoreLock::try_acquire(&data_dir).ok().flatten();
         let mut app_store = AppStore::new(open_database(&data_dir)?);
         let observed_external_write_version = app_store.external_write_version().unwrap_or(0);
-        direct_files::interrupt_stored(&app_store.shared());
+        direct_files::interrupt_stored(&app_store.shared(), &data_dir);
 
         let mut state = AppState::empty();
         if let Some(persisted_preferences) = app_store.load_preferences_snapshot()? {
@@ -528,6 +528,13 @@ impl AppCore {
     }
 
     pub(super) fn handle_internal(&mut self, event: InternalEvent) {
+        match &event {
+            InternalEvent::FipsNearbyPacket { .. } => self.release_nearby_rx_budget(),
+            InternalEvent::GroupCallPacket { call_id, .. } => {
+                self.release_group_call_rx_budget(call_id);
+            }
+            _ => {}
+        }
         self.observe_fips_nearby_packet_arrival(&event);
         if self.suspended && !self.admit_background_ble_event(&event) {
             self.defer_background_ble_event(event);

@@ -162,26 +162,43 @@ public sealed partial class AppManager
     }
 
     // The installer replaces files this process holds open, so the app
-    // closes once the installer has started. If it cannot start, the core
-    // shows why and offers Retry.
+    // closes once the installer has started. For Haps-managed relaunches the
+    // core has already started the updater and leaves installerPath empty.
+    // If an explicit installer cannot start, the core shows why and offers Retry.
     private void StartInstallerAndQuit(string? installerPath)
     {
         if (UpdateService.SkipOpen) return;
+        CompleteUpdateHandoff(
+            installerPath,
+            path => _ = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }),
+            () => Application.Current?.Shutdown(),
+            error =>
+            {
+                _updateHandoffStarted = false;
+                _updater?.InstallerFailed(error.Message);
+            });
+    }
+
+    public static bool CompleteUpdateHandoff(
+        string? installerPath,
+        Action<string> launchInstaller,
+        Action shutdown,
+        Action<Exception> onLaunchError)
+    {
         try
         {
-            if (string.IsNullOrWhiteSpace(installerPath))
+            if (!string.IsNullOrWhiteSpace(installerPath))
             {
-                throw new InvalidOperationException("The installer was not found.");
+                launchInstaller(installerPath);
             }
-            _ = Process.Start(new ProcessStartInfo(installerPath) { UseShellExecute = true });
         }
         catch (Exception error)
         {
-            _updateHandoffStarted = false;
-            _updater?.InstallerFailed(error.Message);
-            return;
+            onLaunchError(error);
+            return false;
         }
-        Application.Current.Shutdown();
+        shutdown();
+        return true;
     }
 
     private FfiDesktopUpdater? CreateUpdaterSafely()

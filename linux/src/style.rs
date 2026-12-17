@@ -156,6 +156,18 @@ const CUSTOM_CSS: &str = r#"
 .iris-update-status {
     font-weight: 600;
 }
+box.iris-album-overflow {
+    background-color: rgba(0, 0, 0, 0.45);
+    border-radius: 4px;
+}
+label.iris-album-overflow-label {
+    color: #fff;
+    font-weight: 700;
+    font-size: 18pt;
+}
+box.iris-image-viewer-stage {
+    background-color: #000;
+}
 "#;
 
 pub(crate) fn install_css() {

@@ -79,11 +79,55 @@ internal static class Program
             });
             window.Content = column; window.Show(); Pump();
             Save(window, Path.Combine(output, "direct-file-states.png"));
+            VerifySafetyAndUpdates(output);
             Console.WriteLine("PASS: WPF direct multi-file review, submit routing, own-device acceptance, progress/completion controls");
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
         finally { window.Close(); }
+    }
+
+    private static void VerifySafetyAndUpdates(string output)
+    {
+        var max = DateTimeOffset.FromUnixTimeSeconds((long)SafeUnixTime.MaxUnixTimeSeconds);
+        Check(SafeUnixTime.FromUnixTimeSeconds(ulong.MaxValue) == max, "ulong.MaxValue clamps safely");
+        Check(SafeUnixTime.FromUnixTimeSeconds(300000000000UL) == max, "Out-of-range peer timestamp clamps safely");
+        Check(SafeUnixTime.FromUnixTimeSeconds(0UL) == DateTimeOffset.UnixEpoch, "Zero timestamp maps to Unix epoch");
+        Check(SafeUnixTime.FromUnixTimeSeconds(1700000000UL) == DateTimeOffset.FromUnixTimeSeconds(1700000000L), "Normal timestamp preserved");
+        _ = SafeUnixTime.FromUnixTimeSeconds(ulong.MaxValue).LocalDateTime;
+
+        string? launched = null;
+        var shutdownCount = 0;
+        Exception? launchError = null;
+        Check(AppManager.CompleteUpdateHandoff(null, p => launched = p, () => shutdownCount++, e => launchError = e), "Haps relaunch succeeds without installer path");
+        Check(launched == null && shutdownCount == 1 && launchError == null, "Haps relaunch skips Process.Start and shuts down");
+        Check(AppManager.CompleteUpdateHandoff(@"C:\Temp\setup.exe", p => launched = p, () => shutdownCount++, e => launchError = e), "Installer handoff launches and shuts down");
+        Check(launched == @"C:\Temp\setup.exe" && shutdownCount == 2 && launchError == null, "Installer path is passed to launcher before shutdown");
+        Check(!AppManager.CompleteUpdateHandoff(@"C:\Temp\broken.exe", _ => throw new InvalidOperationException("boom"), () => shutdownCount++, e => launchError = e), "Failed launch reports error");
+        Check(shutdownCount == 2 && launchError?.Message == "boom", "Failed launch does not shut down");
+
+        Check(HashtreeAttachmentCache.SanitizeFileName("invoice.msix .") == "invoice.msix", "Trailing space-dot stripped cleanly");
+        Check(HashtreeAttachmentCache.SanitizeFileName("CON.txt") == "_CON.txt" && HashtreeAttachmentCache.SanitizeFileName("con") == "_con", "Reserved Windows device names guarded");
+        Check(!PlatformDocumentOpener.CanOpenDirectly("invoice.msix") && !PlatformDocumentOpener.CanOpenDirectly("invoice.msix ."), ".msix blocked from direct ShellExecute");
+        Check(!PlatformDocumentOpener.CanOpenDirectly("evil.settingcontent-ms") && !PlatformDocumentOpener.CanOpenDirectly("payload.exe"), "Shell/executable extensions blocked from direct ShellExecute");
+        Check(PlatformDocumentOpener.CanOpenDirectly("photo.png") && PlatformDocumentOpener.CanOpenDirectly("report.pdf") && PlatformDocumentOpener.CanOpenDirectly("notes.txt"), "Safe preview extensions allowed");
+
+        var cacheDir = Path.Combine(output, "motw-cache-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var cache = new HashtreeAttachmentCache(cacheDir);
+            var att = new MessageAttachmentSnapshot(uploadedUrls: Array.Empty<string>(), nhash: "nhash1test",
+                filename: "invoice.msix .", filenameEncoded: "invoice.msix%20.", htreeUrl: "htree://nhash1test/invoice.msix",
+                isImage: false, isVideo: false, isAudio: false);
+            var cachedPath = cache.GetCachedAttachmentPath(att, new byte[] { 1, 2, 3, 4 }, cache.Generation);
+            Check(cachedPath != null && cachedPath.EndsWith("-invoice.msix", StringComparison.OrdinalIgnoreCase), "Cached file name has no trailing space/dot bypass");
+            Check(File.ReadAllText(cachedPath! + ":Zone.Identifier").Contains("ZoneId=3", StringComparison.Ordinal), "Mark-of-the-Web Zone.Identifier written on canonical path");
+        }
+        finally
+        {
+            if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
+        }
+        Console.WriteLine("PASS: SafeUnixTime clamping, Haps/installer update handoff, MotW sanitization and safe-preview opener allowlist");
     }
 
     private static bool Has(DependencyObject root, string id)

@@ -41,35 +41,42 @@ pub fn install_hover_actions(
         focus_inside: Cell::new(false),
         open_popovers: Cell::new(0),
     });
-    let menu = build_message_popover(message, chat, manager);
-    menu.set_widget_name("messageActionsMenu");
-    menu.set_parent(bubble);
-    retain_while_open(&menu, &reveal);
+    let removed_group = is_removed_group(chat);
+    let menu_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(bubble);
+    let open_menu: Rc<dyn Fn(Option<(f64, f64)>)> = {
+        let bubble = bubble.downgrade();
+        let message = message.clone();
+        let manager = manager.clone();
+        let reveal = reveal.clone();
+        let menu_slot = menu_slot.clone();
+        Rc::new(move |point| {
+            let Some(bubble) = bubble.upgrade() else {
+                return;
+            };
+            let menu = build_message_popover(&message, removed_group, &manager);
+            menu.set_widget_name("messageActionsMenu");
+            retain_while_open(&menu, &reveal);
+            menu_slot.present(&bubble, &menu, point);
+        })
+    };
 
-    if !message.deleted_for_everyone && !is_removed_group(chat) {
+    if !message.deleted_for_everyone && !removed_group {
         let react = dock_button("face-smile-symbolic", "React", "messageReactButton");
-        let chooser = build_reaction_emoji_popover(message, manager, &menu);
-        chooser.set_widget_name("messageReactionPicker");
-        chooser.set_parent(&react);
-        let cleanup = chooser.downgrade();
-        react.connect_destroy(move |_| {
-            if let Some(chooser) = cleanup.upgrade() {
-                chooser.unparent();
-            }
-        });
-        retain_while_open(&chooser, &reveal);
-        let weak = chooser.downgrade();
-        react.connect_clicked(move |_| {
-            if let Some(chooser) = weak.upgrade() {
-                chooser.popup();
-            }
+        let chooser_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(&react);
+        let message = message.clone();
+        let manager = manager.clone();
+        let reveal = reveal.clone();
+        react.connect_clicked(move |react| {
+            let chooser = build_reaction_emoji_popover(&message, &manager, None);
+            chooser.set_widget_name("messageReactionPicker");
+            retain_while_open(&chooser, &reveal);
+            chooser_slot.present(react, &chooser, None);
         });
         dock.append(&react);
     }
 
     let info = dock_button("help-about-symbolic", "Info", "messageInfoButton");
     let target = message.clone();
-    let chat = chat.clone();
     let manager = manager.clone();
     let account = account_identity(&manager.current_state());
     info.connect_clicked(move |button| {
@@ -79,18 +86,13 @@ pub fn install_hover_actions(
         let parent = button
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
-        present_message_info(parent.as_ref(), &target, &chat, &manager);
+        present_message_info(parent.as_ref(), &target, &manager);
     });
     dock.append(&info);
 
     let more = dock_button("view-more-symbolic", "More actions", "messageMoreButton");
-    let weak = menu.downgrade();
-    more.connect_clicked(move |_| {
-        if let Some(menu) = weak.upgrade() {
-            menu.set_pointing_to(None);
-            menu.popup();
-        }
-    });
+    let open_for_more = open_menu.clone();
+    more.connect_clicked(move |_| open_for_more(None));
     dock.append(&more);
 
     let motion = gtk::EventControllerMotion::new();
@@ -123,29 +125,32 @@ pub fn install_hover_actions(
     });
     row.add_controller(focus);
 
-    let weak = menu.downgrade();
+    let open_for_click = open_menu.clone();
     let click = gtk::GestureClick::new();
     click.set_button(3);
-    click.connect_pressed(move |_, _, x, y| popup_at(&weak, x, y));
+    click.connect_pressed(move |gesture, _, x, y| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        open_for_click(Some((x, y)));
+    });
     bubble.add_controller(click);
 
-    let weak = menu.downgrade();
+    let open_for_long = open_menu.clone();
     let long_press = gtk::GestureLongPress::new();
     long_press.set_touch_only(true);
-    long_press.connect_pressed(move |_, x, y| popup_at(&weak, x, y));
+    long_press.connect_pressed(move |gesture, x, y| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        open_for_long(Some((x, y)));
+    });
     bubble.add_controller(long_press);
 
-    let weak = menu.downgrade();
+    let open_for_keys = open_menu;
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         if key == gtk::gdk::Key::Menu
             || (key == gtk::gdk::Key::F10 && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK))
         {
-            if let Some(menu) = weak.upgrade() {
-                menu.set_pointing_to(None);
-                menu.popup();
-                return glib::Propagation::Stop;
-            }
+            open_for_keys(None);
+            return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
     });
@@ -197,13 +202,6 @@ fn retain_while_open(popover: &gtk::Popover, state: &Rc<Reveal>) {
             .set(on_close.open_popovers.get().saturating_sub(1));
         on_close.update();
     });
-}
-
-fn popup_at(popover: &glib::WeakRef<gtk::Popover>, x: f64, y: f64) {
-    if let Some(popover) = popover.upgrade() {
-        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover.popup();
-    }
 }
 
 #[cfg(feature = "ui-tests")]

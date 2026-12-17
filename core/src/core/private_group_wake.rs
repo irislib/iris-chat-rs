@@ -32,6 +32,7 @@ pub(super) fn decode(content: &str) -> Option<Event> {
     if wake.v != 1
         || wake.kind != "group-wake"
         || wake.event.tags.public_keys().next().is_some()
+        || wake.event.verify().is_err()
         || parse_group_sender_key_message_event_unchecked(&wake.event).is_err()
     {
         return None;
@@ -193,6 +194,9 @@ impl AppCore {
     }
 
     pub(super) fn receive_group_data(&mut self, event: &Event) -> bool {
+        if event.verify().is_err() {
+            return true;
+        }
         let source_id = event.id.to_hex();
         let Some(engine) = self.protocol_engine.as_mut() else {
             return false;
@@ -205,10 +209,12 @@ impl AppCore {
             }
         };
         let mut applied = true;
-        for group_event in result.events {
-            self.cache_group_mobile_push_control(&source_id, &group_event);
-            applied &=
-                self.apply_group_decrypted_event_from_outer(group_event, Some(source_id.clone()));
+        for (index, group_event) in result.events.into_iter().enumerate() {
+            let event_source_id = (index < result.source_event_count).then(|| source_id.clone());
+            if let Some(event_source_id) = event_source_id.as_deref() {
+                self.cache_group_mobile_push_control(event_source_id, &group_event);
+            }
+            applied &= self.apply_group_decrypted_event_from_outer(group_event, event_source_id);
         }
         self.process_protocol_engine_effects(result.effects);
         self.request_protocol_subscription_refresh();

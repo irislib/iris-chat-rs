@@ -2,18 +2,28 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+let irisShareExtensionMaxPhotoDimension = 4096
+
+func irisRunningInAppExtension(bundle: Bundle = .main) -> Bool {
+    bundle.bundleURL.pathExtension == "appex"
+}
+
 /// Convert still photos that the shared metadata cleaner cannot rewrite.
 /// Supported containers and videos retain their original encoding. The core
 /// removes private records from the resulting JPEG before any upload.
-func irisPreparePickedPhoto(data: Data, filenameExtension: String) -> (data: Data, filenameExtension: String)? {
-    let source = CGImageSourceCreateWithData(data as CFData, nil)
+func irisPreparePickedPhoto(
+    data: Data,
+    filenameExtension: String,
+    maxPixelDimension: Int? = irisRunningInAppExtension() ? irisShareExtensionMaxPhotoDimension : nil
+) -> (data: Data, filenameExtension: String)? {
+    let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
     guard irisSourceNeedsConversion(source, prefix: data.prefix(16)) || irisPhotoNeedsConversion(filenameExtension) else {
         return (data, filenameExtension)
     }
     guard let source else { return nil }
     let output = NSMutableData()
     guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil),
-          irisWritePhotoAsJPEG(source, to: destination) else { return nil }
+          irisWritePhotoAsJPEG(source, to: destination, maxPixelDimension: maxPixelDimension) else { return nil }
     return (output as Data, "jpg")
 }
 
@@ -59,27 +69,58 @@ func irisSharedPhotoForConversion(at url: URL, filename: String) throws -> CGIma
     return nil
 }
 
-func irisWriteSharedPhoto(_ source: CGImageSource, to url: URL) throws {
-    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil),
-          irisWritePhotoAsJPEG(source, to: destination) else { throw CocoaError(.fileWriteUnknown) }
+func irisWriteSharedPhoto(
+    _ source: CGImageSource,
+    to url: URL,
+    maxPixelDimension: Int? = irisRunningInAppExtension() ? irisShareExtensionMaxPhotoDimension : nil
+) throws {
+    try autoreleasepool {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil),
+              irisWritePhotoAsJPEG(source, to: destination, maxPixelDimension: maxPixelDimension) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
 }
 
-private func irisWritePhotoAsJPEG(_ source: CGImageSource, to destination: CGImageDestination) -> Bool {
-    guard CGImageSourceGetCount(source) == 1,
-          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-          let width = properties[kCGImagePropertyPixelWidth] as? Int,
-          let height = properties[kCGImagePropertyPixelHeight] as? Int,
-          width > 0, height > 0, width <= 32_768, height <= 32_768,
-          width * height <= 100_000_000,
-          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return false }
-    // Build properties from scratch. Do not copy GPS, camera, time, author or
-    // thumbnail dictionaries from the source; orientation is needed for display.
-    let rawOrientation = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
-    let orientation = rawOrientation == 0 ? 1 : rawOrientation
-    guard (1...8).contains(orientation) else { return false }
-    CGImageDestinationAddImage(destination, image, [
-        kCGImageDestinationLossyCompressionQuality: 0.95,
-        kCGImagePropertyOrientation: orientation,
-    ] as CFDictionary)
-    return CGImageDestinationFinalize(destination)
+private func irisWritePhotoAsJPEG(
+    _ source: CGImageSource,
+    to destination: CGImageDestination,
+    maxPixelDimension: Int? = nil
+) -> Bool {
+    autoreleasepool {
+        guard CGImageSourceGetCount(source) == 1,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 32_768, height <= 32_768,
+              width * height <= 100_000_000 else { return false }
+        // Build properties from scratch. Do not copy GPS, camera, time, author or
+        // thumbnail dictionaries from the source; orientation is needed for display.
+        let rawOrientation = (properties[kCGImagePropertyOrientation] as? Int) ?? 1
+        let orientation = rawOrientation == 0 ? 1 : rawOrientation
+        guard (1...8).contains(orientation) else { return false }
+        let image: CGImage?
+        if let cap = maxPixelDimension, cap > 0, max(width, height) > cap {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: cap,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        } else {
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            image = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
+        }
+        guard let image else { return false }
+        CGImageDestinationAddImage(destination, image, [
+            kCGImageDestinationLossyCompressionQuality: 0.95,
+            kCGImagePropertyOrientation: orientation,
+        ] as CFDictionary)
+        return CGImageDestinationFinalize(destination)
+    }
 }

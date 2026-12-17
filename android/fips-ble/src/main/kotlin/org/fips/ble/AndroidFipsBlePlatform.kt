@@ -41,6 +41,10 @@ private val FIPS_SERVICE_UUID: UUID = UUID.fromString("9c90b792-2cc5-42c0-9f87-c
 private val FIPS_BOOTSTRAP_UUID: UUID = UUID.fromString("9c90b793-2cc5-42c0-9f87-c9cc40648f4c")
 private const val MAX_PLATFORM_CONNECTIONS = 64
 private const val MAX_IO_THREADS = MAX_PLATFORM_CONNECTIONS * 2 + 2
+private const val POWER_MODE_DEBOUNCE_MS = 1_500L
+private const val SCAN_THROTTLE_WINDOW_MS = 30_000L
+private const val SCAN_THROTTLE_MAX_STARTS = 4
+private const val MAX_ADVERTISE_RESTART_RETRIES = 3
 
 /** Android BLE v2 adapter. L2CAP CoC requires Android API 29 or newer. */
 @SuppressLint("MissingPermission")
@@ -66,14 +70,23 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
     private val pendingConnectSockets = ConcurrentHashMap<Long, BluetoothSocket>()
     private val discoveryGatts = mutableMapOf<String, BluetoothGatt>()
     private val discoveredTokens = BootstrapDiscoveryCache(clock = SystemClock::elapsedRealtime)
+    private val scanRestartThrottle = BleScanRestartThrottle(clock = SystemClock::elapsedRealtime)
+    private val advertiseTracker = BleAdvertiseRestartTracker()
     private val bootstrapRetry = Runnable { retryBootstrapDiscovery() }
+    private val powerModeScanRestart = Runnable { applyPowerModeScanRestart() }
+    private val powerModeAdvertiseRestart = Runnable { applyPowerModeAdvertiseRestart() }
+    private val advertiseRetryRunnable = Runnable { applyPowerModeAdvertiseRestart() }
     private var eventSink = HostBleEventSink {}
     private var serverSocket: BluetoothServerSocket? = null
     private var gattServer: BluetoothGattServer? = null
     private var bootstrapValue = byteArrayOf()
     private var pendingAdvertiseRequest: Long? = null
-    private var advertisingActive = false
+    private var activeAdvertiseRequest: Long? = null
+    private var wantAdvertising = false
+    private var appliedAdvertiseLowPower: Boolean? = null
+    private var attemptedAdvertiseLowPower = false
     private var lowPowerMode = false
+    private var appliedScanLowPower: Boolean? = null
     private var scanRequest: Long? = null
     private val closing = AtomicBoolean(false)
     private var closed = false
@@ -84,12 +97,8 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             lowPowerMode = lowPower
             // Re-apply only the radio duty cycle; active L2CAP links and the
             // GATT bootstrap server stay open uninterrupted.
-            if (advertisingActive && pendingAdvertiseRequest == null && gattServer != null) {
-                restartAdvertisingForPowerMode()
-            }
-            if (scanRequest != null) {
-                restartScanningForPowerMode()
-            }
+            schedulePowerModeAdvertiseRestart()
+            schedulePowerModeScanRestart()
         }
     }
 
@@ -128,15 +137,20 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         state.post {
             if (closed) return@post
             closed = true
-            stopScanning()
-            stopAdvertisingWithoutEvent()
-            stopListening()
-            pendingConnectSockets.values.forEach { runCatching { it.close() } }
-            pendingConnectSockets.clear()
-            pendingConnectRequests.clear()
-            connections.keys.toList().forEach { closeConnection(it, null, byHost = true) }
-            io.shutdownNow()
-            stateThread.quitSafely()
+            try {
+                runCatching { stopScanning() }
+                runCatching { stopAdvertisingWithoutEvent() }
+                runCatching { stopListening() }
+                pendingConnectSockets.values.forEach { runCatching { it.close() } }
+                pendingConnectSockets.clear()
+                pendingConnectRequests.clear()
+                connections.keys.toList().forEach {
+                    runCatching { closeConnection(it, null, byHost = true) }
+                }
+            } finally {
+                io.shutdownNow()
+                stateThread.quitSafely()
+            }
         }
     }
 
@@ -230,24 +244,32 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         }
         bootstrapValue = command.bootstrap.copyOf()
         pendingAdvertiseRequest = command.requestId
-        val server = manager?.openGattServer(appContext, gattServerCallback)
-        if (server == null) {
-            pendingAdvertiseRequest = null
-            emit(HostBleEvent.Failed(command.requestId, "Could not open BLE GATT server"))
-            return
-        }
-        gattServer = server
-        val service = BluetoothGattService(FIPS_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        val characteristic =
-            BluetoothGattCharacteristic(
-                FIPS_BOOTSTRAP_UUID,
-                BluetoothGattCharacteristic.PROPERTY_READ,
-                BluetoothGattCharacteristic.PERMISSION_READ,
-            )
-        characteristic.value = bootstrapValue
-        service.addCharacteristic(characteristic)
-        if (!server.addService(service)) {
-            failAdvertising(command.requestId, "Could not add BLE bootstrap service")
+        activeAdvertiseRequest = command.requestId
+        wantAdvertising = true
+        advertiseTracker.reset()
+        appliedAdvertiseLowPower = null
+        attemptedAdvertiseLowPower = lowPowerMode
+        try {
+            val server = manager?.openGattServer(appContext, gattServerCallback)
+            if (server == null) {
+                failAdvertising(command.requestId, "Could not open BLE GATT server")
+                return
+            }
+            gattServer = server
+            val service = BluetoothGattService(FIPS_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val characteristic =
+                BluetoothGattCharacteristic(
+                    FIPS_BOOTSTRAP_UUID,
+                    BluetoothGattCharacteristic.PROPERTY_READ,
+                    BluetoothGattCharacteristic.PERMISSION_READ,
+                )
+            characteristic.value = bootstrapValue
+            service.addCharacteristic(characteristic)
+            if (!server.addService(service)) {
+                failAdvertising(command.requestId, "Could not add BLE bootstrap service")
+            }
+        } catch (error: Exception) {
+            failAdvertising(command.requestId, error.bleMessage("advertise"))
         }
     }
 
@@ -272,22 +294,24 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             ) {
                 state.post {
                     val server = gattServer ?: return@post
-                    if (characteristic.uuid != FIPS_BOOTSTRAP_UUID || offset > bootstrapValue.size) {
-                        server.sendResponse(
-                            device,
-                            requestId,
-                            BluetoothGatt.GATT_INVALID_OFFSET,
-                            offset,
-                            null,
-                        )
-                    } else {
-                        server.sendResponse(
-                            device,
-                            requestId,
-                            BluetoothGatt.GATT_SUCCESS,
-                            offset,
-                            bootstrapValue.copyOfRange(offset, bootstrapValue.size),
-                        )
+                    runCatching {
+                        if (characteristic.uuid != FIPS_BOOTSTRAP_UUID || offset > bootstrapValue.size) {
+                            server.sendResponse(
+                                device,
+                                requestId,
+                                BluetoothGatt.GATT_INVALID_OFFSET,
+                                offset,
+                                null,
+                            )
+                        } else {
+                            server.sendResponse(
+                                device,
+                                requestId,
+                                BluetoothGatt.GATT_SUCCESS,
+                                offset,
+                                bootstrapValue.copyOfRange(offset, bootstrapValue.size),
+                            )
+                        }
                     }
                 }
             }
@@ -318,6 +342,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             failAdvertising(requestId, "BLE advertising became unavailable")
             return
         }
+        attemptedAdvertiseLowPower = lowPowerMode
         try {
             advertiser.startAdvertising(buildAdvertiseSettings(), buildAdvertiseData(), advertiseCallback)
         } catch (error: Exception) {
@@ -325,37 +350,113 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         }
     }
 
-    private fun restartAdvertisingForPowerMode() {
-        val advertiser = adapter?.bluetoothLeAdvertiser ?: return
-        runCatching { advertiser.stopAdvertising(advertiseCallback) }
+    private fun schedulePowerModeAdvertiseRestart() {
+        state.removeCallbacks(powerModeAdvertiseRestart)
+        if (closed || !wantAdvertising || pendingAdvertiseRequest != null || gattServer == null) return
+        if (advertiseTracker.active && appliedAdvertiseLowPower == lowPowerMode) return
+        if (advertiseTracker.restartInFlight) return
+        state.postDelayed(powerModeAdvertiseRestart, POWER_MODE_DEBOUNCE_MS)
+    }
+
+    private fun applyPowerModeAdvertiseRestart() {
         runCatching {
-            advertiser.startAdvertising(buildAdvertiseSettings(), buildAdvertiseData(), advertiseCallback)
+            if (closed || !wantAdvertising || pendingAdvertiseRequest != null || gattServer == null) return
+            if (advertiseTracker.restartInFlight) return
+            if (advertiseTracker.active && appliedAdvertiseLowPower == lowPowerMode) return
+            state.removeCallbacks(advertiseRetryRunnable)
+            val advertiser = adapter?.bluetoothLeAdvertiser
+            advertiseTracker.onStopOrRestartBegin()
+            attemptedAdvertiseLowPower = lowPowerMode
+            if (advertiser == null) {
+                handlePowerModeAdvertiseFailure("BLE advertising became unavailable")
+                return
+            }
+            runCatching { advertiser.stopAdvertising(advertiseCallback) }
+            try {
+                advertiser.startAdvertising(buildAdvertiseSettings(), buildAdvertiseData(), advertiseCallback)
+            } catch (error: Exception) {
+                handlePowerModeAdvertiseFailure(error.bleMessage("advertise"))
+            }
         }
     }
 
-    private fun restartScanningForPowerMode() {
-        val scanner = adapter?.bluetoothLeScanner ?: return
-        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(FIPS_SERVICE_UUID)).build()
-        runCatching { scanner.stopScan(scanCallback) }
-        runCatching { scanner.startScan(listOf(filter), buildScanSettings(), scanCallback) }
+    private fun handlePowerModeAdvertiseFailure(message: String) {
+        val retryDelay = advertiseTracker.onStartFailure()
+        if (retryDelay != null && !closed && wantAdvertising && gattServer != null) {
+            state.removeCallbacks(advertiseRetryRunnable)
+            state.postDelayed(advertiseRetryRunnable, retryDelay)
+            return
+        }
+        val requestId = activeAdvertiseRequest
+        stopAdvertisingWithoutEvent()
+        if (requestId != null) {
+            emit(HostBleEvent.Failed(requestId, message))
+        }
     }
 
-    private val advertiseCallback =
+    private fun schedulePowerModeScanRestart() {
+        state.removeCallbacks(powerModeScanRestart)
+        if (closed || scanRequest == null) return
+        if (appliedScanLowPower == lowPowerMode) return
+        val delayMs = maxOf(POWER_MODE_DEBOUNCE_MS, scanRestartThrottle.delayUntilAllowedMs())
+        state.postDelayed(powerModeScanRestart, delayMs)
+    }
+
+    private fun applyPowerModeScanRestart() {
+        runCatching {
+            if (closed || scanRequest == null) return
+            if (appliedScanLowPower == lowPowerMode) return
+            val waitMs = scanRestartThrottle.delayUntilAllowedMs()
+            if (waitMs > 0L) {
+                state.postDelayed(powerModeScanRestart, waitMs)
+                return
+            }
+            val scanner = adapter?.bluetoothLeScanner ?: return
+            val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(FIPS_SERVICE_UUID)).build()
+            runCatching { scanner.stopScan(scanCallback) }
+            scanRestartThrottle.recordStart()
+            val started =
+                runCatching {
+                    scanner.startScan(listOf(filter), buildScanSettings(), scanCallback)
+                    true
+                }.getOrDefault(false)
+            if (started) {
+                appliedScanLowPower = lowPowerMode
+            }
+        }
+    }
+
+    private val advertiseCallback: AdvertiseCallback =
         object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                 state.post {
-                    advertisingActive = true
+                    if (closed) {
+                        runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertising(this) }
+                        return@post
+                    }
+                    advertiseTracker.onStartSuccess()
+                    appliedAdvertiseLowPower = attemptedAdvertiseLowPower
                     pendingAdvertiseRequest?.let {
                         pendingAdvertiseRequest = null
                         emit(HostBleEvent.AdvertisingStarted(it))
+                    }
+                    if (wantAdvertising && appliedAdvertiseLowPower != lowPowerMode) {
+                        schedulePowerModeAdvertiseRestart()
                     }
                 }
             }
 
             override fun onStartFailure(errorCode: Int) {
                 state.post {
-                    val requestId = pendingAdvertiseRequest ?: return@post
-                    failAdvertising(requestId, "BLE advertising failed ($errorCode)")
+                    val requestId = pendingAdvertiseRequest
+                    if (requestId != null) {
+                        advertiseTracker.reset()
+                        failAdvertising(requestId, "BLE advertising failed ($errorCode)")
+                    } else if (!closed && wantAdvertising && gattServer != null) {
+                        handlePowerModeAdvertiseFailure("BLE advertising failed ($errorCode)")
+                    } else {
+                        advertiseTracker.reset()
+                    }
                 }
             }
         }
@@ -372,10 +473,15 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
     }
 
     private fun stopAdvertisingWithoutEvent() {
-        advertisingActive = false
+        wantAdvertising = false
+        activeAdvertiseRequest = null
+        appliedAdvertiseLowPower = null
+        advertiseTracker.reset()
+        state.removeCallbacks(powerModeAdvertiseRestart)
+        state.removeCallbacks(advertiseRetryRunnable)
         runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) }
-        gattServer?.clearServices()
-        gattServer?.close()
+        runCatching { gattServer?.clearServices() }
+        runCatching { gattServer?.close() }
         gattServer = null
         pendingAdvertiseRequest = null
         bootstrapValue = byteArrayOf()
@@ -395,10 +501,13 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         scanRequest = requestId
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(FIPS_SERVICE_UUID)).build()
         try {
+            scanRestartThrottle.recordStart()
             scanner.startScan(listOf(filter), buildScanSettings(), scanCallback)
+            appliedScanLowPower = lowPowerMode
             emit(HostBleEvent.ScanningStarted(requestId))
         } catch (error: Exception) {
             scanRequest = null
+            appliedScanLowPower = null
             emit(HostBleEvent.Failed(requestId, error.bleMessage("scan")))
         }
     }
@@ -423,7 +532,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         }
 
     private fun discoverBootstrap(device: BluetoothDevice) {
-        if (scanRequest == null) return
+        if (closed || scanRequest == null) return
         try {
             val token = device.address
             if (!discoveredTokens.begin(token)) return
@@ -434,7 +543,11 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
                 } else {
                     device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
                 }
-            discoveryGatts[token] = gatt
+            if (gatt == null) {
+                discoveredTokens.fail(token)
+            } else {
+                discoveryGatts.put(token, gatt)?.let(::closeDiscoveryGatt)
+            }
         } catch (_: Exception) {
             runCatching { discoveredTokens.fail(device.address) }
         }
@@ -443,28 +556,36 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
 
     private fun scheduleBootstrapRetry() {
         state.removeCallbacks(bootstrapRetry)
-        if (scanRequest == null) return
+        if (closed || scanRequest == null) return
         val deadline = discoveredTokens.nextWakeupAt() ?: return
         state.postDelayed(bootstrapRetry, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
     }
 
     private fun retryBootstrapDiscovery() {
-        if (scanRequest == null) return
-        for (token in discoveredTokens.expirePending()) {
-            discoveryGatts.remove(token)?.let(::closeDiscoveryGatt)
+        runCatching {
+            if (closed || scanRequest == null) return
+            for (token in discoveredTokens.expirePending()) {
+                discoveryGatts.remove(token)?.let(::closeDiscoveryGatt)
+            }
+            val bluetooth = adapter
+            if (bluetooth == null || !bluetooth.isEnabled) {
+                val requestId = scanRequest ?: return
+                stopScanning()
+                emit(HostBleEvent.Failed(requestId, "Bluetooth is unavailable or off"))
+                return
+            }
+            // Retry even if Android batches or coalesces further advertisements.
+            for (token in discoveredTokens.dueRetries()) {
+                runCatching { bluetooth.getRemoteDevice(token) }
+                    .onSuccess(::discoverBootstrap)
+                    .onFailure {
+                        if (discoveredTokens.begin(token)) {
+                            discoveredTokens.fail(token)
+                        }
+                    }
+            }
+            scheduleBootstrapRetry()
         }
-        val bluetooth = adapter
-        if (bluetooth == null || !bluetooth.isEnabled) {
-            val requestId = scanRequest ?: return
-            stopScanning()
-            emit(HostBleEvent.Failed(requestId, "Bluetooth is unavailable or off"))
-            return
-        }
-        // Retry even if Android batches or coalesces further advertisements.
-        for (token in discoveredTokens.dueRetries()) {
-            discoverBootstrap(bluetooth.getRemoteDevice(token))
-        }
-        scheduleBootstrapRetry()
     }
 
     private fun closeDiscoveryGatt(gatt: BluetoothGatt) {
@@ -482,7 +603,8 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             state.post {
                 if (!isCurrent(gatt)) return@post
                 if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                    if (!gatt.discoverServices()) finish(gatt)
+                    val started = runCatching { gatt.discoverServices() }.getOrDefault(false)
+                    if (!started) finish(gatt)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                     finish(gatt)
                 }
@@ -499,9 +621,16 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
                 // iOS exposes services from multiple apps on one peripheral.
                 // getService(UUID) selects only the first, which may be a VPN
                 // or another Iris installation rather than the desired peer.
-                reads.addAll(gatt.services.filter { it.uuid == FIPS_SERVICE_UUID }
-                    .flatMap { it.characteristics }.filter { it.uuid == FIPS_BOOTSTRAP_UUID }
-                    .take(MAX_PLATFORM_CONNECTIONS))
+                val characteristics =
+                    runCatching {
+                        gatt.services.filter { it.uuid == FIPS_SERVICE_UUID }
+                            .flatMap { it.characteristics }.filter { it.uuid == FIPS_BOOTSTRAP_UUID }
+                            .take(MAX_PLATFORM_CONNECTIONS)
+                    }.getOrElse {
+                        finish(gatt)
+                        return@post
+                    }
+                reads.addAll(characteristics)
                 readNext(gatt)
             }
         }
@@ -510,7 +639,8 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
             while (reads.isNotEmpty()) {
                 val characteristic = reads.removeFirst()
                 reading = characteristic
-                if (gatt.readCharacteristic(characteristic)) return
+                val started = runCatching { gatt.readCharacteristic(characteristic) }.getOrDefault(false)
+                if (started) return
             }
             reading = null
             finish(gatt)
@@ -572,6 +702,8 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
     }
 
     private fun stopScanning() {
+        state.removeCallbacks(powerModeScanRestart)
+        appliedScanLowPower = null
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
         scanRequest = null
         state.removeCallbacks(bootstrapRetry)
@@ -689,6 +821,7 @@ class AndroidFipsBlePlatform(context: Context) : FipsBlePlatform {
         if (!byHost && !closed && scanRequest != null) {
             val address = connection.peerAddress
             if (!address.isNullOrBlank()) {
+                discoveryGatts.remove(address)?.let(::closeDiscoveryGatt)
                 discoveredTokens.scheduleRediscovery(address, 2_000L)
                 scheduleBootstrapRetry()
             }
@@ -773,6 +906,81 @@ internal fun bleAdvertiseModeForPower(lowPower: Boolean): Int =
 
 internal fun bleScanModeForPower(lowPower: Boolean): Int =
     if (lowPower) ScanSettings.SCAN_MODE_LOW_POWER else ScanSettings.SCAN_MODE_BALANCED
+
+/**
+ * Keeps BLE scan restarts strictly below Android's 5-starts-in-30s throttle
+ * window so rapid foreground/background toggles never silence discovery.
+ */
+internal class BleScanRestartThrottle(
+    private val maxStartsPerWindow: Int = SCAN_THROTTLE_MAX_STARTS,
+    private val windowMs: Long = SCAN_THROTTLE_WINDOW_MS,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
+) {
+    private val startTimestamps = ArrayDeque<Long>()
+
+    init {
+        require(maxStartsPerWindow > 0)
+        require(windowMs > 0)
+    }
+
+    fun delayUntilAllowedMs(): Long {
+        val now = clock()
+        evictExpired(now)
+        if (startTimestamps.size < maxStartsPerWindow) return 0L
+        return (startTimestamps.first() + windowMs - now).coerceAtLeast(1L)
+    }
+
+    fun recordStart() {
+        val now = clock()
+        evictExpired(now)
+        startTimestamps.addLast(now)
+    }
+
+    private fun evictExpired(now: Long) {
+        while (startTimestamps.isNotEmpty() && now - startTimestamps.first() >= windowMs) {
+            startTimestamps.removeFirst()
+        }
+    }
+}
+
+/** Tracks power-mode advertising restarts with bounded exponential backoff. */
+internal class BleAdvertiseRestartTracker(
+    private val maxRetries: Int = MAX_ADVERTISE_RESTART_RETRIES,
+    private val baseDelayMs: Long = 1_000L,
+    private val maxDelayMs: Long = 8_000L,
+) {
+    var active: Boolean = false
+        private set
+    var restartInFlight: Boolean = false
+        private set
+    var retryCount: Int = 0
+        private set
+
+    fun onStopOrRestartBegin() {
+        active = false
+        restartInFlight = true
+    }
+
+    fun onStartSuccess() {
+        active = true
+        restartInFlight = false
+        retryCount = 0
+    }
+
+    fun onStartFailure(): Long? {
+        active = false
+        restartInFlight = false
+        if (retryCount >= maxRetries) return null
+        retryCount += 1
+        return (baseDelayMs shl (retryCount - 1)).coerceAtMost(maxDelayMs)
+    }
+
+    fun reset() {
+        active = false
+        restartInFlight = false
+        retryCount = 0
+    }
+}
 
 private fun Exception.bleMessage(operation: String): String =
     "$operation failed: ${message ?: javaClass.simpleName}"

@@ -12,7 +12,7 @@ mod create_account;
 mod create_invite;
 mod device_revoked;
 mod device_roster;
-mod group_details;
+pub(crate) mod group_details;
 mod join_invite;
 mod nearby;
 #[cfg(feature = "ui-tests")]

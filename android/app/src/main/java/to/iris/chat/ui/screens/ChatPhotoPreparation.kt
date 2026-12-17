@@ -173,7 +173,7 @@ internal fun boundedAttachmentCacheName(
         } else {
             ""
         }
-    val prefix = "${safeHash.take(48)}-$hashTag-"
+    val prefix = "${truncateUtf8(safeHash, 48).ifEmpty { "file" }}-$hashTag-"
     val stem = if (ext.isNotEmpty()) safeFile.substring(0, dot) else safeFile
     val budget = (MaxCacheFilenameBytes - prefix.toByteArray(Charsets.UTF_8).size - ext.toByteArray(Charsets.UTF_8).size).coerceAtLeast(1)
     val clippedStem = truncateUtf8(stem, budget).ifEmpty { "file" }

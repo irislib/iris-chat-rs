@@ -51,6 +51,11 @@ internal static class HistoryTests
         Near(scroll.VerticalOffset, scroll.ScrollableHeight, "Own send and subsequent arrivals follow latest");
         timeline.Reset(); timeline.Update(chat with { messages = all.Skip(160).ToArray() }, a => a); Pump();
         Near(scroll.VerticalOffset, scroll.ScrollableHeight, "Reopen discards old scroll intent");
+        // Unloading while a non-following placement callback is queued must not throw TranslatePoint InvalidOperationException.
+        scroll.ScrollToVerticalOffset(60); Pump();
+        timeline.Update(chat with { messages = all.Skip(150).ToArray() }, a => a);
+        window.Content = null;
+        Pump();
         ReadStoredHistory(manager);
         Console.WriteLine("PASS: WPF 240 mixed-height messages, prepend/arrival/edit anchoring, authoritative history, actual async SQLite pages");
     }

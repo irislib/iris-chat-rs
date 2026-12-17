@@ -31,6 +31,32 @@ struct IrisCallPermissions {
     }
 }
 
+#if os(iOS)
+protocol IrisCallSystemCallReporting: AnyObject {
+    func reportNewIncomingCall(with uuid: UUID, update: CXCallUpdate, completion: @escaping (Error?) -> Void)
+    func reportCall(with uuid: UUID, updated update: CXCallUpdate)
+    func reportCall(with uuid: UUID, endedAt dateEnded: Date?, reason endedReason: CXCallEndedReason)
+    func reportOutgoingCall(with uuid: UUID, connectedAt dateConnected: Date?)
+}
+
+private final class IrisCallKitReporter: IrisCallSystemCallReporting {
+    private let provider: CXProvider
+    init(_ provider: CXProvider) { self.provider = provider }
+    func reportNewIncomingCall(with uuid: UUID, update: CXCallUpdate, completion: @escaping (Error?) -> Void) {
+        provider.reportNewIncomingCall(with: uuid, update: update, completion: completion)
+    }
+    func reportCall(with uuid: UUID, updated update: CXCallUpdate) {
+        provider.reportCall(with: uuid, updated: update)
+    }
+    func reportCall(with uuid: UUID, endedAt dateEnded: Date?, reason endedReason: CXCallEndedReason) {
+        provider.reportCall(with: uuid, endedAt: dateEnded, reason: endedReason)
+    }
+    func reportOutgoingCall(with uuid: UUID, connectedAt dateConnected: Date?) {
+        provider.reportOutgoingCall(with: uuid, connectedAt: dateConnected)
+    }
+}
+#endif
+
 @MainActor
 final class IrisCallController: NSObject, ObservableObject {
     nonisolated let localSurface = IrisCallVideoSurface()
@@ -156,6 +182,7 @@ final class IrisCallController: NSObject, ObservableObject {
     private var pushRecoveryTask: Task<Void, Never>?
     private var pushReportCompletion: (() -> Void)?
     private var provider: CXProvider?
+    private var systemCallReporter: IrisCallSystemCallReporting?
     private let systemCalls = CXCallController()
     private var systemCallID: UUID?
     private var systemCallCoreID: String?
@@ -197,6 +224,7 @@ final class IrisCallController: NSObject, ObservableObject {
         let provider = CXProvider(configuration: configuration)
         provider.setDelegate(self, queue: .main)
         self.provider = provider
+        self.systemCallReporter = IrisCallKitReporter(provider)
         audioActive = false
         toneAudioReady = false
 #endif
@@ -306,8 +334,17 @@ final class IrisCallController: NSObject, ObservableObject {
 #endif
         startFailed()
         tones?.update(nil)
-        guard let call else { return }
+        IrisAudioActivity.setCallActive(false)
+        guard let call else {
+#if os(iOS)
+            updateSystemCall(nil)
+#endif
+            return
+        }
         endingCallID = call.callId
+        self.call = nil
+        pendingMuted = nil
+        pendingVideo = nil
 #if os(macOS)
         screenSharing.stop(restoreCamera: false)
 #endif
@@ -400,47 +437,48 @@ final class IrisCallController: NSObject, ObservableObject {
             pushRecoveryTask = nil
         }
 #endif
-        IrisAudioActivity.setCallActive(snapshot != nil && snapshot?.phase != "ended")
+        if snapshot?.callId != endingCallID { endingCallID = nil }
+        let activeSnapshot = snapshot?.callId == endingCallID ? nil : snapshot
+        IrisAudioActivity.setCallActive(activeSnapshot != nil && activeSnapshot?.phase != "ended")
         let previousID = call?.callId
-        call = snapshot
+        call = activeSnapshot
 #if os(macOS)
-        screenSharing.reconcile(callID: snapshot?.callId, connected: snapshot?.phase == "connected")
+        screenSharing.reconcile(callID: activeSnapshot?.callId, connected: activeSnapshot?.phase == "connected")
 #endif
-        if (snapshot != nil && snapshot?.phase != "ended") || (startDispatched && error != nil) {
+        if (activeSnapshot != nil && activeSnapshot?.phase != "ended") || (startDispatched && error != nil) {
             startFailed()
         }
-        if previousID != snapshot?.callId {
+        if previousID != activeSnapshot?.callId {
             pendingMuted = nil
             pendingVideo = nil
         }
-        if pendingMuted == snapshot?.muted { pendingMuted = nil }
-        if pendingVideo == snapshot?.video { pendingVideo = nil }
+        if pendingMuted == activeSnapshot?.muted { pendingMuted = nil }
+        if pendingVideo == activeSnapshot?.video { pendingVideo = nil }
         if let preferences {
             quality = IrisCallQuality(rawValue: preferences.callQuality) ?? .automatic
             customKilobits = Int(preferences.callMaxBitrateBps / 1_000)
         }
-        if snapshot?.callId != endingCallID { endingCallID = nil }
-        if previousID != snapshot?.callId || snapshot?.phase == "ended" || snapshot == nil {
+        if previousID != activeSnapshot?.callId || activeSnapshot?.phase == "ended" || activeSnapshot == nil {
             media.stop()
             localCameraMirrored = true
             localSurface.setCallID(nil)
             remoteSurface.setCallID(nil)
         }
-        if let snapshot, snapshot.phase == "connected", endingCallID != snapshot.callId {
+        if let activeSnapshot, activeSnapshot.phase == "connected" {
             media.setQuality(quality, customKilobits: customKilobits)
-            media.adapt(targetBitrate: snapshot.targetBitrateBps, keyFrameGeneration: snapshot.keyFrameGeneration)
-            media.start(IrisCallMediaSession(callID: snapshot.callId, videoCapable: snapshot.videoCapable))
-            remoteSurface.setCallID(snapshot.remoteVideo ? snapshot.callId : nil)
+            media.adapt(targetBitrate: activeSnapshot.targetBitrateBps, keyFrameGeneration: activeSnapshot.keyFrameGeneration)
+            media.start(IrisCallMediaSession(callID: activeSnapshot.callId, videoCapable: activeSnapshot.videoCapable))
+            remoteSurface.setCallID(activeSnapshot.remoteVideo ? activeSnapshot.callId : nil)
         }
 #if os(iOS)
-        updateSystemCall(snapshot?.callId == endingCallID ? nil : snapshot)
+        updateSystemCall(activeSnapshot)
 #elseif os(macOS)
         if mediaForTesting == nil {
-            if snapshot != nil && snapshot?.phase != "ended" {
+            if activeSnapshot != nil && activeSnapshot?.phase != "ended" {
                 audioDevices.start()
-                if snapshot?.videoCapable == true { cameraDevices.start() }
+                if activeSnapshot?.videoCapable == true { cameraDevices.start() }
             }
-            desktopAlerts.update(snapshot?.callId == endingCallID ? nil : snapshot, accountID: accountID)
+            desktopAlerts.update(activeSnapshot, accountID: accountID)
         }
 #endif
         updateHardware()
@@ -526,6 +564,10 @@ final class IrisCallController: NSObject, ObservableObject {
         audioRouting?.refresh()
     }
 
+    func setSystemCallReporterForTesting(_ reporter: IrisCallSystemCallReporting?) {
+        systemCallReporter = reporter
+    }
+
     func receivePushInvite(_ invite: CallSnapshot?, completion: @escaping () -> Void) {
         guard let invite, allowsCall(invite) else {
             // iOS requires every delivered VoIP push to be reported, even if it
@@ -533,8 +575,14 @@ final class IrisCallController: NSObject, ObservableObject {
             reportUnavailablePush(completion: completion)
             return
         }
-        if systemCallCoreID == invite.callId {
-            completion()
+        if endingCallID == invite.callId
+            || systemCallCoreID == invite.callId
+            || call?.callId == invite.callId
+            || invite.phase == "ended"
+        {
+            // iOS 13+ requires reporting every VoIP push to CallKit even when
+            // duplicate, already ended, or arriving after a local decline.
+            reportUnavailablePush(completion: completion)
             return
         }
         if let call, call.phase != "ended", call.callId != invite.callId {
@@ -545,6 +593,12 @@ final class IrisCallController: NSObject, ObservableObject {
         }
         pushReportCompletion = completion
         update(invite)
+        if let remaining = pushReportCompletion {
+            pushReportCompletion = nil
+            reportUnavailablePush(completion: remaining)
+            return
+        }
+        guard call?.callId == invite.callId, endingCallID != invite.callId else { return }
         pendingPushCallID = invite.callId
         pushRecoveryTask?.cancel()
         pushRecoveryTask = Task { [weak self] in
@@ -557,23 +611,32 @@ final class IrisCallController: NSObject, ObservableObject {
     }
 
     private func reportUnavailablePush(completion: @escaping () -> Void) {
-        guard mediaForTesting == nil, let provider else { completion(); return }
+        guard let reporter = systemCallReporter else { completion(); return }
         let id = UUID()
         let update = CXCallUpdate()
         update.localizedCallerName = "Iris call"
-        provider.reportNewIncomingCall(with: id, update: update) { _ in
-            provider.reportCall(with: id, endedAt: Date(), reason: .failed)
+        reporter.reportNewIncomingCall(with: id, update: update) { _ in
+            reporter.reportCall(with: id, endedAt: Date(), reason: .failed)
             completion()
         }
     }
 
     private func updateSystemCall(_ snapshot: CallSnapshot?) {
-        // Controller tests supply a media backend and avoid all system devices.
         let pushCompletion = pushReportCompletion
         pushReportCompletion = nil
-        guard mediaForTesting == nil else { pushCompletion?(); return }
-        guard let provider else {
-            pushCompletion?()
+        var pushCompletionHandled = false
+        defer {
+            if let pushCompletion, !pushCompletionHandled {
+                reportUnavailablePush(completion: pushCompletion)
+            }
+        }
+        guard let reporter = systemCallReporter else {
+            if let pushCompletion {
+                pushCompletionHandled = true
+                pushCompletion()
+            }
+            // Controller tests supply a media backend and avoid all system devices.
+            guard mediaForTesting == nil else { return }
             if let snapshot, (snapshot.outgoing || snapshot.phase == "connected"), snapshot.phase != "ended", !fallbackAudioSessionActive {
                 do {
                     try configureAudioSession(video: snapshot.videoCapable)
@@ -590,7 +653,7 @@ final class IrisCallController: NSObject, ObservableObject {
         }
         guard let snapshot, snapshot.phase != "ended" else {
             if let systemCallID {
-                provider.reportCall(with: systemCallID, endedAt: Date(), reason: .remoteEnded)
+                reporter.reportCall(with: systemCallID, endedAt: Date(), reason: .remoteEnded)
             }
             systemCallID = nil
             systemCallCoreID = nil
@@ -601,7 +664,7 @@ final class IrisCallController: NSObject, ObservableObject {
         }
         if systemCallCoreID != snapshot.callId {
             toneAudioReady = false
-            if let systemCallID { provider.reportCall(with: systemCallID, endedAt: Date(), reason: .remoteEnded) }
+            if let systemCallID { reporter.reportCall(with: systemCallID, endedAt: Date(), reason: .remoteEnded) }
             let id = UUID()
             systemCallID = id
             systemCallCoreID = snapshot.callId
@@ -619,18 +682,21 @@ final class IrisCallController: NSObject, ObservableObject {
             if systemOutgoing {
                 let action = CXStartCallAction(call: id, handle: update.remoteHandle!)
                 action.isVideo = snapshot.videoCapable
-                systemCalls.request(CXTransaction(action: action)) { [weak self] error in
-                    guard error != nil else { return }
-                    Task { @MainActor in self?.systemCallFailed(id: id) }
+                if mediaForTesting == nil {
+                    systemCalls.request(CXTransaction(action: action)) { [weak self] error in
+                        guard error != nil else { return }
+                        Task { @MainActor in self?.systemCallFailed(id: id) }
+                    }
                 }
-                provider.reportCall(with: id, updated: update)
+                reporter.reportCall(with: id, updated: update)
             } else {
-                provider.reportNewIncomingCall(with: id, update: update) { [weak self] error in
+                pushCompletionHandled = true
+                reporter.reportNewIncomingCall(with: id, update: update) { [weak self] error in
                     pushCompletion?()
                     Task { @MainActor in
                         // Cancellation can beat CallKit's asynchronous report.
                         guard let self, self.systemCallID == id else {
-                            if error == nil { provider.reportCall(with: id, endedAt: Date(), reason: .remoteEnded) }
+                            if error == nil { reporter.reportCall(with: id, endedAt: Date(), reason: .remoteEnded) }
                             return
                         }
                         if error != nil { self.systemCallFailed(id: id) }
@@ -643,9 +709,9 @@ final class IrisCallController: NSObject, ObservableObject {
             if let systemCallID {
                 let update = CXCallUpdate()
                 update.hasVideo = snapshot.videoCapable
-                provider.reportCall(with: systemCallID, updated: update)
+                reporter.reportCall(with: systemCallID, updated: update)
             }
-            if systemOutgoing, let systemCallID { provider.reportOutgoingCall(with: systemCallID, connectedAt: Date()) }
+            if systemOutgoing, let systemCallID { reporter.reportOutgoingCall(with: systemCallID, connectedAt: Date()) }
         }
     }
 

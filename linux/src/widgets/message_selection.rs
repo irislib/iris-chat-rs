@@ -188,6 +188,27 @@ impl MessageSelection {
         let state = selection.clone();
         scroll.connect_unmap(move |_| state.clear());
 
+        let active_menu: Rc<RefCell<glib::WeakRef<gtk::Popover>>> =
+            Rc::new(RefCell::new(glib::WeakRef::new()));
+        {
+            let active_menu = active_menu.clone();
+            scroll.connect_destroy(move |_| {
+                let existing = {
+                    let mut guard = active_menu.borrow_mut();
+                    let prev = guard.upgrade();
+                    *guard = glib::WeakRef::new();
+                    prev
+                };
+                if let Some(popover) = existing {
+                    if popover.is_visible() || popover.is_mapped() {
+                        popover.popdown();
+                    }
+                    if popover.parent().is_some() {
+                        popover.unparent();
+                    }
+                }
+            });
+        }
         let context = gtk::GestureClick::new();
         context.set_button(3);
         context.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -198,7 +219,25 @@ impl MessageSelection {
                 return;
             }
             let Some(scroll) = weak.upgrade() else { return };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            let existing = {
+                let mut guard = active_menu.borrow_mut();
+                let prev = guard.upgrade();
+                *guard = glib::WeakRef::new();
+                prev
+            };
+            if let Some(existing) = existing {
+                if existing.is_visible() || existing.is_mapped() {
+                    existing.popdown();
+                    schedule_unparent_popover(&existing);
+                } else if existing.parent().is_some() {
+                    existing.unparent();
+                }
+            }
+            popdown_open_popovers_in_root(&scroll);
             let menu = gtk::Popover::new();
+            menu.set_parent(&scroll);
+            menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             let copy = gtk::Button::with_label("Copy");
             copy.add_css_class("flat");
             // Snapshot only for the lifetime of this menu; never put private
@@ -212,11 +251,19 @@ impl MessageSelection {
                 }
             });
             menu.set_child(Some(&copy));
-            menu.set_parent(&scroll);
-            menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            menu.connect_closed(|menu| menu.unparent());
+            *active_menu.borrow_mut() = menu.downgrade();
+            let active_for_close = active_menu.clone();
+            menu.connect_closed(move |popover| {
+                let is_current = active_for_close
+                    .borrow()
+                    .upgrade()
+                    .is_some_and(|current| current == *popover);
+                if is_current {
+                    *active_for_close.borrow_mut() = glib::WeakRef::new();
+                }
+                schedule_unparent_popover(popover);
+            });
             menu.popup();
-            gesture.set_state(gtk::EventSequenceState::Claimed);
         });
         scroll.add_controller(context);
         selection
@@ -477,6 +524,45 @@ fn event_point(event: &gdk::Event, scroll: &gtk::ScrolledWindow) -> Option<(f64,
         &gtk::graphene::Point::new((x + tx) as f32, (y + ty) as f32),
     )?;
     Some((f64::from(point.x()), f64::from(point.y())))
+}
+
+fn schedule_unparent_popover(popover: &gtk::Popover) {
+    let weak = popover.downgrade();
+    glib::idle_add_local_once(move || {
+        let Some(popover) = weak.upgrade() else {
+            return;
+        };
+        if !popover.is_visible() && !popover.is_mapped() && popover.parent().is_some() {
+            popover.unparent();
+        }
+    });
+}
+
+fn popdown_open_popovers_in_root(anchor: &gtk::ScrolledWindow) {
+    fn collect(widget: &gtk::Widget, anchor: &gtk::Widget, open: &mut Vec<gtk::Popover>) {
+        if let Some(popover) = widget.downcast_ref::<gtk::Popover>() {
+            if (popover.is_visible() || popover.is_mapped()) && !anchor.is_ancestor(popover) {
+                open.push(popover.clone());
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            collect(&next, anchor, open);
+            child = next.next_sibling();
+        }
+    }
+
+    let anchor_widget: &gtk::Widget = anchor.upcast_ref();
+    let Some(root) = anchor_widget.root() else {
+        return;
+    };
+    let mut open = Vec::new();
+    collect(root.upcast_ref(), anchor_widget, &mut open);
+    for popover in open {
+        if popover.is_visible() || popover.is_mapped() {
+            popover.popdown();
+        }
+    }
 }
 
 #[cfg(feature = "ui-tests")]

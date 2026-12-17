@@ -180,6 +180,9 @@ impl ProtocolEngine {
         &mut self,
         event: &Event,
     ) -> anyhow::Result<ProtocolGroupIncomingResult> {
+        if event.verify().is_err() {
+            return Ok(ProtocolGroupIncomingResult::default());
+        }
         if self.message_targets_another_device(event) {
             return Ok(ProtocolGroupIncomingResult {
                 consumed: true,

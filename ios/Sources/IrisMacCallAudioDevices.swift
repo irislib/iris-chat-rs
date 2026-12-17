@@ -13,6 +13,7 @@ struct IrisMacAudioDevice: Identifiable, Equatable {
 struct IrisMacAudioDeviceSelection: Equatable {
     var input: AudioDeviceID?
     var output: AudioDeviceID?
+    var defaultRouteGeneration: UInt64 = 0
 
     func apply(to engine: AVAudioEngine) throws {
         try apply(write: { isInput, selected in
@@ -72,6 +73,8 @@ final class IrisMacCallAudioDevices: ObservableObject {
     private let apply: (IrisMacAudioDeviceSelection, @escaping (Bool) -> Void) -> Void
     private var monitor: IrisMacAudioDeviceMonitor?
     private var generation = 0
+    private var hasSnapshot = false
+    private var defaultRouteGeneration: UInt64 = 0
     private var appliedInput = ""
     private var appliedOutput = ""
     private var appliedGeneration = 0
@@ -93,11 +96,18 @@ final class IrisMacCallAudioDevices: ObservableObject {
 
     func update(_ snapshot: IrisMacAudioDeviceSnapshot) {
         guard devices != snapshot else { return }
+        let previous = devices
+        let defaultChanged = hasSnapshot
+            && (previous.defaultInput != snapshot.defaultInput || previous.defaultOutput != snapshot.defaultOutput)
+        hasSnapshot = true
         devices = snapshot
         // Unplugged choices return to the system default immediately. Do not
         // silently steal the route back if that device appears again later.
         if !input.isEmpty && !snapshot.inputs.contains(where: { $0.id == input }) { input = "" }
         if !output.isEmpty && !snapshot.outputs.contains(where: { $0.id == output }) { output = "" }
+        if defaultChanged && input.isEmpty && output.isEmpty {
+            defaultRouteGeneration &+= 1
+        }
         applySelection()
     }
 
@@ -117,7 +127,11 @@ final class IrisMacCallAudioDevices: ObservableObject {
         generation += 1
         let request = generation
         let requestedInput = self.input, requestedOutput = self.output
-        apply(devices.selection(input: self.input, output: self.output)) { [weak self] succeeded in
+        var selection = devices.selection(input: self.input, output: self.output)
+        if self.input.isEmpty && self.output.isEmpty {
+            selection.defaultRouteGeneration = defaultRouteGeneration
+        }
+        apply(selection) { [weak self] succeeded in
             guard let self else { return }
             if succeeded && request >= self.appliedGeneration {
                 self.appliedInput = requestedInput
@@ -235,6 +249,7 @@ final class IrisMacCallCameraDevices: ObservableObject {
     private let apply: (String, @escaping (Bool) -> Void) -> Void
     private var observers: [NSObjectProtocol] = []
     private var started = false
+    private var defaultCameraID: String?
     private var generation = 0
     private var appliedSelected = ""
     private var appliedGeneration = 0
@@ -274,12 +289,14 @@ final class IrisMacCallCameraDevices: ObservableObject {
         let list = discovery.devices
             .map { IrisMacCameraDevice(id: $0.uniqueID, name: $0.localizedName) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        update(list)
+        update(list, defaultID: AVCaptureDevice.default(for: .video)?.uniqueID ?? "")
     }
 
-    func update(_ list: [IrisMacCameraDevice]) {
-        guard cameras != list else { return }
+    func update(_ list: [IrisMacCameraDevice], defaultID: String? = nil) {
+        let defaultChanged = defaultID != nil && defaultCameraID != defaultID
+        guard cameras != list || defaultChanged else { return }
         cameras = list
+        if let defaultID { defaultCameraID = defaultID }
         if !selected.isEmpty && !list.contains(where: { $0.id == selected }) { selected = "" }
         applySelection()
     }

@@ -177,7 +177,7 @@ fun ChatScreen(
         save = { attachments -> attachments.flatMap { listOf(it.path, it.filename) } },
         restore = { values -> values.chunked(2).map { PickedAttachment(it[0], it[1]) } },
     )) { mutableStateOf(emptyList()) }
-    var sendFilesDirectly by remember(chatId) { mutableStateOf(false) }
+    var sendFilesDirectly by rememberSaveable(chatId) { mutableStateOf(false) }
     var showAttachmentSources by remember(chatId) { mutableStateOf(false) }
     val attachmentPaste = rememberChatAttachmentPaste(chatId)
     val listState = rememberLazyListState()
@@ -269,7 +269,9 @@ fun ChatScreen(
         val previousPersisted = lastPersistedDraft
         when {
             previousPersisted == null -> {
-                draft.setTextAndPlaceCursorAtEnd(persisted)
+                if (draft.text.isEmpty()) {
+                    draft.setTextAndPlaceCursorAtEnd(persisted)
+                }
                 lastPersistedDraft = persisted
             }
             persisted != previousPersisted && draft.text.toString() == previousPersisted -> {
@@ -287,11 +289,13 @@ fun ChatScreen(
         appManager.takePendingShareForChat(chatId)?.let { share ->
             editTarget = null
             replyTarget = null
+            val hadExistingAttachments = selectedAttachments.isNotEmpty()
             val combinedText = listOf(draft.text.toString(), share.text).filter { it.isNotBlank() }.joinToString("\n")
             draft.setTextAndPlaceCursorAtEnd(combinedText)
             selectedAttachments = selectedAttachments + share.attachments.map { PickedAttachment(it.filePath, it.filename) }
-            sendFilesDirectly = false
+            sendFilesDirectly = directFileSendMode(sendFilesDirectly, hadExistingAttachments, selectedDirectly = false)
             appManager.dispatch(AppAction.SetChatDraft(chatId, combinedText))
+            lastPersistedDraft = combinedText
             composerFocusRequester.requestFocus()
             keyboardController?.show()
         }
@@ -304,9 +308,9 @@ fun ChatScreen(
         // Observe edits outside composition so typing does not recompose the
         // entire transcript. A newer edit cancels the pending draft save.
         snapshotFlow { draft.text.toString() }.collectLatest { currentDraft ->
-            if (lastPersistedDraft != currentDraft) {
+            if (shouldPersistChatDraft(lastPersistedDraft, currentDraft)) {
                 delay(500)
-                if (draft.text.toString() == currentDraft && lastPersistedDraft != currentDraft) {
+                if (draft.text.toString() == currentDraft && shouldPersistChatDraft(lastPersistedDraft, currentDraft)) {
                     appManager.dispatch(AppAction.SetChatDraft(chatId, currentDraft))
                     lastPersistedDraft = currentDraft
                 }
@@ -427,9 +431,10 @@ fun ChatScreen(
                 appManager.dispatch(AppAction.StopTyping(chatId))
             }
             // Flush any pending draft on the way out so the latest
-            // text always hits SQLite before this screen tears down.
+            // text always hits SQLite before this screen tears down,
+            // without wiping a saved draft before initial hydration.
             val draftOnDispose = draft.text.toString()
-            if (lastPersistedDraft != draftOnDispose) {
+            if (shouldPersistChatDraft(lastPersistedDraft, draftOnDispose)) {
                 appManager.dispatch(AppAction.SetChatDraft(chatId, draftOnDispose))
             }
         }
@@ -809,6 +814,11 @@ fun ChatScreen(
                                 onRemoveAttachment = { attachment ->
                                     attachmentPaste.remove(attachment)
                                     selectedAttachments = selectedAttachments - attachment
+                                    if (selectedAttachments.none { it.path == attachment.path }) {
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            deleteCachedOutgoingAttachment(context.cacheDir, attachment.path)
+                                        }
+                                    }
                                     if (selectedAttachments.isEmpty()) sendFilesDirectly = false
                                 },
                                 onSend = {
@@ -1211,3 +1221,13 @@ internal fun InChatSearchSheet(
         }
     }
 }
+
+internal fun shouldPersistChatDraft(
+    lastPersistedDraft: String?,
+    currentDraft: String,
+): Boolean =
+    if (lastPersistedDraft == null) {
+        currentDraft.isNotEmpty()
+    } else {
+        lastPersistedDraft != currentDraft
+    }

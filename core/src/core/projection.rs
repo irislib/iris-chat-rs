@@ -489,14 +489,17 @@ impl AppCore {
             })
             .collect();
 
-        // A profile can be opened over another conversation. Keep that chat
-        // active for Back, but project the profile's own identity while visible.
+        // A profile or group details screen can be opened over another
+        // conversation. Keep that chat active for Back, while projecting the
+        // viewed conversation's own snapshot (including TTL) while visible.
         let current_chat_id = match self.screen_stack.last() {
-            Some(Screen::DirectChatInfo { chat_id }) => Some(chat_id),
-            _ => self.active_chat_id.as_ref(),
+            Some(Screen::DirectChatInfo { chat_id }) => Some(chat_id.clone()),
+            Some(Screen::GroupDetails { group_id }) => Some(group_chat_id(group_id)),
+            _ => self.active_chat_id.clone(),
         };
 
         let current_chat = current_chat_id
+            .as_deref()
             .and_then(|chat_id| self.threads.get(chat_id))
             .map(|thread| {
                 let group = self.group_for_chat_id(&thread.chat_id);

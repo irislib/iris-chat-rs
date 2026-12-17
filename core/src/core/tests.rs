@@ -7,6 +7,7 @@ mod app_keys_publishing;
 mod app_keys_roster;
 mod attachment_completion;
 mod block_preserves_history;
+mod bug_hunt_privacy_messaging;
 mod call_history_multi_device;
 mod call_media_congestion;
 mod call_quality;

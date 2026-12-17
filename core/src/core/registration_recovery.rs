@@ -50,28 +50,39 @@ impl AppCore {
                     }
                     let mut events = Vec::new();
                     let mut completed = false;
-                    // Keep listening after EOSE to include delayed results. A timeout
-                    // without EOSE is a failed lookup, never evidence of an empty roster.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                        while let Ok(notice) = notices.recv().await {
-                            match notice {
-                                RelayNotification::Message {
-                                    message:
-                                        RelayMessage::Event {
-                                            subscription_id,
-                                            event,
-                                        },
-                                } if subscription_id.as_ref() == &id => {
-                                    events.push(event.into_owned())
-                                }
-                                RelayNotification::Message {
-                                    message: RelayMessage::EndOfStoredEvents(subscription_id),
-                                } if subscription_id.as_ref() == &id => completed = true,
-                                _ => {}
+                    // Wait up to 5s for EOSE; after EOSE, keep a short grace window
+                    // for delayed results without blocking restore/CLI for the full 5s.
+                    // A timeout without EOSE is a failed lookup, never an empty roster.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    let mut eose_deadline: Option<tokio::time::Instant> = None;
+                    loop {
+                        let wait_until = eose_deadline.map_or(deadline, |d| d.min(deadline));
+                        let Ok(Ok(notice)) =
+                            tokio::time::timeout_at(wait_until, notices.recv()).await
+                        else {
+                            break;
+                        };
+                        match notice {
+                            RelayNotification::Message {
+                                message:
+                                    RelayMessage::Event {
+                                        subscription_id,
+                                        event,
+                                    },
+                            } if subscription_id.as_ref() == &id => {
+                                events.push(event.into_owned())
                             }
+                            RelayNotification::Message {
+                                message: RelayMessage::EndOfStoredEvents(subscription_id),
+                            } if subscription_id.as_ref() == &id => {
+                                completed = true;
+                                eose_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + Duration::from_millis(250)
+                                });
+                            }
+                            _ => {}
                         }
-                    })
-                    .await;
+                    }
                     let _ = relay.unsubscribe(&id).await;
                     (completed, events)
                 });

@@ -324,3 +324,62 @@ fn logout_clears_images_and_rejects_inflight_results_from_previous_account() {
     assert_eq!(BYTES_CACHE.lock().unwrap().get(&url).unwrap(), PNG);
     clear();
 }
+
+#[test]
+fn stale_widget_request_cannot_overwrite_newer_image_load() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    clear();
+    let target_key = 0x1234usize;
+    let slow_url = "https://example.test/slow.png".to_string();
+    let fast_url = "https://example.test/fast.png".to_string();
+    let generation = GENERATION.with(Cell::get);
+    let applied = Rc::new(RefCell::new(None::<&'static str>));
+
+    // Pre-mark both URLs in-flight so fetch_texture queues callbacks without network I/O.
+    {
+        let mut in_flight = IN_FLIGHT.lock().unwrap();
+        in_flight.insert(slow_url.clone());
+        in_flight.insert(fast_url.clone());
+    }
+
+    let (slow_id, first) = next_target_request(target_key);
+    assert!(first);
+    let applied_slow = applied.clone();
+    fetch_texture(
+        vec![slow_url.clone()],
+        None,
+        Box::new(move |_| {
+            if target_request_is_current(target_key, slow_id) {
+                *applied_slow.borrow_mut() = Some("slow");
+            }
+        }),
+        Rc::new(move || target_request_is_current(target_key, slow_id)),
+    );
+
+    let (fast_id, second) = next_target_request(target_key);
+    assert!(!second);
+    let applied_fast = applied.clone();
+    fetch_texture(
+        vec![fast_url.clone()],
+        None,
+        Box::new(move |_| {
+            if target_request_is_current(target_key, fast_id) {
+                *applied_fast.borrow_mut() = Some("fast");
+            }
+        }),
+        Rc::new(move || target_request_is_current(target_key, fast_id)),
+    );
+
+    // Newer image finishes first, then the superseded slow image finishes later.
+    complete_fetch(fast_url, generation, Some(PNG.to_vec()));
+    assert_eq!(*applied.borrow(), Some("fast"));
+    complete_fetch(slow_url, generation, Some(PNG.to_vec()));
+    assert_eq!(
+        *applied.borrow(),
+        Some("fast"),
+        "stale slow image load must not overwrite newer image"
+    );
+
+    clear_target_request(target_key);
+    clear();
+}

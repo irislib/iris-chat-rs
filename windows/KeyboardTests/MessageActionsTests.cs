@@ -1,10 +1,16 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Media;
+using System.Windows.Threading;
+using IrisChat;
 using IrisChat.Bindings;
 using IrisChat.Chrome;
+using IrisChat.Views;
 
 internal static class MessageActionsTests
 {
@@ -61,7 +67,74 @@ internal static class MessageActionsTests
         composer.Clear();
         EditHistoryTests.Run(window, IrisChat.App.CurrentManager);
         AttachmentInfoTests.Run(window, IrisChat.App.CurrentManager);
+        VerifyDirectChatInfoLiveUpdates(window, IrisChat.App.CurrentManager);
         Console.WriteLine("PASS: message edit Save/Cancel, draft and attachment preservation, history and deleted-message controls");
+    }
+
+    private static void VerifyDirectChatInfoLiveUpdates(Window owner, AppManager manager)
+    {
+        var original = manager.State;
+        var chat = original.currentChat!;
+        var previousContent = owner.Content;
+        var chatView = new ChatView { ChatId = chat.chatId };
+        owner.Content = chatView;
+        Pump();
+        Window? info = null;
+        try
+        {
+            info = chatView.BuildDirectChatInfoWindow(chat);
+            info.Show();
+            Pump();
+            info.UpdateLayout();
+            Check(Descendants<Button>(info).Any(b => Equals(b.Content, "Block user")), "Direct info initially offers Block user");
+
+            var updated = original with
+            {
+                preferences = original.preferences with { blockedOwnerPubkeys = new[] { chat.chatId } },
+                currentChat = chat with { nickname = "Bestie", contactNote = "Met at conf" },
+            };
+            SetState(manager, updated);
+            info.UpdateLayout();
+            Check(Descendants<Button>(info).Any(b => Equals(b.Content, "Unblock user")), "Direct info flips Block button live to Unblock user");
+            Check(Descendants<TextBlock>(info).Any(t => t.Text == "Bestie")
+                && Descendants<TextBlock>(info).Any(t => t.Text == "Met at conf"),
+                "Direct info refreshes nickname and note live");
+
+            SetState(manager, updated with { account = null });
+            Check(!info.IsVisible, "Direct info closes when account changes or logs out");
+        }
+        finally
+        {
+            if (info is { IsVisible: true }) info.Close();
+            SetState(manager, original);
+            owner.Content = previousContent;
+            Pump();
+        }
+    }
+
+    private static void SetState(AppManager manager, AppState state)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(AppManager).GetField("_state", flags)!.SetValue(manager, state);
+        typeof(AppManager).GetMethod("Notify", flags)!.Invoke(manager, new object[] { nameof(AppManager.State) });
+        Pump();
+    }
+
+    private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match) yield return match;
+            foreach (var nested in Descendants<T>(child)) yield return nested;
+        }
+    }
+
+    private static void Pump()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => frame.Continue = false));
+        Dispatcher.PushFrame(frame);
     }
 
     private static void Check(bool value, string context) { if (!value) throw new Exception(context); }

@@ -290,6 +290,7 @@ pub fn run() {
     check_nearby_screen_list(&manager);
     check_nearby_card_balanced(&manager);
     check_nearby_dialog_scrolls(&manager);
+    check_nearby_dialog_toggle_and_close(&manager);
 
     install_nearby_css();
     verify_nearby_row_geometry(&manager);
@@ -637,4 +638,64 @@ fn check_nearby_dialog_scrolls(manager: &std::rc::Rc<AppManager>) {
     );
     window.close();
     manager.apply_nearby_snapshot(original);
+}
+
+/// Toggling switches in Nearby must not snap back before FullState arrives, and
+/// opening a known contact from Nearby must close the modal.
+fn check_nearby_dialog_toggle_and_close(manager: &std::rc::Rc<AppManager>) {
+    fn all(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+        out.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            all(&widget, out);
+            child = widget.next_sibling();
+        }
+    }
+    let window = adw::ApplicationWindow::builder()
+        .default_width(400)
+        .default_height(420)
+        .build();
+    window.present();
+    pump_until(|| window.is_mapped());
+    crate::screens::present_nearby(Some(window.upcast_ref()), manager.clone());
+    pump_until(|| {
+        window
+            .visible_dialog()
+            .and_then(|dialog| dialog.child())
+            .is_some_and(|child| child.is_mapped())
+    });
+    let mut widgets = Vec::new();
+    all(
+        window.visible_dialog().unwrap().child().unwrap().upcast_ref(),
+        &mut widgets,
+    );
+    let wifi = widgets
+        .iter()
+        .find_map(|w| {
+            let row = w.downcast_ref::<adw::SwitchRow>()?;
+            (row.title() == "Wi-Fi").then(|| row.clone())
+        })
+        .expect("Wi-Fi switch row");
+    let before = wifi.is_active();
+    wifi.set_active(!before);
+    assert_eq!(
+        wifi.is_active(),
+        !before,
+        "toggling Wi-Fi must not synchronously snap back before FullState"
+    );
+    wifi.set_active(before);
+
+    let known_peer = widgets
+        .iter()
+        .find_map(|w| {
+            if w.is::<adw::SwitchRow>() {
+                return None;
+            }
+            let row = w.downcast_ref::<adw::ActionRow>()?;
+            (row.is_activatable() && !row.uses_markup()).then(|| row.clone())
+        })
+        .expect("known nearby contact row with use_markup(false)");
+    known_peer.emit_by_name::<()>("activated", &[]);
+    pump_until(|| window.visible_dialog().is_none());
+    window.close();
 }

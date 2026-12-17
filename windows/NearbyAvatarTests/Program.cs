@@ -142,6 +142,7 @@ internal static class Program
             Check(headerMark.TranslatePoint(new Point(), header).Y >= headerSocial.TranslatePoint(new Point(), header).Y + headerSocial.ActualHeight,
                 "Small chat header badges do not overlap");
             Save(window, Path.Combine(output, "windows-nearby-avatars.png"));
+            VerifyDesktopShellRefreshAndNearbyReset(manager, window);
             Console.WriteLine("PASS: WPF nearby avatars/header, live removal, preferences, self/group exclusion and badge placement");
             return 0;
         }
@@ -182,6 +183,33 @@ internal static class Program
             else { baselineHeight = row.DesiredSize.Height; baselineFollowingY = followingY; }
             Save(stack, Path.Combine(output, $"windows-nearby-layout-{step++}-{count}.png"));
         }
+    }
+
+    private static void VerifyDesktopShellRefreshAndNearbyReset(AppManager manager, Window window)
+    {
+        var shell = new DesktopShell(manager, manager.ActiveScreen);
+        window.Content = shell;
+        Pump();
+        var chatRows = (ItemsControl)shell.FindName("ChatRows");
+        var resets = 0;
+        ((System.Collections.Specialized.INotifyCollectionChanged)chatRows.Items).CollectionChanged += (_, e) =>
+        {
+            if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset) resets++;
+        };
+        Apply.Invoke(manager, new object[] { new AppUpdate.FullState(manager.State with { rev = manager.State.rev + 1 }) });
+        Check(resets == 1, $"DesktopShell should rebuild sidebar once per FullState update (actual: {resets})");
+        Pump();
+
+        typeof(DesktopShell).GetMethod("OnNearby", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(shell, new object[] { shell, new RoutedEventArgs() });
+        Pump();
+        var mainHost = (ContentControl)shell.FindName("MainHost");
+        Check(mainHost.Content is NearbyView, "Nearby pane opens when selected");
+        manager.OpenChat(Peer);
+        Pump();
+        Check(mainHost.Content is ChatView, "Opening a chat clears _showingNearby and displays ChatView");
+        window.Content = null;
+        Pump();
     }
 
     private static void PumpUntil(Func<bool> ready) {

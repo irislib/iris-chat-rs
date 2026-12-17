@@ -179,6 +179,45 @@ class ChatMessageComponentsTest {
             "https://files.example/blob?secret=key").forEach { assertFalse(isAttachmentUploadUrl(it)) }
     }
 
+    @Test
+    fun draftPersistenceNeverWipesBeforeInitialHydration() {
+        assertFalse(shouldPersistChatDraft(lastPersistedDraft = null, currentDraft = ""))
+        assertTrue(shouldPersistChatDraft(lastPersistedDraft = null, currentDraft = "typed early"))
+        assertFalse(shouldPersistChatDraft(lastPersistedDraft = "saved", currentDraft = "saved"))
+        assertTrue(shouldPersistChatDraft(lastPersistedDraft = "saved", currentDraft = ""))
+    }
+
+    @Test
+    fun directFileSendModeSurvivesAppendingDirectShareWhenFilesAreStaged() {
+        assertTrue(directFileSendMode(current = true, hasFiles = true, selectedDirectly = false))
+        assertFalse(directFileSendMode(current = true, hasFiles = false, selectedDirectly = false))
+        assertTrue(directFileSendMode(current = false, hasFiles = false, selectedDirectly = true))
+    }
+
+    @Test
+    fun qrCameraBindingFallsBackFromBrokenOrMissingBackCameraToFront() {
+        val boundFrontWhenBackMissing = bindFirstWorkingCamera(
+            candidates = listOf("back", "front"),
+            isAvailable = { it == "front" },
+            bind = {},
+        )
+        assertEquals("front", boundFrontWhenBackMissing)
+
+        val boundFrontWhenBackThrows = bindFirstWorkingCamera(
+            candidates = listOf("back", "front"),
+            isAvailable = { true },
+            bind = { if (it == "back") error("camera busy") },
+        )
+        assertEquals("front", boundFrontWhenBackThrows)
+
+        val boundNone = bindFirstWorkingCamera(
+            candidates = listOf("back", "front"),
+            isAvailable = { true },
+            bind = { error("all cameras busy") },
+        )
+        assertEquals(null, boundNone)
+    }
+
     private fun makeMessage(
         body: String,
         attachments: List<MessageAttachmentSnapshot> = emptyList(),

@@ -240,6 +240,7 @@ fn settings_menu_row(
     let row = adw::ActionRow::builder()
         .title(title)
         .subtitle(subtitle.unwrap_or_default())
+        .use_markup(false)
         .activatable(true)
         .build();
     let icon = gtk::Image::from_icon_name(page.icon_name());
@@ -344,6 +345,7 @@ fn profile_group(
     let group = adw::PreferencesGroup::builder().title("Profile").build();
 
     let avatar_row = adw::ActionRow::new();
+    avatar_row.set_use_markup(false);
     let avatar = adw::Avatar::new(56, Some(&account.display_name), true);
     if let Some(url) = account.picture_url.as_ref() {
         image_cache::fetch_proxied_into_avatar(&avatar, url, prefs, 112);
@@ -427,7 +429,7 @@ fn profile_group(
     let manager_for_apply = manager.clone();
     let picture_url = account.picture_url.clone();
     let about_buffer_for_apply = about_view.buffer();
-    name_row.connect_apply(move |row| {
+    name_row.connect_entry_activated(move |row| {
         let value = row.text().trim().to_string();
         if value.is_empty() {
             return;
@@ -643,7 +645,10 @@ fn relays_group(prefs: &PreferencesSnapshot, manager: &Rc<AppManager>) -> adw::P
         .build();
 
     for url in &prefs.nostr_relay_urls {
-        let row = adw::ActionRow::builder().title(url).build();
+        let row = adw::ActionRow::builder()
+            .title(url)
+            .use_markup(false)
+            .build();
         let remove = gtk::Button::from_icon_name("user-trash-symbolic");
         remove.add_css_class("flat");
         remove.set_valign(gtk::Align::Center);
@@ -681,7 +686,7 @@ fn relays_group(prefs: &PreferencesSnapshot, manager: &Rc<AppManager>) -> adw::P
     add_row.add_suffix(&add_button);
 
     let manager_for_apply = manager.clone();
-    add_row.connect_apply(move |row| {
+    add_row.connect_entry_activated(move |row| {
         let value = row.text().trim().to_string();
         if value.is_empty() {
             return;

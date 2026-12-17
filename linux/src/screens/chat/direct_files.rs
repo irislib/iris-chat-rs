@@ -35,37 +35,7 @@ pub(super) fn card(
                 open.set_widget_name(&format!("chatDirectTransferOpen-{}", transfer.id));
                 let path = path.clone();
                 open.connect_clicked(move |_| {
-                    let target = std::path::Path::new(&path);
-                    let dangerous =
-                        target
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| {
-                                matches!(
-                                    ext.to_ascii_lowercase().as_str(),
-                                    "desktop"
-                                        | "sh"
-                                        | "bash"
-                                        | "zsh"
-                                        | "py"
-                                        | "pl"
-                                        | "rb"
-                                        | "appimage"
-                                        | "run"
-                                        | "bin"
-                                        | "exe"
-                                        | "jar"
-                                        | "msi"
-                                        | "bat"
-                                        | "cmd"
-                                        | "ps1"
-                                )
-                            });
-                    let open_target = if dangerous {
-                        target.parent().unwrap_or(target)
-                    } else {
-                        target
-                    };
+                    let open_target = open_target_for_path(std::path::Path::new(&path));
                     let file = gtk::gio::File::for_path(open_target);
                     let _ = gtk::gio::AppInfo::launch_default_for_uri(
                         file.uri().as_str(),
@@ -185,6 +155,143 @@ fn size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn open_target_for_path(target: &std::path::Path) -> std::path::PathBuf {
+    if is_safe_direct_preview(target) {
+        target.to_path_buf()
+    } else {
+        target.parent().unwrap_or(target).to_path_buf()
+    }
+}
+
+fn is_safe_direct_preview(target: &std::path::Path) -> bool {
+    let Some(ext) = normalized_extension(target) else {
+        return false;
+    };
+    let Some(allowed_mimes) = allowed_mimes_for_extension(&ext) else {
+        return false;
+    };
+    let file = gtk::gio::File::for_path(target);
+    let Ok(info) = file.query_info(
+        "standard::type,standard::content-type",
+        gtk::gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        gtk::gio::Cancellable::NONE,
+    ) else {
+        return false;
+    };
+    if info.file_type() != gtk::gio::FileType::Regular {
+        return false;
+    }
+    let Some(sniffed_mime) = info
+        .content_type()
+        .and_then(|ct| mime_from_content_type(&ct))
+    else {
+        return false;
+    };
+    if !allowed_mimes.contains(&sniffed_mime.as_str()) {
+        return false;
+    }
+    // Also sniff content bytes without filename bias so a disguised script,
+    // desktop entry, SVG, or executable with a safe extension cannot slip past
+    // filename-weighted MIME resolution.
+    let Ok(mut reader) = std::fs::File::open(target) else {
+        return false;
+    };
+    let mut prefix = [0u8; 4096];
+    let Ok(read) = std::io::Read::read(&mut reader, &mut prefix) else {
+        return false;
+    };
+    if read == 0 {
+        return true;
+    }
+    let (content_type, uncertain) =
+        gtk::gio::content_type_guess(None::<&std::path::Path>, &prefix[..read]);
+    let Some(content_mime) = mime_from_content_type(&content_type) else {
+        return false;
+    };
+    if allowed_mimes.contains(&content_mime.as_str()) {
+        return true;
+    }
+    uncertain
+        && content_mime == "application/octet-stream"
+        && matches!(
+            ext.as_str(),
+            "avif"
+                | "heic"
+                | "heif"
+                | "mp3"
+                | "wav"
+                | "ogg"
+                | "oga"
+                | "opus"
+                | "flac"
+                | "m4a"
+                | "aac"
+                | "mp4"
+                | "m4v"
+                | "webm"
+                | "mov"
+                | "mkv"
+                | "ogv"
+        )
+}
+
+fn normalized_extension(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let trimmed = name.trim();
+    if trimmed != name || trimmed.ends_with('.') {
+        return None;
+    }
+    let (stem, ext) = trimmed.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn mime_from_content_type(content_type: &str) -> Option<String> {
+    gtk::gio::content_type_get_mime_type(content_type)
+        .map(|mime| mime.to_ascii_lowercase())
+        .or_else(|| {
+            content_type
+                .contains('/')
+                .then(|| content_type.to_ascii_lowercase())
+        })
+}
+
+fn allowed_mimes_for_extension(ext: &str) -> Option<&'static [&'static str]> {
+    match ext {
+        "png" => Some(&["image/png"]),
+        "jpg" | "jpeg" => Some(&["image/jpeg"]),
+        "gif" => Some(&["image/gif"]),
+        "webp" => Some(&["image/webp"]),
+        "bmp" => Some(&["image/bmp", "image/x-ms-bmp"]),
+        "tif" | "tiff" => Some(&["image/tiff"]),
+        "avif" => Some(&["image/avif"]),
+        "heic" => Some(&["image/heic", "image/heif"]),
+        "heif" => Some(&["image/heif", "image/heic"]),
+        "mp3" => Some(&["audio/mpeg"]),
+        "wav" => Some(&["audio/wav", "audio/x-wav", "audio/vnd.wave"]),
+        "ogg" | "oga" | "opus" => Some(&[
+            "audio/ogg",
+            "audio/opus",
+            "audio/x-opus+ogg",
+            "audio/x-vorbis+ogg",
+            "application/ogg",
+        ]),
+        "flac" => Some(&["audio/flac", "audio/x-flac"]),
+        "m4a" => Some(&["audio/mp4", "audio/x-m4a", "audio/aac"]),
+        "aac" => Some(&["audio/aac", "audio/x-aac"]),
+        "mp4" | "m4v" => Some(&["video/mp4", "video/x-m4v"]),
+        "webm" => Some(&["video/webm", "audio/webm"]),
+        "mov" => Some(&["video/quicktime"]),
+        "mkv" => Some(&["video/x-matroska"]),
+        "ogv" => Some(&["video/ogg", "application/ogg"]),
+        "pdf" => Some(&["application/pdf"]),
+        "txt" => Some(&["text/plain"]),
+        _ => None,
     }
 }
 

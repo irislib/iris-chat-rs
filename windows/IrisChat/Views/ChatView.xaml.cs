@@ -27,6 +27,8 @@ public partial class ChatView : UserControl
     private (string ChatId, string Text)? _pendingDraft;
     private Window? _hostWindow;
     private string? _focusedChatId;
+    private string? _lastMarkedSeenChatId;
+    private HashSet<string>? _lastMarkedSeenIds;
     private MessageTimeline? _timeline;
 
     public ChatView()
@@ -74,6 +76,10 @@ public partial class ChatView : UserControl
             _hostWindow = null;
             _capabilityTimer.Stop();
             _checkingSince = null;
+            _focusedChatId = null;
+            _lastMarkedSeenChatId = null;
+            _lastMarkedSeenIds = null;
+            _timeline?.Reset();
             DirectCapabilityPanel.Visibility = Visibility.Collapsed;
             App.CurrentManager.PropertyChanged -= OnChanged;
             Composer.Submitted -= OnSubmit;
@@ -86,7 +92,26 @@ public partial class ChatView : UserControl
 
     private void OnVoiceCall(object sender, RoutedEventArgs e) { if (App.CurrentManager.CurrentChat is {} c) App.CurrentManager.DispatchCall(new AppAction.StartCall(c.chatId, false)); }
     private void OnVideoCall(object sender, RoutedEventArgs e) { if (App.CurrentManager.CurrentChat is {} c) App.CurrentManager.DispatchCall(new AppAction.StartCall(c.chatId, true)); }
-    private void OnChanged(object? sender, PropertyChangedEventArgs e) => Refresh();
+    private void OnChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AppManager.CanMarkActiveChatSeen))
+        {
+            if (!App.CurrentManager.CanMarkActiveChatSeen)
+            {
+                _lastMarkedSeenChatId = null;
+                _lastMarkedSeenIds = null;
+            }
+            else if (App.CurrentManager.CurrentChat is { } chat && (ChatId == null || chat.chatId == ChatId))
+            {
+                MarkVisibleMessagesSeen(chat);
+            }
+            return;
+        }
+        if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(AppManager.State))
+        {
+            Refresh();
+        }
+    }
 
     private void OnUserActivity(object? sender, InputEventArgs e)
     {
@@ -112,6 +137,8 @@ public partial class ChatView : UserControl
             _checkingSince = null;
             _capabilityTimer.Stop();
             _focusedChatId = chat.chatId;
+            _lastMarkedSeenChatId = null;
+            _lastMarkedSeenIds = null;
             _timeline!.Reset();
             if (!userBlocked && !messageRequest && !removedFromGroup)
             {
@@ -212,29 +239,54 @@ public partial class ChatView : UserControl
             TypingText.Visibility = Visibility.Collapsed;
         }
 
-        _timeline!.Update(chat, AuthorLabel);
+        _timeline!.Update(chat, message => AuthorLabel(chat, message));
 
         MarkVisibleMessagesSeen(chat);
     }
 
-    private static void MarkVisibleMessagesSeen(CurrentChatSnapshot chat)
+    private void MarkVisibleMessagesSeen(CurrentChatSnapshot chat)
     {
-        if (!App.CurrentManager.CanMarkActiveChatSeen) return;
+        if (!App.CurrentManager.CanMarkActiveChatSeen)
+        {
+            _lastMarkedSeenChatId = null;
+            _lastMarkedSeenIds = null;
+            return;
+        }
 
         var messages = chat.messages ?? Array.Empty<ChatMessageSnapshot>();
         var unread = messages
             .Where(m => !m.isOutgoing && m.kind == ChatMessageKind.User && m.delivery != DeliveryState.Seen)
             .Select(m => m.id)
             .ToArray();
-        if (unread.Length > 0)
+        if (unread.Length == 0)
         {
-            App.CurrentManager.MarkMessagesSeen(chat.chatId, unread);
+            _lastMarkedSeenChatId = null;
+            _lastMarkedSeenIds = null;
+            return;
         }
+        if (_lastMarkedSeenChatId == chat.chatId
+            && _lastMarkedSeenIds != null
+            && unread.All(id => _lastMarkedSeenIds.Contains(id)))
+        {
+            return;
+        }
+        _lastMarkedSeenChatId = chat.chatId;
+        _lastMarkedSeenIds = new HashSet<string>(unread, StringComparer.Ordinal);
+        App.CurrentManager.MarkMessagesSeen(chat.chatId, unread);
     }
 
-    private string AuthorLabel(string pubkeyHex)
+    internal static string AuthorLabel(CurrentChatSnapshot chat, ChatMessageSnapshot message)
     {
-        return string.IsNullOrEmpty(pubkeyHex) ? string.Empty : "Iris user";
+        var author = (message.author ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(author)) return author;
+        if (!string.IsNullOrWhiteSpace(message.authorOwnerPubkeyHex) && chat.participants != null)
+        {
+            var participant = chat.participants.FirstOrDefault(p =>
+                string.Equals(p.ownerPubkeyHex, message.authorOwnerPubkeyHex, StringComparison.OrdinalIgnoreCase));
+            var participantName = participant?.displayName?.Trim();
+            if (!string.IsNullOrEmpty(participantName)) return participantName;
+        }
+        return string.Empty;
     }
 
     private void OnSubmit(string text, IList<string> stagedAttachments)
@@ -409,8 +461,22 @@ public partial class ChatView : UserControl
         ChatMuteMenu.Show(this, App.CurrentManager, chat.chatId, chat.isMuted);
     }
 
-    private void ShowDirectChatInfo(CurrentChatSnapshot chat)
+    private void ShowDirectChatInfo(CurrentChatSnapshot chat) =>
+        BuildDirectChatInfoWindow(chat).ShowDialog();
+
+    internal Window BuildDirectChatInfoWindow(CurrentChatSnapshot chat)
     {
+        var manager = App.CurrentManager;
+        var chatId = chat.chatId;
+        var accountAtOpen = manager.Account?.publicKeyHex;
+        var latestChat = chat;
+        CurrentChatSnapshot LiveChat()
+        {
+            if (manager.CurrentChat is { } current && current.chatId == chatId)
+                latestChat = current;
+            return latestChat;
+        }
+
         var window = new Window
         {
             Title = chat.displayName,
@@ -433,101 +499,142 @@ public partial class ChatView : UserControl
         var liveHeader = new StackPanel();
         object? renderedHeader = null;
         stack.Children.Add(liveHeader);
-        void RefreshHeader()
-        {
-            var current = App.CurrentManager.CurrentChat;
-            if (current?.chatId != chat.chatId) return;
-            var key = (current.displayName, current.pictureUrl, current.subtitle,
-                current.socialConnection?.badge, current.socialConnection?.description);
-            if (object.Equals(renderedHeader, key)) return;
-            renderedHeader = key;
-            window.Title = current.displayName;
-            liveHeader.Children.Clear();
-            liveHeader.Children.Add(BuildDirectInfoHeader(current));
-            if (current.socialConnection is { } connection)
-            {
-                var relationship = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
-                if (connection.badge is not null)
-                {
-                    var badgeBackground = Avatar.SocialBadgeBackground(connection.badge, ResourceBrush("AccentAlt"));
-                    relationship.Children.Add(new Border {
-                        Width = 16, Height = 16, CornerRadius = new CornerRadius(8),
-                        Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center,
-                        Background = badgeBackground,
-                        Child = new TextBlock {
-                            Text = Avatar.SocialBadgeGlyph(connection.badge), Foreground = Avatar.ContrastForeground(badgeBackground),
-                            FontSize = 11, FontWeight = FontWeights.Bold,
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center,
-                        },
-                    });
-                }
-                relationship.Children.Add(new TextBlock {
-                    Text = connection.description,
-                    Foreground = ResourceBrush("TextMuted"), TextWrapping = TextWrapping.Wrap,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-                liveHeader.Children.Add(relationship);
-            }
-        }
-        PropertyChangedEventHandler updateHeader = (_, _) => RefreshHeader();
-        App.CurrentManager.PropertyChanged += updateHeader;
-        window.Closed += (_, _) => App.CurrentManager.PropertyChanged -= updateHeader;
-        RefreshHeader();
+
         if (!string.IsNullOrWhiteSpace(chat.about))
         {
             stack.Children.Add(BuildAboutSection(chat.about!));
         }
-        var commonGroups = App.CurrentManager.MutualGroups(chat.chatId);
+        var commonGroups = manager.MutualGroups(chatId);
         if (commonGroups.Length > 0)
         {
             stack.Children.Add(BuildCommonGroupsSection(commonGroups, window));
         }
 
-        stack.Children.Add(new ContactActions { ChatId = chat.chatId, ShowProfileActions = true });
-        stack.Children.Add(BuildNicknameSection(chat));
+        stack.Children.Add(new ContactActions { ChatId = chatId, ShowProfileActions = true });
+        var nicknameHost = new ContentControl();
+        object? renderedNickname = null;
+        stack.Children.Add(nicknameHost);
+
         var pin = new Button { Margin = new Thickness(0, 0, 0, 8), HorizontalAlignment = HorizontalAlignment.Left };
-        void RefreshPin() => pin.Content = App.CurrentManager.Preferences.pinnedChatIds.Contains(chat.chatId) ? "Unpin chat" : "Pin chat";
-        pin.Click += (_, _) => App.CurrentManager.SetChatPinned(chat.chatId, !App.CurrentManager.Preferences.pinnedChatIds.Contains(chat.chatId));
-        PropertyChangedEventHandler updatePin = (_, _) => RefreshPin();
-        App.CurrentManager.PropertyChanged += updatePin;
-        window.Closed += (_, _) => App.CurrentManager.PropertyChanged -= updatePin;
-        RefreshPin();
+        pin.Click += (_, _) => manager.SetChatPinned(chatId, !manager.Preferences.pinnedChatIds.Contains(chatId));
         stack.Children.Add(pin);
+
         stack.Children.Add(BuildDirectInfoButton(
             "Mute notifications…",
-            () => ChatMuteMenu.Show(window, App.CurrentManager, chat.chatId, chat.isMuted)
-        ));
-        var blocked = App.CurrentManager.IsUserBlocked(chat.chatId);
-        stack.Children.Add(BuildDirectInfoButton(
-            blocked ? "Unblock user" : "Block user",
             () =>
             {
-                if (blocked)
-                    App.CurrentManager.SetUserBlocked(chat.chatId, false);
-                else
-                    ShowBlockUserDialog(chat.chatId, chat.displayName);
-            },
-            destructive: !blocked
+                var isMuted = manager.CurrentChat is { } current && current.chatId == chatId
+                    ? current.isMuted
+                    : AppManager.IsChatMuted(manager.State, chatId);
+                ChatMuteMenu.Show(window, manager, chatId, isMuted);
+            }
         ));
+
+        var blockButton = new Button
+        {
+            Padding = new Thickness(12, 8, 12, 8),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 0, 0, 8),
+        };
+        blockButton.Click += (_, _) =>
+        {
+            if (manager.IsUserBlocked(chatId))
+                manager.SetUserBlocked(chatId, false);
+            else
+                ShowBlockUserDialog(chatId, LiveChat().displayName);
+        };
+        stack.Children.Add(blockButton);
+
         stack.Children.Add(BuildDirectInfoButton(
             "Report user",
-            () => ShowReportUserDialog(chat.chatId, chat.displayName),
+            () => ShowReportUserDialog(chatId, LiveChat().displayName),
             destructive: true
         ));
         stack.Children.Add(BuildDirectInfoButton(
             "Delete chat",
             () =>
             {
-                App.CurrentManager.DeleteChat(chat.chatId);
+                manager.DeleteChat(chatId);
                 window.Close();
             },
             destructive: true
         ));
 
+        void RefreshDialog(bool allowClose)
+        {
+            if (allowClose && (accountAtOpen == null || manager.Account?.publicKeyHex != accountAtOpen))
+            {
+                window.Close();
+                return;
+            }
+            var current = LiveChat();
+            var headerKey = (current.displayName, current.nickname, current.profileName, current.pictureUrl,
+                current.subtitle, current.socialConnection?.badge, current.socialConnection?.description);
+            if (!object.Equals(renderedHeader, headerKey))
+            {
+                renderedHeader = headerKey;
+                window.Title = current.displayName;
+                liveHeader.Children.Clear();
+                liveHeader.Children.Add(BuildDirectInfoHeader(current));
+                if (current.socialConnection is { } connection)
+                {
+                    var relationship = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+                    if (connection.badge is not null)
+                    {
+                        var badgeBackground = Avatar.SocialBadgeBackground(connection.badge, ResourceBrush("AccentAlt"));
+                        relationship.Children.Add(new Border
+                        {
+                            Width = 16, Height = 16, CornerRadius = new CornerRadius(8),
+                            Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center,
+                            Background = badgeBackground,
+                            Child = new TextBlock
+                            {
+                                Text = Avatar.SocialBadgeGlyph(connection.badge), Foreground = Avatar.ContrastForeground(badgeBackground),
+                                FontSize = 11, FontWeight = FontWeights.Bold,
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                VerticalAlignment = VerticalAlignment.Center,
+                            },
+                        });
+                    }
+                    relationship.Children.Add(new TextBlock
+                    {
+                        Text = connection.description,
+                        Foreground = ResourceBrush("TextMuted"), TextWrapping = TextWrapping.Wrap,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                    liveHeader.Children.Add(relationship);
+                }
+            }
+
+            var nicknameKey = (current.nickname, current.contactNote, current.profileName, current.displayName);
+            if (!object.Equals(renderedNickname, nicknameKey))
+            {
+                renderedNickname = nicknameKey;
+                nicknameHost.Content = BuildNicknameSection(current);
+            }
+
+            pin.Content = manager.Preferences.pinnedChatIds.Contains(chatId) ? "Unpin chat" : "Pin chat";
+            var isBlocked = manager.IsUserBlocked(chatId);
+            blockButton.Content = isBlocked ? "Unblock user" : "Block user";
+            blockButton.Foreground = ResourceBrush(isBlocked ? "TextPrimary" : "Danger");
+        }
+
+        PropertyChangedEventHandler updateDialog = (_, e) =>
+        {
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(AppManager.State))
+                RefreshDialog(allowClose: true);
+        };
+        RefreshDialog(allowClose: false);
+        window.Loaded += (_, _) =>
+        {
+            manager.PropertyChanged += updateDialog;
+            RefreshDialog(allowClose: true);
+        };
+        window.Closed += (_, _) => manager.PropertyChanged -= updateDialog;
+
         scroll.Content = stack;
         window.Content = scroll;
-        window.ShowDialog();
+        return window;
     }
 
     private static FrameworkElement BuildDirectInfoHeader(CurrentChatSnapshot chat)

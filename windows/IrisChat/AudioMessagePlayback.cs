@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -53,13 +54,52 @@ public sealed class AudioMessagePlayback : IDisposable
 
     public void Detach()
     {
-        _leases--;
+        if (_leases > 0) _leases--;
         // A delivery receipt rebuilds message rows. Let the replacement row
         // attach before deciding that the user has left this conversation.
         _dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
         {
             if (_leases == 0) Dispose();
         }));
+    }
+
+    public static void DisposeAll()
+    {
+        foreach (var playback in new List<AudioMessagePlayback>(Players.Values))
+        {
+            playback.Dispose(synchronousCleanup: true);
+        }
+        Players.Clear();
+        _active = null;
+    }
+
+    public static void SweepStaleTempDirectories(string? tempRoot = null)
+    {
+        var root = tempRoot ?? Path.GetTempPath();
+        if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
+        try
+        {
+            var activeDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var playback in Players.Values)
+            {
+                if (!string.IsNullOrEmpty(playback._directory))
+                {
+                    try { activeDirs.Add(Path.GetFullPath(playback._directory!)); } catch { }
+                }
+            }
+            foreach (var dir in Directory.EnumerateDirectories(root, "iris-audio-*"))
+            {
+                try
+                {
+                    if (activeDirs.Contains(Path.GetFullPath(dir))) continue;
+                    Directory.Delete(dir, true);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     public static bool IsAudio(bool isAudio, string filename) => isAudio ||
@@ -187,28 +227,76 @@ public sealed class AudioMessagePlayback : IDisposable
         Changed?.Invoke();
     }
 
-    private void ClosePlayer()
+    private void ClosePlayer(bool synchronousCleanup = false)
     {
         _player?.Close();
         _player = null;
         _ready = false;
-        Remove(_directory);
+        Remove(_directory, synchronousCleanup);
         _directory = null;
     }
 
-    private static void Remove(string? directory)
+    private static bool TryDeleteDirectory(string directory)
     {
-        if (directory == null) return;
-        try { Directory.Delete(directory, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        if (!Directory.Exists(directory)) return true;
+        try
+        {
+            Directory.Delete(directory, true);
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
-    public void Dispose()
+    private static void Remove(string? directory, bool synchronousRetry = false)
+    {
+        if (string.IsNullOrEmpty(directory)) return;
+        if (TryDeleteDirectory(directory)) return;
+        if (synchronousRetry)
+        {
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                Thread.Sleep(40);
+                if (TryDeleteDirectory(directory)) return;
+            }
+            return;
+        }
+        var target = directory;
+        _ = Task.Run(async () =>
+        {
+            int[] delaysMs = { 50, 100, 200, 500, 1000 };
+            foreach (var delay in delaysMs)
+            {
+                await Task.Delay(delay).ConfigureAwait(false);
+                if (TryDeleteDirectory(target)) return;
+            }
+        });
+    }
+
+    public void Dispose() => Dispose(synchronousCleanup: false);
+
+    private void Dispose(bool synchronousCleanup)
     {
         if (_disposed) return;
         _disposed = true;
-        Pause();
-        ClosePlayer();
+        _generation++;
+        _wantsToPlay = false;
+        _timer.Stop();
+        IsPlaying = false;
+        IsLoading = false;
+        ClosePlayer(synchronousCleanup);
         Players.Remove(_key);
         if (_active == this) _active = null;
+        Changed?.Invoke();
     }
 }

@@ -1,17 +1,25 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use iris_chat_core::OutgoingAttachment;
-use tempfile::NamedTempFile;
+use tempfile::TempPath;
+
+const SUBMITTED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct SubmittedImage {
+    _path: TempPath,
+    seen_busy: bool,
+    submitted_at: Instant,
+}
 
 #[derive(Default)]
 pub(super) struct AttachmentDrafts {
     chats: HashMap<String, Vec<OutgoingAttachment>>,
     generation: u64,
-    images: HashMap<String, NamedTempFile>,
-    // Core ingestion is asynchronous. Keep only the generated source files (no
-    // pixel buffers) through the app session, including direct-send preparation.
-    // NamedTempFile removes them when the manager is dropped on app shutdown.
-    submitted_images: Vec<NamedTempFile>,
+    images: HashMap<String, TempPath>,
+    // Core ingestion is asynchronous. Hold only the unlinked TempPaths (no open
+    // FDs or pixel buffers) until Core finishes uploading/preparing or logout clears them.
+    submitted_images: Vec<SubmittedImage>,
 }
 
 impl AttachmentDrafts {
@@ -43,8 +51,8 @@ impl AttachmentDrafts {
         }
     }
 
-    pub fn stage_image(&mut self, chat: &str, image: NamedTempFile) {
-        let path = image.path().to_string_lossy().into_owned();
+    pub fn stage_image(&mut self, chat: &str, image: TempPath) {
+        let path = image.to_string_lossy().into_owned();
         self.stage(
             chat,
             OutgoingAttachment {
@@ -67,24 +75,45 @@ impl AttachmentDrafts {
         // started before it must not add files to the next message.
         self.generation = self.generation.wrapping_add(1);
         let files = self.chats.remove(chat).unwrap_or_default();
+        let now = Instant::now();
         for file in &files {
             if let Some(image) = self.images.remove(&file.file_path) {
-                self.submitted_images.push(image);
+                self.submitted_images.push(SubmittedImage {
+                    _path: image,
+                    seen_busy: false,
+                    submitted_at: now,
+                });
             }
         }
         files
+    }
+
+    pub fn reconcile_busy(&mut self, busy: bool) {
+        if busy {
+            for image in &mut self.submitted_images {
+                image.seen_busy = true;
+            }
+        } else {
+            let now = Instant::now();
+            self.submitted_images.retain(|image| {
+                !image.seen_busy
+                    && now.saturating_duration_since(image.submitted_at) < SUBMITTED_IMAGE_IDLE_TTL
+            });
+        }
     }
 
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.chats.clear();
         self.images.clear();
+        self.submitted_images.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn send_and_clear_end_the_draft_even_without_attachments() {
@@ -98,10 +127,10 @@ mod tests {
     }
 
     #[test]
-    fn owns_only_generated_images_and_keeps_submitted_sources_alive() {
+    fn owns_only_generated_images_and_prunes_submitted_temp_paths_after_upload_or_clear() {
         let original = NamedTempFile::new().unwrap();
-        let image = NamedTempFile::new().unwrap();
-        let image_path = image.path().to_owned();
+        let image = NamedTempFile::new().unwrap().into_temp_path();
+        let image_path = image.to_path_buf();
         let mut drafts = AttachmentDrafts::default();
         drafts.stage(
             "a",
@@ -114,17 +143,30 @@ mod tests {
         drafts.remove("a", original.path().to_str().unwrap());
         assert!(original.path().exists());
         assert_eq!(drafts.take("a").len(), 1);
+        // Unrelated non-busy snapshots before Core starts uploading keep the source alive.
+        drafts.reconcile_busy(false);
+        assert!(image_path.exists());
+        // Busy transition marks ingestion in progress; completion prunes the TempPath.
+        drafts.reconcile_busy(true);
+        assert!(image_path.exists());
+        drafts.reconcile_busy(false);
+        assert!(
+            !image_path.exists(),
+            "completed upload must delete submitted clipboard PNG"
+        );
+
+        let image = NamedTempFile::new().unwrap().into_temp_path();
+        let image_path = image.to_path_buf();
+        drafts.stage_image("a", image);
+        assert_eq!(drafts.take("a").len(), 1);
         drafts.clear();
         assert!(
-            image_path.exists(),
-            "queued core ingestion still needs the source"
+            !image_path.exists(),
+            "logout/clear must delete submitted clipboard PNGs"
         );
-        drop(drafts);
-        assert!(!image_path.exists());
 
-        let image = NamedTempFile::new().unwrap();
-        let image_path = image.path().to_owned();
-        let mut drafts = AttachmentDrafts::default();
+        let image = NamedTempFile::new().unwrap().into_temp_path();
+        let image_path = image.to_path_buf();
         drafts.stage_image("a", image);
         drafts.remove("a", image_path.to_str().unwrap());
         assert!(

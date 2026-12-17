@@ -26,7 +26,7 @@ public sealed class SystemDesktopNotificationPoster : IDesktopNotificationPoster
     }
 
     public void Post(string title, string body, DesktopNotificationTarget target) =>
-        Post(title, body, target, playSound: target.Kind != "message");
+        Post(title, body, target, playSound: false);
 
     public void Post(string title, string body, DesktopNotificationTarget target, bool playSound)
     {

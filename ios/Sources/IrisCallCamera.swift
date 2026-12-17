@@ -17,10 +17,21 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 #else
     private var selectedDeviceID = ""
+    private var activeDeviceID = ""
 #endif
 
     static func shouldMirror(position: AVCaptureDevice.Position) -> Bool {
         position != .back
+    }
+
+    static func preferredPresets(forHeight height: Int) -> [AVCaptureSession.Preset] {
+        height > 720
+            ? [.hd1920x1080, .hd1280x720, .vga640x480, .medium]
+            : [.hd1280x720, .vga640x480, .medium]
+    }
+
+    static func selectPreset(forHeight height: Int, canSet: (AVCaptureSession.Preset) -> Bool) -> AVCaptureSession.Preset? {
+        preferredPresets(forHeight: height).first(where: canSet)
     }
 
     init(queue: DispatchQueue,
@@ -42,18 +53,52 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         self.position = device.position
     }
 #else
+    static func shouldRestartSession(
+        isRunning: Bool,
+        currentHeight: Int,
+        requestedHeight: Int,
+        activeDeviceID: String,
+        resolvedDeviceID: String
+    ) -> Bool {
+        !(isRunning && currentHeight == requestedHeight && activeDeviceID == resolvedDeviceID)
+    }
+
+    static func resolveDeviceID(
+        targetID: String,
+        lookupSpecific: (String) -> String?,
+        defaultDeviceID: () -> String?
+    ) -> String? {
+        if !targetID.isEmpty { return lookupSpecific(targetID) }
+        return defaultDeviceID()
+    }
+
     func start(height: Int, deviceID: String? = nil) throws {
         let targetID = deviceID ?? self.selectedDeviceID
-        guard session == nil || self.height != height || self.selectedDeviceID != targetID else { return }
         let device: AVCaptureDevice?
-        if !targetID.isEmpty, let specific = AVCaptureDevice(uniqueID: targetID), specific.hasMediaType(.video) {
-            device = specific
+        if !targetID.isEmpty {
+            if let specific = AVCaptureDevice(uniqueID: targetID), specific.hasMediaType(.video) {
+                device = specific
+            } else {
+                device = nil
+            }
         } else {
             device = AVCaptureDevice.default(for: .video)
+            if device == nil { stop() }
         }
         guard let device else { throw NSError(domain: "IrisCall", code: 1) }
+        if !Self.shouldRestartSession(
+            isRunning: session != nil && session?.isRunning == true,
+            currentHeight: self.height,
+            requestedHeight: height,
+            activeDeviceID: self.activeDeviceID,
+            resolvedDeviceID: device.uniqueID
+        ) {
+            self.selectedDeviceID = targetID
+            return
+        }
         try startSession(device: device, height: height)
         self.selectedDeviceID = targetID
+        self.activeDeviceID = device.uniqueID
     }
 #endif
 
@@ -64,31 +109,32 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         // CallKit owns the audio session; camera startup must not reconfigure it.
         session.automaticallyConfiguresApplicationAudioSession = false
 #endif
-        session.beginConfiguration()
-        let preset: AVCaptureSession.Preset = height > 720 ? .hd1920x1080 : .hd1280x720
-        if session.canSetSessionPreset(preset) { session.sessionPreset = preset }
-        else if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
-        else { session.sessionPreset = .vga640x480 }
-        let input = try AVCaptureDeviceInput(device: device)
-        guard session.canAddInput(input) else { throw NSError(domain: "IrisCall", code: 2) }
-        session.addInput(input)
-        let output = AVCaptureVideoDataOutput()
-        output.alwaysDiscardsLateVideoFrames = true
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
-        output.setSampleBufferDelegate(self, queue: queue)
-        guard session.canAddOutput(output) else { throw NSError(domain: "IrisCall", code: 3) }
-        session.addOutput(output)
+        try {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else { throw NSError(domain: "IrisCall", code: 2) }
+            session.addInput(input)
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+            output.setSampleBufferDelegate(self, queue: queue)
+            guard session.canAddOutput(output) else { throw NSError(domain: "IrisCall", code: 3) }
+            session.addOutput(output)
+            if let preset = Self.selectPreset(forHeight: height, canSet: { session.canSetSessionPreset($0) }) {
+                session.sessionPreset = preset
+            }
 #if os(iOS)
-        if let connection = output.connection(with: .video), connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
-        }
+            if let connection = output.connection(with: .video), connection.isVideoOrientationSupported {
+                connection.videoOrientation = .portrait
+            }
 #endif
-        session.commitConfiguration()
+        }()
         if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
             try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
             device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
             device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
-            device.unlockForConfiguration()
         }
         self.height = height
         self.session = session
@@ -104,6 +150,13 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         self.output(image, UInt64(max(0, micros)))
     }
 
-    func stop() { session?.stopRunning(); session = nil; height = 0 }
+    func stop() {
+        session?.stopRunning()
+        session = nil
+        height = 0
+#if !os(iOS)
+        activeDeviceID = ""
+#endif
+    }
     deinit { stop() }
 }

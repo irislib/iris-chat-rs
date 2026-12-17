@@ -54,6 +54,7 @@ pub struct DesktopUpdates {
     prefs: RefCell<UpdatePreferences>,
     listeners: RefCell<Vec<Listener>>,
     started: Cell<bool>,
+    quit_requested: Cell<bool>,
     poll_source: RefCell<Option<glib::SourceId>>,
     rx: RefCell<Option<async_channel::Receiver<DesktopUpdateView>>>,
 }
@@ -77,6 +78,7 @@ impl DesktopUpdates {
             prefs: RefCell::new(prefs),
             listeners: RefCell::new(Vec::new()),
             started: Cell::new(false),
+            quit_requested: Cell::new(false),
             poll_source: RefCell::new(None),
             rx: RefCell::new(Some(rx)),
         })
@@ -201,10 +203,36 @@ impl DesktopUpdates {
                 let Some(this) = weak.upgrade() else {
                     break;
                 };
-                *this.view.borrow_mut() = view;
-                this.notify_listeners();
+                this.apply_update_view(view);
             }
         });
+    }
+
+    fn apply_update_view(&self, view: DesktopUpdateView) {
+        let quit_to_finish = view.quit_to_finish;
+        *self.view.borrow_mut() = view;
+        self.notify_listeners();
+        self.maybe_request_quit(quit_to_finish);
+    }
+
+    fn maybe_request_quit(&self, quit_to_finish: bool) {
+        if self.should_request_quit(quit_to_finish, skip_open_by_env()) {
+            if let Some(app) = gtk::gio::Application::default() {
+                use gtk::gio::prelude::ApplicationExt;
+                app.quit();
+            }
+        }
+    }
+
+    fn should_request_quit(&self, quit_to_finish: bool, skip_open: bool) -> bool {
+        if !quit_to_finish {
+            self.quit_requested.set(false);
+            return false;
+        }
+        if skip_open || self.quit_requested.replace(true) {
+            return false;
+        }
+        true
     }
 
     fn notify_listeners(&self) {
@@ -237,10 +265,18 @@ pub(crate) fn step_icon_name(step: DesktopUpdateStep) -> &'static str {
 fn auto_check_disabled_by_env() -> bool {
     std::env::var("IRIS_UPDATE_DISABLE_AUTO_CHECK")
         .ok()
-        .is_some_and(|value| {
-            let trimmed = value.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
+        .is_some_and(|value| is_env_truthy(&value))
+}
+
+fn skip_open_by_env() -> bool {
+    std::env::var("IRIS_UPDATE_SKIP_OPEN")
+        .ok()
+        .is_some_and(|value| is_env_truthy(&value))
+}
+
+fn is_env_truthy(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
 }
 
 fn poll_interval() -> Duration {
@@ -272,5 +308,26 @@ fn save_preferences(dir: &Path, prefs: UpdatePreferences) {
     let temp = dir.join(format!(".{PREFS_FILE}.{}", std::process::id()));
     if fs::write(&temp, bytes).is_ok() && fs::rename(&temp, &path).is_err() {
         let _ = fs::remove_file(&temp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_to_finish_fires_once_respects_skip_open_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let updates = DesktopUpdates::new(dir.path());
+        assert!(!updates.should_request_quit(false, false));
+        assert!(!updates.should_request_quit(true, true));
+        assert!(updates.should_request_quit(true, false));
+        assert!(!updates.should_request_quit(true, false));
+        assert!(!updates.should_request_quit(false, false));
+        assert!(updates.should_request_quit(true, false));
+        assert!(is_env_truthy("1"));
+        assert!(is_env_truthy(" TRUE "));
+        assert!(!is_env_truthy("0"));
+        assert!(!is_env_truthy("false"));
     }
 }

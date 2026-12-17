@@ -650,7 +650,7 @@ public class MessageInfoWindow : Window
     {
         try
         {
-            return DateTimeOffset.FromUnixTimeSeconds((long)secs)
+            return SafeUnixTime.FromUnixTimeSeconds(secs)
                 .LocalDateTime
                 .ToString("MMM d, yyyy · HH:mm");
         }

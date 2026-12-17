@@ -1,19 +1,25 @@
 package to.iris.chat.ui.screens
 
-import to.iris.chat.core.AccountImageSession
-import android.content.Context
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.DropdownMenu
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
+import android.view.MotionEvent
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import to.iris.chat.core.AccountImageSession
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -64,8 +70,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
 import java.util.UUID
@@ -348,7 +359,7 @@ internal fun copyAttachmentToCache(
 
     return runCatching {
         val displayName = displayNameForUri(context, uri)
-        val destination = File(outputDir, "${UUID.randomUUID()}-$displayName")
+        val destination = File(outputDir, boundedAttachmentCacheName(UUID.randomUUID().toString(), displayName))
         outputFile = destination
         resolver.openInputStream(uri)?.use { input ->
             destination.outputStream().use { output ->
@@ -363,6 +374,202 @@ internal fun copyAttachmentToCache(
         outputFile?.delete()
         Log.w(ChatAttachmentsLogTag, "failed to copy attachment", error)
     }.getOrNull()
+}
+
+internal fun serializePendingCameraPhoto(
+    uriString: String,
+    attachment: PickedAttachment,
+): List<String> = listOf(uriString, attachment.path, attachment.filename)
+
+internal fun restorePendingCameraPhoto(saved: List<String>?): Pair<String, PickedAttachment>? {
+    if (saved == null || saved.size != 3) return null
+    val uriString = saved[0]
+    val path = saved[1]
+    val filename = saved[2]
+    if (uriString.isBlank() || path.isBlank() || filename.isBlank()) return null
+    return uriString to PickedAttachment(path, filename)
+}
+
+internal fun launchCameraCaptureOrCleanUp(
+    filePath: String,
+    launch: () -> Unit,
+): Boolean =
+    runCatching {
+        launch()
+        true
+    }.getOrElse {
+        runCatching { File(filePath).delete() }
+        false
+    }
+
+@Composable
+internal fun rememberCameraPhotoLauncher(
+    onPhotoCaptured: (PickedAttachment) -> Unit,
+): () -> Unit {
+    val context = LocalContext.current
+    val latestOnPhotoCaptured by rememberUpdatedState(onPhotoCaptured)
+    var savedPendingPhoto by rememberSaveable(
+        stateSaver = listSaver<List<String>?, String>(
+            save = { it.orEmpty() },
+            restore = { values -> values.takeIf { it.size == 3 } },
+        ),
+    ) { mutableStateOf<List<String>?>(null) }
+    val pictureCameraPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { didTakePhoto ->
+            val pending = restorePendingCameraPhoto(savedPendingPhoto)?.second
+            savedPendingPhoto = null
+            if (didTakePhoto && pending != null) {
+                latestOnPhotoCaptured(pending)
+            } else if (pending != null) {
+                runCatching { File(pending.path).delete() }
+            }
+        }
+
+    fun launchCamera() {
+        val pending = createPendingCameraImage(context)
+        if (pending == null) {
+            Toast.makeText(context, "Couldn’t open camera", Toast.LENGTH_SHORT).show()
+            return
+        }
+        savedPendingPhoto = serializePendingCameraPhoto(pending.uri.toString(), pending.attachment)
+        val launched =
+            launchCameraCaptureOrCleanUp(pending.attachment.path) {
+                pictureCameraPicker.launch(pending.uri)
+            }
+        if (!launched) {
+            savedPendingPhoto = null
+            Toast.makeText(context, "Couldn’t open camera", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val cameraPermissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                launchCamera()
+            } else {
+                Toast.makeText(context, "Allow camera access to take a photo", Toast.LENGTH_LONG).show()
+            }
+        }
+
+    return {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCamera()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+}
+
+internal const val TEMP_ATTACHMENT_MAX_AGE_MS = 24L * 60L * 60L * 1_000L
+internal const val TEMP_ATTACHMENT_ACTIVE_GRACE_MS = 10L * 60L * 1_000L
+internal const val TEMP_ATTACHMENT_MAX_BYTES = 64L * 1024L * 1024L
+
+internal fun deleteCachedOutgoingAttachment(
+    cacheDir: File,
+    path: String,
+): Boolean =
+    runCatching {
+        val outgoingDir = File(cacheDir, "attachments/outgoing").canonicalFile
+        val target = File(path).canonicalFile
+        if (target.parentFile == outgoingDir && target.isFile) {
+            target.delete()
+        } else {
+            false
+        }
+    }.getOrDefault(false)
+
+internal fun pruneTemporaryAttachmentCache(
+    cacheDir: File,
+    protectedPaths: Set<String> = emptySet(),
+    nowMs: Long = System.currentTimeMillis(),
+    maxAgeMs: Long = TEMP_ATTACHMENT_MAX_AGE_MS,
+    recentGraceMs: Long = TEMP_ATTACHMENT_ACTIVE_GRACE_MS,
+    maxTotalBytes: Long = TEMP_ATTACHMENT_MAX_BYTES,
+) {
+    val attachmentsRoot = File(cacheDir, "attachments")
+    if (!attachmentsRoot.isDirectory) return
+    val protectedCanonical =
+        protectedPaths.mapNotNull { path ->
+            runCatching { File(path).canonicalPath }.getOrNull()
+        }.toSet()
+
+    data class CacheEntry(
+        val target: File,
+        val lastModified: Long,
+        val sizeBytes: Long,
+        val protected: Boolean,
+    )
+
+    fun collectDirectoryEntry(dir: File): CacheEntry {
+        var latestModified = dir.lastModified()
+        var totalSize = 0L
+        var isProtected = false
+        dir.walkTopDown().forEach { item ->
+            val canonical = runCatching { item.canonicalPath }.getOrNull()
+            if (canonical != null && canonical in protectedCanonical) {
+                isProtected = true
+            }
+            if (item.isFile) {
+                totalSize += item.length()
+                if (item.lastModified() > latestModified) {
+                    latestModified = item.lastModified()
+                }
+            }
+        }
+        return CacheEntry(dir, latestModified, totalSize, isProtected)
+    }
+
+    val entries = mutableListOf<CacheEntry>()
+    listOf("outgoing", "share").forEach { subDirName ->
+        val subDir = File(attachmentsRoot, subDirName)
+        subDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                val canonical = runCatching { file.canonicalPath }.getOrNull()
+                entries += CacheEntry(
+                    target = file,
+                    lastModified = file.lastModified(),
+                    sizeBytes = file.length(),
+                    protected = canonical != null && canonical in protectedCanonical,
+                )
+            }
+        }
+    }
+    attachmentsRoot.listFiles()?.forEach { child ->
+        if (child.isDirectory && child.name.startsWith("direct-")) {
+            entries += collectDirectoryEntry(child)
+        }
+    }
+
+    fun deleteEntry(entry: CacheEntry): Boolean =
+        runCatching {
+            if (entry.target.isDirectory) entry.target.deleteRecursively() else entry.target.delete()
+        }.getOrDefault(false)
+
+    val remaining = mutableListOf<CacheEntry>()
+    var totalBytes = 0L
+    for (entry in entries) {
+        val ageMs = nowMs - entry.lastModified
+        if (!entry.protected && ageMs > maxAgeMs) {
+            if (!deleteEntry(entry)) {
+                remaining += entry
+                totalBytes += entry.sizeBytes
+            }
+        } else {
+            remaining += entry
+            totalBytes += entry.sizeBytes
+        }
+    }
+    if (totalBytes <= maxTotalBytes) return
+    remaining
+        .sortedBy { it.lastModified }
+        .forEach { entry ->
+            if (totalBytes <= maxTotalBytes) return@forEach
+            val ageMs = nowMs - entry.lastModified
+            if (entry.protected || ageMs < recentGraceMs) return@forEach
+            if (deleteEntry(entry)) {
+                totalBytes -= entry.sizeBytes
+            }
+        }
 }
 
 internal fun createPendingCameraImage(context: Context): PendingCameraImage? {
@@ -396,8 +603,8 @@ private fun displayNameForUri(
 }
 
 private fun safeAttachmentName(value: String): String {
-    val basename = value.substringAfterLast('/').substringAfterLast('\\').trim()
-    return basename.ifEmpty { "attachment" }
+    val basename = value.replace('\u0000', '_').substringAfterLast('/').substringAfterLast('\\').trim()
+    return if (basename.isEmpty() || basename == "." || basename == "..") "attachment" else basename
 }
 
 @Composable
@@ -967,12 +1174,19 @@ private suspend fun openDownloadedAttachment(
         Log.w(ChatAttachmentsLogTag, "failed to open attachment", error)
     }.getOrDefault(false)
 
-internal fun safeAttachmentCacheComponent(value: String): String =
-    value
-        .split('/', '\\', ':')
-        .joinToString("-")
-        .trim()
-        .ifEmpty { "attachment" }
+internal fun safeAttachmentCacheComponent(value: String): String {
+    val sanitized =
+        value
+            .replace('\u0000', '_')
+            .split('/', '\\', ':')
+            .joinToString("-")
+            .trim()
+    return if (sanitized.isEmpty() || sanitized == "." || sanitized == "..") {
+        "attachment"
+    } else {
+        sanitized
+    }
+}
 
 internal fun mimeTypeForFilename(filename: String): String {
     val extension = filename.substringAfterLast('.', "").trim().lowercase()
@@ -1185,10 +1399,12 @@ internal fun ImageViewerDialog(
                 onShare = {
                     val attachment = item.attachments.getOrNull(pagerState.currentPage) ?: return@ImageViewerBottomChrome
                     val data = loadedData[attachment.htreeUrl] ?: return@ImageViewerBottomChrome
-                    shareImageAttachment(
-                        shareContext,
-                        DownloadedImageAttachment(data = data, filename = attachment.filename),
-                    )
+                    scope.launch {
+                        shareImageAttachment(
+                            shareContext,
+                            DownloadedImageAttachment(data = data, filename = attachment.filename),
+                        )
+                    }
                 },
                 onForward = {
                     val attachment = item.attachments.getOrNull(pagerState.currentPage) ?: return@ImageViewerBottomChrome
@@ -1365,7 +1581,6 @@ private fun ImageViewerPage(
             data == null -> CircularProgressIndicator(color = Color.White)
             isAnimated -> AnimatedImageDataView(
                 data = data,
-                onLongPress = { copyMenu = true },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(18.dp),
@@ -1392,8 +1607,8 @@ private fun ImageViewerPage(
 internal fun imageAttachmentShareUri(context: Context, item: DownloadedImageAttachment): android.net.Uri? =
     runCatching {
         val outputDir = File(context.cacheDir, "attachments/share").apply { mkdirs() }
-        val safeName = safeAttachmentCacheComponent(item.filename.ifBlank { "image" })
-        val outputFile = File(outputDir, "${UUID.randomUUID()}-$safeName")
+        val fileName = boundedAttachmentCacheName(UUID.randomUUID().toString(), item.filename.ifBlank { "image" })
+        val outputFile = File(outputDir, fileName)
         outputFile.writeBytes(item.data)
         FileProvider.getUriForFile(
                 context,
@@ -1402,9 +1617,9 @@ internal fun imageAttachmentShareUri(context: Context, item: DownloadedImageAtta
             )
     }.getOrNull()
 
-private fun shareImageAttachment(context: Context, item: DownloadedImageAttachment) {
+private suspend fun shareImageAttachment(context: Context, item: DownloadedImageAttachment) {
     runCatching {
-        val uri = imageAttachmentShareUri(context, item) ?: return
+        val uri = withContext(Dispatchers.IO) { imageAttachmentShareUri(context, item) } ?: return
         val mime =
             mimeTypeForFilename(item.filename).let { resolved ->
                 if (resolved == "application/octet-stream") {
@@ -1430,27 +1645,54 @@ private fun shareImageAttachment(context: Context, item: DownloadedImageAttachme
     }
 }
 
+private class PassiveAnimatedImageWebView(context: Context) : WebView(context) {
+    init {
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        settings.javaScriptEnabled = false
+        isVerticalScrollBarEnabled = false
+        isHorizontalScrollBarEnabled = false
+        isClickable = false
+        isLongClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
+
+    override fun onTouchEvent(event: MotionEvent?): Boolean = false
+}
+
 @Composable
 private fun AnimatedImageDataView(
     data: ByteArray,
     modifier: Modifier = Modifier,
-    onLongPress: (() -> Unit)? = null,
 ) {
-    val html = remember(data) { animatedImageHtml(data) }
+    val html by produceState<String?>(initialValue = null, data) {
+        value = withContext(Dispatchers.Default) { animatedImageHtml(data) }
+    }
+    val currentHtml = html ?: run {
+        Box(modifier = modifier)
+        return
+    }
     AndroidView(
         modifier = modifier,
         factory = { context ->
-            WebView(context).apply {
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                settings.javaScriptEnabled = false
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+            PassiveAnimatedImageWebView(context).apply {
+                tag = currentHtml
+                loadDataWithBaseURL(null, currentHtml, "text/html", "utf-8", null)
             }
         },
         update = { webView ->
-            webView.setOnLongClickListener { onLongPress?.invoke(); onLongPress != null }
-            webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+            if (webView.tag !== currentHtml) {
+                webView.tag = currentHtml
+                webView.loadDataWithBaseURL(null, currentHtml, "text/html", "utf-8", null)
+            }
+        },
+        onRelease = { webView ->
+            webView.tag = null
+            runCatching { webView.stopLoading() }
+            runCatching { webView.loadUrl("about:blank") }
+            runCatching { webView.destroy() }
         },
     )
 }

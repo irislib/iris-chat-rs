@@ -11,47 +11,256 @@ use iris_chat_core::{
 use crate::app_manager::AppManager;
 use crate::widgets::image_cache;
 
-pub fn render(group_id: &str, state: &AppState, manager: &Rc<AppManager>) -> gtk::Widget {
-    let scrolled = gtk::ScrolledWindow::new();
-    scrolled.set_hscrollbar_policy(gtk::PolicyType::Never);
-    scrolled.set_vexpand(true);
+#[derive(PartialEq)]
+struct CandidateKey {
+    chat_id: String,
+    display_name: String,
+    nickname: Option<String>,
+    profile_name: Option<String>,
+    subtitle: Option<String>,
+    social_connection: Option<iris_chat_core::SocialConnectionSnapshot>,
+}
 
-    let inner = gtk::Box::new(gtk::Orientation::Vertical, 16);
-    inner.set_margin_top(20);
-    inner.set_margin_bottom(20);
-    inner.set_margin_start(16);
-    inner.set_margin_end(16);
+#[derive(PartialEq)]
+struct GroupDetailsRenderKey {
+    account_pubkey: Option<String>,
+    details: Option<GroupDetailsSnapshot>,
+    updating_group: bool,
+    uploading_attachment: bool,
+    creating_invite: bool,
+    is_pinned: bool,
+    ttl_seconds: Option<u64>,
+    is_removed_group: bool,
+    image_proxy_enabled: bool,
+    image_proxy_url: String,
+    image_proxy_key_hex: String,
+    image_proxy_salt_hex: String,
+    image_proxy_fallback_enabled: bool,
+    candidates: Vec<CandidateKey>,
+}
 
-    let Some(details) = state
+struct EntryDraft {
+    text: String,
+    focused: bool,
+    selection: Option<(i32, i32)>,
+}
+
+pub(crate) struct GroupDetailsView {
+    pub root: gtk::ScrolledWindow,
+    pub group_id: String,
+    inner: gtk::Box,
+    rendered: Option<GroupDetailsRenderKey>,
+    name_row: Option<adw::EntryRow>,
+    about_row: Option<adw::EntryRow>,
+    add_entry: Option<adw::EntryRow>,
+    saved_name: String,
+    saved_about: String,
+}
+
+impl GroupDetailsView {
+    pub fn new(group_id: &str) -> Self {
+        let root = gtk::ScrolledWindow::new();
+        root.set_hscrollbar_policy(gtk::PolicyType::Never);
+        root.set_vexpand(true);
+
+        let inner = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        inner.set_margin_top(20);
+        inner.set_margin_bottom(20);
+        inner.set_margin_start(16);
+        inner.set_margin_end(16);
+        root.set_child(Some(&inner));
+
+        Self {
+            root,
+            group_id: group_id.to_owned(),
+            inner,
+            rendered: None,
+            name_row: None,
+            about_row: None,
+            add_entry: None,
+            saved_name: String::new(),
+            saved_about: String::new(),
+        }
+    }
+
+    pub fn update(&mut self, state: &AppState, manager: &Rc<AppManager>) {
+        let key = render_key(&self.group_id, state);
+        if self.rendered.as_ref() == Some(&key) {
+            return;
+        }
+
+        let prev_name = self.name_row.as_ref().map(capture_entry_draft);
+        let prev_about = self.about_row.as_ref().map(capture_entry_draft);
+        let prev_add = self.add_entry.as_ref().map(capture_entry_draft);
+
+        while let Some(child) = self.inner.first_child() {
+            self.inner.remove(&child);
+        }
+        self.name_row = None;
+        self.about_row = None;
+        self.add_entry = None;
+
+        let Some(details) = state
+            .group_details
+            .as_ref()
+            .filter(|d| d.group_id == self.group_id)
+        else {
+            let label = gtk::Label::new(Some("Loading group…"));
+            label.add_css_class("dim-label");
+            label.set_vexpand(true);
+            label.set_valign(gtk::Align::Center);
+            self.inner.append(&label);
+            self.saved_name.clear();
+            self.saved_about.clear();
+            self.rendered = Some(key);
+            return;
+        };
+
+        let next_name = details.name.clone();
+        let next_about = details.about.clone().unwrap_or_default();
+
+        self.inner.append(&super::chat_details_actions(
+            manager,
+            &format!("group:{}", self.group_id),
+            &details.name,
+            || {},
+        ));
+        let (settings_widget, name_row, about_row) =
+            settings_card(&self.group_id, details, state, manager);
+        self.inner.append(&settings_widget);
+        if details.can_manage {
+            if let Some(draft) = prev_name.as_ref() {
+                if next_name == self.saved_name && (draft.text != self.saved_name || draft.focused)
+                {
+                    restore_entry_draft(&name_row, draft);
+                }
+            }
+            if let Some(draft) = prev_about.as_ref() {
+                if next_about == self.saved_about
+                    && (draft.text != self.saved_about || draft.focused)
+                {
+                    restore_entry_draft(&about_row, draft);
+                }
+            }
+        }
+        self.inner
+            .append(&members_card(&self.group_id, details, state, manager));
+        if details.can_manage {
+            self.inner
+                .append(&invite_links_card(&self.group_id, details, state, manager));
+            let (add_widget, add_entry) =
+                add_members_card(&self.group_id, details, state, manager);
+            self.inner.append(&add_widget);
+            if let Some(draft) = prev_add.as_ref() {
+                if !draft.text.is_empty() || draft.focused {
+                    restore_entry_draft(&add_entry, draft);
+                }
+            }
+            self.add_entry = Some(add_entry);
+        }
+        self.inner.append(&delete_chat_card(&self.group_id, manager));
+
+        self.name_row = Some(name_row);
+        self.about_row = Some(about_row);
+        self.saved_name = next_name;
+        self.saved_about = next_about;
+        self.rendered = Some(key);
+    }
+}
+
+fn capture_entry_draft(entry: &adw::EntryRow) -> EntryDraft {
+    let focused = entry
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| &focus == entry.upcast_ref::<gtk::Widget>() || focus.is_ancestor(entry));
+    EntryDraft {
+        text: entry.text().to_string(),
+        focused,
+        selection: entry.selection_bounds(),
+    }
+}
+
+fn restore_entry_draft(entry: &adw::EntryRow, draft: &EntryDraft) {
+    if entry.text().as_str() != draft.text {
+        entry.set_text(&draft.text);
+    }
+    if draft.focused {
+        entry.grab_focus();
+        if let Some((start, end)) = draft.selection {
+            entry.select_region(start, end);
+        }
+    }
+}
+
+fn render_key(group_id: &str, state: &AppState) -> GroupDetailsRenderKey {
+    let details = state
         .group_details
         .as_ref()
         .filter(|d| d.group_id == group_id)
-    else {
-        let label = gtk::Label::new(Some("Loading group…"));
-        label.add_css_class("dim-label");
-        label.set_vexpand(true);
-        label.set_valign(gtk::Align::Center);
-        inner.append(&label);
-        scrolled.set_child(Some(&inner));
-        return scrolled.upcast();
-    };
-
-    inner.append(&super::chat_details_actions(
-        manager,
-        &format!("group:{group_id}"),
-        &details.name,
-        || {},
-    ));
-    inner.append(&settings_card(group_id, details, state, manager));
-    inner.append(&members_card(group_id, details, state, manager));
-    if details.can_manage {
-        inner.append(&invite_links_card(group_id, details, state, manager));
-        inner.append(&add_members_card(group_id, details, state, manager));
+        .cloned();
+    let local_owner_hex = state
+        .account
+        .as_ref()
+        .map(|a| a.public_key_hex.clone())
+        .unwrap_or_default();
+    let existing_member_hexes: HashSet<&str> = details
+        .as_ref()
+        .map(|d| {
+            d.members
+                .iter()
+                .map(|m| m.owner_pubkey_hex.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let candidates = state
+        .chat_list
+        .iter()
+        .filter(|chat| matches!(chat.kind, ChatKind::Direct))
+        .filter(|chat| chat.chat_id != local_owner_hex)
+        .filter(|chat| !existing_member_hexes.contains(chat.chat_id.as_str()))
+        .map(|chat| CandidateKey {
+            chat_id: chat.chat_id.clone(),
+            display_name: chat.display_name.clone(),
+            nickname: chat.nickname.clone(),
+            profile_name: chat.profile_name.clone(),
+            subtitle: chat.subtitle.clone(),
+            social_connection: chat.social_connection.clone(),
+        })
+        .collect();
+    let chat_id = format!("group:{group_id}");
+    let current_group_chat = state
+        .current_chat
+        .as_ref()
+        .filter(|chat| chat.chat_id == chat_id);
+    let is_removed_group = current_group_chat.is_some_and(|chat| {
+        matches!(chat.kind, ChatKind::Group)
+            && !chat
+                .participants
+                .iter()
+                .any(|participant| participant.is_local_owner)
+    });
+    GroupDetailsRenderKey {
+        account_pubkey: state.account.as_ref().map(|a| a.public_key_hex.clone()),
+        details,
+        updating_group: state.busy.updating_group,
+        uploading_attachment: state.busy.uploading_attachment,
+        creating_invite: state.busy.creating_invite,
+        is_pinned: state.preferences.pinned_chat_ids.contains(&chat_id),
+        ttl_seconds: current_group_chat.and_then(|chat| chat.message_ttl_seconds),
+        is_removed_group,
+        image_proxy_enabled: state.preferences.image_proxy_enabled,
+        image_proxy_url: state.preferences.image_proxy_url.clone(),
+        image_proxy_key_hex: state.preferences.image_proxy_key_hex.clone(),
+        image_proxy_salt_hex: state.preferences.image_proxy_salt_hex.clone(),
+        image_proxy_fallback_enabled: state.preferences.image_proxy_fallback_enabled,
+        candidates,
     }
-    inner.append(&delete_chat_card(group_id, manager));
+}
 
-    scrolled.set_child(Some(&inner));
-    scrolled.upcast()
+pub fn render(group_id: &str, state: &AppState, manager: &Rc<AppManager>) -> gtk::Widget {
+    let mut view = GroupDetailsView::new(group_id);
+    view.update(state, manager);
+    view.root.upcast()
 }
 
 fn delete_chat_card(group_id: &str, manager: &Rc<AppManager>) -> gtk::Widget {
@@ -85,7 +294,7 @@ fn settings_card(
     details: &GroupDetailsSnapshot,
     state: &AppState,
     manager: &Rc<AppManager>,
-) -> gtk::Widget {
+) -> (gtk::Widget, adw::EntryRow, adw::EntryRow) {
     let group = adw::PreferencesGroup::builder()
         .title("Group settings")
         .description(format!(
@@ -96,6 +305,7 @@ fn settings_card(
 
     let avatar_row = adw::ActionRow::new();
     avatar_row.set_activatable(false);
+    avatar_row.set_use_markup(false);
     let avatar = adw::Avatar::new(48, Some(&details.name), true);
     if let Some(url) = details.picture_url.as_ref() {
         image_cache::fetch_proxied_into_avatar(&avatar, url, &state.preferences, 96);
@@ -141,6 +351,7 @@ fn settings_card(
     group.add(&avatar_row);
 
     let name_row = adw::EntryRow::builder().title("Name").build();
+    name_row.set_widget_name("group-details-name");
     name_row.set_text(&details.name);
 
     if details.can_manage {
@@ -152,13 +363,18 @@ fn settings_card(
 
         let group_id_for_click = group_id.to_string();
         let manager_for_click = manager.clone();
-        let row_for_click = name_row.clone();
-        rename.connect_clicked(move |btn| {
+        let row_for_click = name_row.downgrade();
+        rename.connect_clicked(move |_| {
+            if manager_for_click.current_state().busy.updating_group {
+                return;
+            }
+            let Some(row_for_click) = row_for_click.upgrade() else {
+                return;
+            };
             let value = row_for_click.text().trim().to_string();
             if value.is_empty() {
                 return;
             }
-            btn.set_sensitive(false);
             manager_for_click.dispatch(AppAction::UpdateGroupName {
                 group_id: group_id_for_click.clone(),
                 name: value,
@@ -168,7 +384,10 @@ fn settings_card(
 
         let group_id_for_apply = group_id.to_string();
         let manager_for_apply = manager.clone();
-        name_row.connect_apply(move |row| {
+        name_row.connect_entry_activated(move |row| {
+            if manager_for_apply.current_state().busy.updating_group {
+                return;
+            }
             let value = row.text().trim().to_string();
             if value.is_empty() {
                 return;
@@ -186,14 +405,19 @@ fn settings_card(
     // About / description row. Admins can edit; everyone else sees the
     // current value read-only (or nothing if unset).
     let about_row = adw::EntryRow::builder().title("Description").build();
+    about_row.set_widget_name("group-details-about");
     about_row.set_text(details.about.as_deref().unwrap_or(""));
     if details.can_manage {
         let busy = state.busy.updating_group;
+        about_row.set_show_apply_button(true);
         about_row.set_sensitive(!busy);
 
         let group_id_for_apply = group_id.to_string();
         let manager_for_apply = manager.clone();
         about_row.connect_apply(move |row| {
+            if manager_for_apply.current_state().busy.updating_group {
+                return;
+            }
             let value = row.text().trim().to_string();
             let about = if value.is_empty() { None } else { Some(value) };
             manager_for_apply.dispatch(AppAction::UpdateGroupAbout {
@@ -225,22 +449,30 @@ fn settings_card(
     });
     mute_row.add_prefix(&mute_icon);
     let manager_for_mute = manager.clone();
+    let group_id_for_mute = group_id.to_string();
     let chat_id_for_mute = format!("group:{group_id}");
-    let muted_for_mute = details.is_muted;
+    let fallback_muted = details.is_muted;
     mute_row.connect_activated(move |row| {
         let parent = row
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
+        let muted = manager_for_mute
+            .current_state()
+            .group_details
+            .as_ref()
+            .filter(|d| d.group_id == group_id_for_mute)
+            .map(|d| d.is_muted)
+            .unwrap_or(fallback_muted);
         super::show_chat_mute_options(
             parent.as_ref(),
             &manager_for_mute,
             &chat_id_for_mute,
-            muted_for_mute,
+            muted,
         );
     });
     group.add(&mute_row);
 
-    group.upcast()
+    (group.upcast(), name_row, about_row)
 }
 
 fn members_card(
@@ -362,7 +594,7 @@ fn add_members_card(
     details: &GroupDetailsSnapshot,
     state: &AppState,
     manager: &Rc<AppManager>,
-) -> gtk::Widget {
+) -> (gtk::Widget, adw::EntryRow) {
     let group = adw::PreferencesGroup::builder()
         .title("Add members")
         .description("Search or paste a user ID.")
@@ -392,12 +624,15 @@ fn add_members_card(
     let selected_owners: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
 
     let update_add_button: Rc<dyn Fn()> = {
-        let add = add.clone();
-        let entry = entry.clone();
+        let add = add.downgrade();
+        let entry = entry.downgrade();
         let selected_owners = selected_owners.clone();
         let existing_member_hexes = existing_member_hexes.clone();
         let local_owner_hex = local_owner_hex.clone();
         Rc::new(move || {
+            let (Some(add), Some(entry)) = (add.upgrade(), entry.upgrade()) else {
+                return;
+            };
             let pending_count = pending_add_member_inputs(
                 &entry.text(),
                 &selected_owners.borrow(),
@@ -412,12 +647,19 @@ fn add_members_card(
 
     {
         let manager_for_btn = manager.clone();
-        let entry_for_btn = entry.clone();
+        let entry_for_btn = entry.downgrade();
         let selected_owners_for_btn = selected_owners.clone();
         let existing_member_hexes_for_btn = existing_member_hexes.clone();
         let local_owner_hex_for_btn = local_owner_hex.clone();
         let group_id_owned = group_id.to_string();
-        add.connect_clicked(move |btn| {
+        let update_add_button_for_btn = update_add_button.clone();
+        add.connect_clicked(move |_| {
+            if manager_for_btn.current_state().busy.updating_group {
+                return;
+            }
+            let Some(entry_for_btn) = entry_for_btn.upgrade() else {
+                return;
+            };
             let inputs = pending_add_member_inputs(
                 &entry_for_btn.text(),
                 &selected_owners_for_btn.borrow(),
@@ -427,9 +669,9 @@ fn add_members_card(
             if inputs.is_empty() {
                 return;
             }
-            btn.set_sensitive(false);
             entry_for_btn.set_text("");
             selected_owners_for_btn.borrow_mut().clear();
+            update_add_button_for_btn();
             manager_for_btn.dispatch(AppAction::AddGroupMembers {
                 group_id: group_id_owned.clone(),
                 member_inputs: inputs,
@@ -488,7 +730,7 @@ fn add_members_card(
                 .activatable(!busy)
                 .build();
             if let Some(sub) = chat.subtitle.as_ref().filter(|s| !s.is_empty()) {
-                row.set_subtitle(sub);
+                row.set_subtitle(&gtk::glib::markup_escape_text(sub));
             }
             let avatar = adw::Avatar::new(32, Some(&chat.display_name), true);
             row.add_prefix(&crate::widgets::social_badge::user_avatar(
@@ -595,7 +837,7 @@ fn add_members_card(
     }
 
     update_add_button();
-    group.upcast()
+    (group.upcast(), entry)
 }
 
 fn pending_add_member_inputs(
@@ -665,8 +907,10 @@ fn invite_links_card(
     create.set_sensitive(!state.busy.creating_invite);
     let manager_create = manager.clone();
     let id = group_id.to_owned();
-    create.connect_clicked(move |button| {
-        button.set_sensitive(false);
+    create.connect_clicked(move |_| {
+        if manager_create.current_state().busy.creating_invite {
+            return;
+        }
         manager_create.dispatch(AppAction::CreateGroupInvite {
             group_id: id.clone(),
             max_uses: [None, Some(1), Some(10), Some(100)][uses.selected() as usize],
@@ -676,7 +920,10 @@ fn invite_links_card(
     });
     section.add(&create);
     for invite in &details.invite_links {
-        let row = adw::ExpanderRow::builder().title(&invite.title).build();
+        let row = adw::ExpanderRow::builder()
+            .title(&invite.title)
+            .use_markup(false)
+            .build();
         let count = match invite.max_uses {
             Some(limit) => format!("{} of {limit} joined", invite.use_count),
             None => format!("{} joined", invite.use_count),

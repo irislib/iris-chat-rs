@@ -23,6 +23,7 @@ final class IrisCallAudio: IrisCallAudioHandling {
     private var codec: CallAudioCodec?
     private var configurationObserver: NSObjectProtocol?
     private var muted = true
+    private var stopGeneration: UInt64 = 0
     private var playoutBuffers: IrisCallAudioPlayoutQueue?
     #if DEBUG
     private var hasContinuityTap = false
@@ -45,18 +46,15 @@ final class IrisCallAudio: IrisCallAudioHandling {
 
     func start() throws {
         guard engine == nil else { return }
-        let codec = try self.codec ?? CallAudioCodec()
+        let previousCodec = self.codec
+        let codec = try previousCodec ?? CallAudioCodec()
         let engine = AVAudioEngine()
         let input = engine.inputNode
         try input.setVoiceProcessingEnabled(true)
 #if os(macOS)
         try deviceSelection.apply(to: engine)
 #endif
-        input.isVoiceProcessingInputMuted = muted
-        let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
-              let wireFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1),
-              let converter = AVAudioConverter(from: inputFormat, to: wireFormat) else {
+        guard let wireFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1) else {
             throw NSError(domain: "IrisCall", code: 1)
         }
         let player = AVAudioPlayerNode()
@@ -70,6 +68,61 @@ final class IrisCallAudio: IrisCallAudioHandling {
             hasContinuityTap = true
         }
 #endif
+        guard installInputTap(on: engine, codec: codec, wireFormat: wireFormat) else {
+#if DEBUG
+            if hasContinuityTap { engine.mainMixerNode.removeTap(onBus: 0); hasContinuityTap = false }
+#endif
+            throw NSError(domain: "IrisCall", code: 1)
+        }
+        do {
+            self.codec = codec
+            configurationObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+            ) { [weak self, weak engine] _ in
+                self?.queue.async { [weak self, weak engine] in
+                    guard let self, let engine, self.engine === engine, !engine.isRunning else { return }
+#if os(iOS)
+                    self.recoverConfigurationChange(for: engine)
+#else
+                    self.rebuildGraphAfterConfigurationChange()
+#endif
+                }
+            }
+            engine.prepare()
+            try engine.start()
+#if DEBUG
+            IrisCallAudioContinuityProbe.shared.event(.engineGenerations)
+#endif
+            self.engine = engine
+            self.player = player
+            playoutBuffers = IrisCallAudioPlayoutQueue(queue: queue) { [weak self] done in
+                self?.playout(completion: done) ?? false
+            }
+            playoutBuffers?.start()
+            player.play()
+        } catch {
+            if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+            configurationObserver = nil
+            self.codec = previousCodec
+#if DEBUG
+            if hasContinuityTap { engine.mainMixerNode.removeTap(onBus: 0); hasContinuityTap = false }
+            IrisCallAudioContinuityProbe.shared.event(.engineStopped)
+#endif
+            input.removeTap(onBus: 0)
+            engine.stop()
+            throw error
+        }
+    }
+
+    private func installInputTap(on engine: AVAudioEngine, codec: CallAudioCodec, wireFormat: AVAudioFormat) -> Bool {
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        input.isVoiceProcessingInputMuted = muted
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let converter = AVAudioConverter(from: inputFormat, to: wireFormat) else {
+            return false
+        }
         var pending: [Int16] = []
         var pendingPermission: (() -> Bool)?
         let captureBufferFrames = AVAudioFrameCount(ceil(inputFormat.sampleRate * 0.1))
@@ -142,62 +195,62 @@ final class IrisCallAudio: IrisCallAudioHandling {
                 self.send(Data(bytes), frameTimestamp, allowed)
             }
         }
-        do {
-            self.codec = codec
-            configurationObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-            ) { [weak self, weak engine] _ in
-                self?.queue.async { [weak self, weak engine] in
-                    guard let self, let engine, self.engine === engine, !engine.isRunning else { return }
+        return true
+    }
+
+#if os(iOS)
+    private func recoverConfigurationChange(for engine: AVAudioEngine, retriesRemaining: Int = 5) {
+        guard self.engine === engine, !engine.isRunning, let codec = self.codec,
+              let wireFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1) else { return }
 #if DEBUG
-                    NSLog("IrisCall restarting stopped audio graph after route change")
+        NSLog("IrisCall restarting stopped audio graph after route change")
 #endif
-                    // A CallKit/headset route change can stop the graph after
-                    // start() succeeds. Keep the voice-processing I/O unit and
-                    // its tap format; creating a second unit can fail on phones.
-                    do {
-                        self.playoutBuffers?.stop()
-                        self.player?.stop()
-                        engine.prepare()
-                        try engine.start()
+        // A CallKit/headset route change can stop the graph and change the
+        // hardware sample rate (e.g. built-in 48 kHz <-> Bluetooth HFP 16/24 kHz).
+        // Keep the voice-processing I/O unit on iOS, but rebuild the tap and
+        // converter for the new input format.
+        playoutBuffers?.stop()
+        player?.stop()
 #if DEBUG
-                        IrisCallAudioContinuityProbe.shared.event(.engineGenerations)
+        if hasContinuityTap {
+            engine.mainMixerNode.removeTap(onBus: 0)
+            engine.mainMixerNode.installTap(onBus: 0, bufferSize: 960, format: nil) { buffer, time in
+                IrisCallAudioContinuityProbe.shared.pcm(buffer, time: time, render: true)
+            }
+        }
 #endif
-                        self.playoutBuffers?.start()
-                        self.player?.play()
-                    } catch {
-#if DEBUG
-                        NSLog("IrisCall audio route recovery failed: %@", error.localizedDescription)
-#endif
-                        self.failed(error)
-                    }
+        guard installInputTap(on: engine, codec: codec, wireFormat: wireFormat) else {
+            if retriesRemaining > 0 {
+                queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, weak engine] in
+                    guard let self, let engine else { return }
+                    self.recoverConfigurationChange(for: engine, retriesRemaining: retriesRemaining - 1)
                 }
             }
+            return
+        }
+        do {
             engine.prepare()
             try engine.start()
 #if DEBUG
             IrisCallAudioContinuityProbe.shared.event(.engineGenerations)
 #endif
-            self.engine = engine
-            self.player = player
-            playoutBuffers = IrisCallAudioPlayoutQueue(queue: queue) { [weak self] done in
-                self?.playout(completion: done) ?? false
-            }
             playoutBuffers?.start()
-            player.play()
+            player?.play()
         } catch {
-            if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
-            configurationObserver = nil
-            self.codec = nil
+            if retriesRemaining > 0 {
+                queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, weak engine] in
+                    guard let self, let engine else { return }
+                    self.recoverConfigurationChange(for: engine, retriesRemaining: retriesRemaining - 1)
+                }
+                return
+            }
 #if DEBUG
-            if hasContinuityTap { engine.mainMixerNode.removeTap(onBus: 0); hasContinuityTap = false }
-            IrisCallAudioContinuityProbe.shared.event(.engineStopped)
+            NSLog("IrisCall audio route recovery failed: %@", error.localizedDescription)
 #endif
-            input.removeTap(onBus: 0)
-            engine.stop()
-            throw error
+            failed(error)
         }
     }
+#endif
 
     func setMuted(_ muted: Bool) {
         self.muted = muted
@@ -205,22 +258,51 @@ final class IrisCallAudio: IrisCallAudioHandling {
     }
 
 #if os(macOS)
+    private func rebuildGraphAfterConfigurationChange(retriesRemaining: Int = 3) {
+        guard let codec = self.codec else { return }
+        let generation = stopGeneration
+#if DEBUG
+        NSLog("IrisCall rebuilding macOS audio graph after route change")
+#endif
+        teardownEngine()
+        do {
+            try start()
+        } catch {
+            guard retriesRemaining > 0 else {
+#if DEBUG
+                NSLog("IrisCall audio route recovery failed: %@", error.localizedDescription)
+#endif
+                self.codec = nil
+                failed(error)
+                return
+            }
+            self.codec = codec
+            queue.asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
+                guard let self, self.stopGeneration == generation, self.engine == nil, self.codec === codec else { return }
+                self.rebuildGraphAfterConfigurationChange(retriesRemaining: retriesRemaining - 1)
+            }
+        }
+    }
+
     func setDevices(_ selection: IrisMacAudioDeviceSelection) throws {
         guard selection != deviceSelection else { return }
         let previous = deviceSelection
         deviceSelection = selection
-        guard engine != nil else { return }
+        guard engine != nil || codec != nil else { return }
         // Only the hardware graph changes. Preserve the codec and the live
         // call/transport, and rebuild the tap/converter for the new sample rate.
         let codec = self.codec
-        stop()
+        teardownEngine()
         self.codec = codec
         do { try start() }
         catch {
             deviceSelection = previous
             self.codec = codec
             do { try start() }
-            catch { failed(error) }
+            catch {
+                self.codec = nil
+                failed(error)
+            }
             throw error
         }
     }
@@ -260,7 +342,7 @@ final class IrisCallAudio: IrisCallAudioHandling {
         return true
     }
 
-    func stop() {
+    private func teardownEngine() {
         playoutBuffers?.stop()
         playoutBuffers = nil
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
@@ -274,6 +356,11 @@ final class IrisCallAudio: IrisCallAudioHandling {
         player?.stop()
         engine = nil
         player = nil
+    }
+
+    func stop() {
+        stopGeneration &+= 1
+        teardownEngine()
         codec = nil
     }
 

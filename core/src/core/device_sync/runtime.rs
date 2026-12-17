@@ -818,6 +818,7 @@ impl AppCore {
         if let Some(receiver) = nearby_receiver {
             let nearby_tx = self.core_sender.clone();
             let nearby_generation = self.fips_connection_generation;
+            let nearby_budget = super::super::fips_nearby::register_nearby_rx_budget(&endpoint);
             tasks.push(self.runtime.spawn(async move {
                 let mut datagrams = Vec::with_capacity(32);
                 let mut dequeued = 0_u64;
@@ -831,6 +832,14 @@ impl AppCore {
                 }
                 while receiver.recv_batch_into(&mut datagrams, 32).await.is_some() {
                     for datagram in datagrams.drain(..) {
+                        if datagram.data.len()
+                            > super::super::fips_nearby::FIPS_NEARBY_MAX_DATAGRAM_BYTES
+                        {
+                            continue;
+                        }
+                        if !nearby_budget.try_acquire() {
+                            continue;
+                        }
                         if debug_snapshot_file_writes_enabled() {
                             dequeued = dequeued.saturating_add(1);
                             dequeued_bytes = dequeued_bytes.saturating_add(datagram.data.len() as u64);
@@ -842,13 +851,19 @@ impl AppCore {
                                 })));
                             }
                         }
-                        let _ = nearby_tx.send(CoreMsg::Internal(Box::new(
-                            InternalEvent::FipsNearbyPacket {
-                                source_pubkey_hex: datagram.source_peer.pubkey().to_string(),
-                                source_port: datagram.source_port,
-                                data: datagram.data.into_vec(),
-                            },
-                        )));
+                        if nearby_tx
+                            .send(CoreMsg::Internal(Box::new(
+                                InternalEvent::FipsNearbyPacket {
+                                    source_pubkey_hex: datagram.source_peer.pubkey().to_string(),
+                                    source_port: datagram.source_port,
+                                    data: datagram.data.into_vec(),
+                                },
+                            )))
+                            .is_err()
+                        {
+                            nearby_budget.release_one();
+                            return;
+                        }
                     }
                 }
             }));
@@ -958,6 +973,7 @@ impl AppCore {
             tasks,
             ..
         } = self.device_sync.take()?;
+        super::super::fips_nearby::unregister_nearby_rx_budget(&endpoint);
         self.sync_nearby_lan_advertisement();
         let recent_peers = flush_recent_peers.then_some(recent_peers).flatten();
         if let Some(client) = &pubsub {

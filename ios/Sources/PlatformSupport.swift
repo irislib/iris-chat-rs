@@ -426,7 +426,7 @@ extension View {
     @ViewBuilder
     func irisOnEscapeKey(_ action: @escaping () -> Void) -> some View {
         #if canImport(AppKit)
-        self.background(IrisEscapeKeyHandler(action: action).frame(width: 0, height: 0))
+        self.irisOnMacKeyDown([53: action])
         #else
         self
         #endif
@@ -435,7 +435,7 @@ extension View {
     @ViewBuilder
     func irisOnLeftArrowKey(_ action: @escaping () -> Void) -> some View {
         #if canImport(AppKit)
-        self.background(IrisArrowKeyHandler(keyCode: 123, action: action).frame(width: 0, height: 0))
+        self.irisOnMacKeyDown([123: action])
         #else
         self
         #endif
@@ -444,7 +444,16 @@ extension View {
     @ViewBuilder
     func irisOnRightArrowKey(_ action: @escaping () -> Void) -> some View {
         #if canImport(AppKit)
-        self.background(IrisArrowKeyHandler(keyCode: 124, action: action).frame(width: 0, height: 0))
+        self.irisOnMacKeyDown([124: action])
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder
+    func irisOnMacKeyDown(_ handlers: [UInt16: () -> Void]) -> some View {
+        #if canImport(AppKit)
+        self.background(IrisMacKeyDownHandler(handlers: handlers).frame(width: 0, height: 0))
         #else
         self
         #endif
@@ -461,80 +470,100 @@ extension View {
 }
 
 #if canImport(AppKit)
-private struct IrisEscapeKeyHandler: NSViewRepresentable {
-    let action: () -> Void
+private struct IrisMacKeyDownHandler: NSViewRepresentable {
+    let handlers: [UInt16: () -> Void]
 
-    func makeNSView(context: Context) -> IrisEscapeKeyView {
-        let view = IrisEscapeKeyView()
-        view.action = action
-        DispatchQueue.main.async {
-            view.window?.makeFirstResponder(view)
-        }
+    func makeNSView(context: Context) -> IrisMacKeyDownView {
+        let view = IrisMacKeyDownView()
+        view.handlers = handlers
         return view
     }
 
-    func updateNSView(_ view: IrisEscapeKeyView, context: Context) {
-        view.action = action
-        DispatchQueue.main.async {
-            view.window?.makeFirstResponder(view)
-        }
+    func updateNSView(_ view: IrisMacKeyDownView, context: Context) {
+        view.handlers = handlers
+        view.ensureMonitoring()
+    }
+
+    static func dismantleNSView(_ nsView: IrisMacKeyDownView, coordinator: ()) {
+        nsView.stopMonitoring()
     }
 }
 
-private final class IrisEscapeKeyView: NSView {
-    var action: (() -> Void)?
+private final class IrisMacKeyDownView: NSView {
+    var handlers: [UInt16: () -> Void] = [:]
+    private var localMonitor: Any?
 
-    override var acceptsFirstResponder: Bool {
-        true
+    deinit {
+        stopMonitoring()
     }
 
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            action?()
-        } else {
-            super.keyDown(with: event)
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        ensureMonitoring()
+    }
+
+    func ensureMonitoring() {
+        guard window != nil else {
+            stopMonitoring()
+            return
         }
+        guard localMonitor == nil else {
+            return
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleKeyDown(event) ?? event
+        }
+    }
+
+    func stopMonitoring() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+
+    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard let window,
+              !isHiddenOrHasHiddenAncestor,
+              event.window === window,
+              window.attachedSheet == nil,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let action = handlers[event.keyCode] else {
+            return event
+        }
+        action()
+        return nil
     }
 }
 
-private struct IrisArrowKeyHandler: NSViewRepresentable {
-    let keyCode: UInt16
-    let action: () -> Void
-
-    func makeNSView(context: Context) -> IrisArrowKeyView {
-        let view = IrisArrowKeyView()
-        view.keyCode = keyCode
-        view.action = action
-        DispatchQueue.main.async {
-            view.window?.makeFirstResponder(view)
+@MainActor
+func irisOutsideClickShouldIgnoreEventWindow(
+    _ eventWindow: NSWindow?,
+    sheetWindow: NSWindow
+) -> Bool {
+    guard let eventWindow else { return true }
+    if eventWindow === sheetWindow { return false }
+    if sheetWindow.attachedSheet === eventWindow { return true }
+    if eventWindow.level.rawValue > sheetWindow.level.rawValue { return true }
+    var ancestor: NSWindow? = eventWindow
+    var depth = 0
+    while let current = ancestor, depth < 16 {
+        if current.sheetParent === sheetWindow || current.parent === sheetWindow {
+            return true
         }
-        return view
+        ancestor = current.sheetParent ?? current.parent
+        depth += 1
     }
-
-    func updateNSView(_ view: IrisArrowKeyView, context: Context) {
-        view.keyCode = keyCode
-        view.action = action
-        DispatchQueue.main.async {
-            view.window?.makeFirstResponder(view)
-        }
-    }
-}
-
-private final class IrisArrowKeyView: NSView {
-    var keyCode: UInt16 = 0
-    var action: (() -> Void)?
-
-    override var acceptsFirstResponder: Bool {
-        true
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == keyCode {
-            action?()
-        } else {
-            super.keyDown(with: event)
+    var queue = sheetWindow.childWindows ?? []
+    var visited = Set<ObjectIdentifier>()
+    while let child = queue.popLast() {
+        if child === eventWindow { return true }
+        if visited.insert(ObjectIdentifier(child)).inserted,
+           let grandChildren = child.childWindows {
+            queue.append(contentsOf: grandChildren)
         }
     }
+    return false
 }
 
 private struct IrisOutsideClickDismissHandler: NSViewRepresentable {
@@ -559,7 +588,6 @@ private struct IrisOutsideClickDismissHandler: NSViewRepresentable {
 private final class IrisOutsideClickDismissView: NSView {
     var action: (() -> Void)?
     private var localMonitor: Any?
-    private var globalMonitor: Any?
     private var isDismissing = false
 
     deinit {
@@ -584,9 +612,6 @@ private final class IrisOutsideClickDismissView: NSView {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseDownEvents) { [weak self] event in
             self?.handleLocalMouseDown(event) ?? event
         }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDownEvents) { [weak self] _ in
-            self?.dismiss()
-        }
     }
 
     func stopMonitoring() {
@@ -594,17 +619,16 @@ private final class IrisOutsideClickDismissView: NSView {
             NSEvent.removeMonitor(localMonitor)
             self.localMonitor = nil
         }
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-            self.globalMonitor = nil
-        }
     }
 
     private func handleLocalMouseDown(_ event: NSEvent) -> NSEvent? {
         guard let window else {
             return event
         }
-        guard event.window === window else {
+        if event.window !== window {
+            if irisOutsideClickShouldIgnoreEventWindow(event.window, sheetWindow: window) {
+                return event
+            }
             dismiss()
             return nil
         }

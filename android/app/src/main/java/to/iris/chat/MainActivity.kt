@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
             pendingPermissionRequest = null
             if (::container.isInitialized) {
                 container.nearbyIrisService.refreshPermissionState()
+                container.appManager.refreshNearbyPermissions()
             }
             if (request != null) {
                 request.preferenceKeys.forEach(::markPermissionRequested)

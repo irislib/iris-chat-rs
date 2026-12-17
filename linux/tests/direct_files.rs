@@ -33,5 +33,61 @@ fn main() {
     std::env::set_var("XDG_CONFIG_HOME", data.path().join("config"));
     std::env::set_var("XDG_DATA_HOME", data.path().join("data"));
     adw::init().expect("GTK requires a native display or Xvfb");
+    verify_safe_open_allowlist();
     screens::chat::verify_direct_files_ui(std::rc::Rc::new(app_manager::AppManager::new()));
+}
+
+fn verify_safe_open_allowlist() {
+    const PNG: &[u8] = include_bytes!("../resources/iris-chat-16.png");
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+
+    let safe_png = write("photo.png", PNG);
+    let safe_pdf = write("doc.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+    let safe_txt = write("notes.txt", b"Hello from Iris\n");
+    for safe in [&safe_png, &safe_pdf, &safe_txt] {
+        assert_eq!(
+            screens::chat::direct_files_open_target(safe),
+            *safe,
+            "safe file should open directly: {}",
+            safe.display()
+        );
+    }
+
+    let dangerous = [
+        write(
+            "launcher.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Bad\nExec=sh\n",
+        ),
+        write(
+            "icon.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+        ),
+        write("script.sh", b"#!/bin/sh\necho hi\n"),
+        write("spoofed.txt", b"#!/bin/sh\necho pwned\n"),
+        write(
+            "spoofed.png",
+            b"[Desktop Entry]\nType=Application\nName=Bad\nExec=sh\n",
+        ),
+        write(
+            "elf.png",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00",
+        ),
+        write("padded.png ", PNG),
+        write("dotted.txt.", b"Hello\n"),
+        write("noext", b"Hello\n"),
+    ];
+    for unsafe_file in &dangerous {
+        assert_eq!(
+            screens::chat::direct_files_open_target(unsafe_file),
+            dir.path(),
+            "unsafe/spoofed file must open containing folder instead: {}",
+            unsafe_file.display()
+        );
+    }
+    println!("PASS: direct-file open enforces safe extension and GIO-sniffed MIME allowlist");
 }

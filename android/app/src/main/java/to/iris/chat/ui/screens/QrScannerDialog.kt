@@ -35,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -203,25 +204,49 @@ private fun QrScannerHost(
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val didEmit = remember { AtomicBoolean(false) }
     val inFlight = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
+    val latestOnScanned by rememberUpdatedState(onScanned)
     var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            disposed.set(true)
             runCatching { cameraProvider?.unbindAll() }
+            runCatching { scanner.close() }
             runCatching { analysisExecutor.shutdown() }
         }
     }
 
     LaunchedEffect(Unit) {
-        val future = ProcessCameraProvider.getInstance(context)
-        future.addListener(
-            { cameraProvider = future.get() },
-            ContextCompat.getMainExecutor(context),
-        )
+        try {
+            val future = ProcessCameraProvider.getInstance(context)
+            future.addListener(
+                {
+                    try {
+                        val provider = future.get()
+                        if (disposed.get()) {
+                            runCatching { provider.unbindAll() }
+                            return@addListener
+                        }
+                        cameraProvider = provider
+                    } catch (_: Exception) {
+                        if (!disposed.get()) {
+                            error = "Camera isn’t available right now."
+                        }
+                    }
+                },
+                ContextCompat.getMainExecutor(context),
+            )
+        } catch (_: Exception) {
+            if (!disposed.get()) {
+                error = "Camera isn’t available right now."
+            }
+        }
     }
 
     LaunchedEffect(cameraProvider) {
         val provider = cameraProvider ?: return@LaunchedEffect
+        if (disposed.get()) return@LaunchedEffect
         error = null
         didEmit.set(false)
         inFlight.set(false)
@@ -235,6 +260,10 @@ private fun QrScannerHost(
                 .build()
 
         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+            if (disposed.get()) {
+                imageProxy.close()
+                return@setAnalyzer
+            }
             val mediaImage = imageProxy.image
             if (mediaImage == null) {
                 imageProxy.close()
@@ -245,37 +274,50 @@ private fun QrScannerHost(
                 return@setAnalyzer
             }
 
-            val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-            scanner.process(image)
-                .addOnSuccessListener { barcodes ->
-                    val raw = barcodes.firstOrNull()?.rawValue?.trim().orEmpty()
-                    if (raw.isBlank()) {
-                        return@addOnSuccessListener
-                    }
-                    if (!didEmit.compareAndSet(false, true)) {
-                        return@addOnSuccessListener
-                    }
+            try {
+                val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                scanner.process(image)
+                    .addOnSuccessListener { barcodes ->
+                        if (disposed.get()) {
+                            return@addOnSuccessListener
+                        }
+                        val raw = barcodes.firstOrNull()?.rawValue?.trim().orEmpty()
+                        if (raw.isBlank()) {
+                            return@addOnSuccessListener
+                        }
+                        if (!didEmit.compareAndSet(false, true)) {
+                            return@addOnSuccessListener
+                        }
 
-                    val errorMessage = onScanned(raw)
-                    if (errorMessage != null) {
-                        didEmit.set(false)
-                        error = errorMessage
+                        val errorMessage = latestOnScanned(raw)
+                        if (errorMessage != null && !disposed.get()) {
+                            didEmit.set(false)
+                            error = errorMessage
+                        }
+                    }.addOnFailureListener {
+                        // Keep scanning unless the user dismisses.
+                    }.addOnCompleteListener {
+                        inFlight.set(false)
+                        imageProxy.close()
                     }
-                }.addOnFailureListener {
-                    // Keep scanning unless the user dismisses.
-                }.addOnCompleteListener {
-                    inFlight.set(false)
-                    imageProxy.close()
-                }
+            } catch (_: Exception) {
+                inFlight.set(false)
+                imageProxy.close()
+            }
         }
 
-        runCatching { provider.unbindAll() }
-        provider.bindToLifecycle(
-            lifecycleOwner,
-            CameraSelector.DEFAULT_BACK_CAMERA,
-            preview,
-            analysis,
-        )
+        val bound =
+            bindFirstWorkingCamera(
+                candidates = listOf(CameraSelector.DEFAULT_BACK_CAMERA, CameraSelector.DEFAULT_FRONT_CAMERA),
+                isAvailable = { selector -> provider.hasCamera(selector) },
+                bind = { selector ->
+                    runCatching { provider.unbindAll() }
+                    provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                },
+            )
+        if (bound == null && !disposed.get()) {
+            error = "Camera isn’t available right now."
+        }
     }
 
     content(previewView, error)
@@ -372,4 +414,19 @@ private fun QrScannerCrosshair(modifier: Modifier = Modifier) {
                 ),
         )
     }
+}
+
+internal fun <T> bindFirstWorkingCamera(
+    candidates: List<T>,
+    isAvailable: (T) -> Boolean,
+    bind: (T) -> Unit,
+): T? {
+    for (candidate in candidates) {
+        val available = runCatching { isAvailable(candidate) }.getOrDefault(false)
+        if (!available) continue
+        if (runCatching { bind(candidate) }.isSuccess) {
+            return candidate
+        }
+    }
+    return null
 }

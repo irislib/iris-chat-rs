@@ -738,17 +738,18 @@ fn row_for(
 }
 
 fn attach_context_menu(row: &adw::ActionRow, chat: &ChatThreadSnapshot, manager: Rc<AppManager>) {
+    let popover_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(row);
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     let chat = chat.clone();
     gesture.connect_pressed(move |gesture, _, x, y| {
         let Some(widget) = gesture.widget() else {
             return;
         };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
         let popover = chat_context_popover(&chat, &manager);
-        popover.set_parent(&widget);
-        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover.popup();
+        popover_slot.present(&widget, &popover, Some((x, y)));
     });
     row.add_controller(gesture);
 }

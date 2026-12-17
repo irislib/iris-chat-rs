@@ -87,7 +87,10 @@ fn authorize_card(state: &AppState, manager: &Rc<AppManager>) -> gtk::Widget {
     scan.set_sensitive(!busy);
 
     let manager_for_apply = manager.clone();
-    entry.connect_apply(move |row| {
+    entry.connect_entry_activated(move |row| {
+        if manager_for_apply.current_state().busy.updating_roster {
+            return;
+        }
         let parent = row
             .root()
             .and_then(|root| root.downcast::<gtk::Window>().ok());
@@ -263,6 +266,7 @@ fn device_row(
 ) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(&device.display_name)
+        .use_markup(false)
         .build();
     if !device.is_current_device {
         let connection_label = if device.is_connected {

@@ -259,11 +259,22 @@ public partial class ComposerBar : UserControl
         popup.IsOpen = true;
     }
 
-    private void InsertAtCaret(string text)
+    internal void InsertAtCaret(string text)
     {
-        var caret = Input.CaretIndex;
-        Input.Text = (Input.Text ?? string.Empty).Insert(caret, text);
-        Input.CaretIndex = caret + text.Length;
+        if (string.IsNullOrEmpty(text)) return;
+        var start = Input.SelectionStart;
+        var length = Input.SelectionLength;
+        Input.BeginChange();
+        try
+        {
+            Input.Select(start, length);
+            Input.SelectedText = text;
+            Input.Select(start + text.Length, 0);
+        }
+        finally
+        {
+            Input.EndChange();
+        }
     }
 
     private void OnRemoveAttachment(object sender, RoutedEventArgs e)

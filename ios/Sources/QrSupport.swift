@@ -87,21 +87,73 @@ struct QrCodeImage: View {
     }
 }
 
+struct IrisQrScanGate {
+    private(set) var hasAcceptedCode = false
+    private var rejectedCooldowns: [String: Date] = [:]
+    let rejectionCooldown: TimeInterval
+
+    init(rejectionCooldown: TimeInterval = 1.5) {
+        self.rejectionCooldown = rejectionCooldown
+    }
+
+    mutating func reset() {
+        hasAcceptedCode = false
+        rejectedCooldowns.removeAll()
+    }
+
+    /// Returns `true` when the scanned code was accepted (caller should stop
+    /// the camera session), or `false` when ignored/rejected (caller should keep
+    /// scanning).
+    mutating func receive(
+        _ value: String,
+        now: Date = Date(),
+        accept: (String) -> Bool
+    ) -> Bool {
+        guard !hasAcceptedCode else { return false }
+        if let cooldownUntil = rejectedCooldowns[value], now < cooldownUntil {
+            return false
+        }
+        if accept(value) {
+            hasAcceptedCode = true
+            return true
+        }
+        rejectedCooldowns[value] = now.addingTimeInterval(rejectionCooldown)
+        return false
+    }
+}
+
 #if canImport(UIKit)
 struct QrScannerSheet: UIViewControllerRepresentable {
-    let onCode: (String) -> Void
+    let onValidateCode: (String) -> Bool
+
+    init(onCode: @escaping (String) -> Void) {
+        self.onValidateCode = { code in
+            onCode(code)
+            return true
+        }
+    }
+
+    private init(validator: @escaping (String) -> Bool) {
+        self.onValidateCode = validator
+    }
+
+    static func validating(_ onValidateCode: @escaping (String) -> Bool) -> Self {
+        Self(validator: onValidateCode)
+    }
 
     func makeUIViewController(context: Context) -> ScannerViewController {
         let controller = ScannerViewController()
-        controller.onCode = onCode
+        controller.onValidateCode = onValidateCode
         return controller
     }
 
-    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {
+        uiViewController.onValidateCode = onValidateCode
+    }
 }
 
 final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onCode: ((String) -> Void)?
+    var onValidateCode: ((String) -> Bool)?
 
     private lazy var capture = IrisQrCaptureSession(delegate: self)
     private lazy var lifecycle: IrisQrScannerLifecycle = {
@@ -113,7 +165,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         )
     }()
     private var activationTask: Task<Void, Never>?
-    private var deliveredCode = false
+    private var scanGate = IrisQrScanGate()
     private var previewLayer: AVCaptureVideoPreviewLayer?
 
     override func viewDidLoad() {
@@ -128,10 +180,10 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        deliveredCode = false
+        scanGate.reset()
         if let testValue = ProcessInfo.processInfo.environment["IRIS_QR_TEST_VALUE"], !testValue.isEmpty {
             DispatchQueue.main.async { [weak self] in
-                self?.onCode?(testValue)
+                _ = self?.onValidateCode?(testValue)
             }
             return
         }
@@ -145,6 +197,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         super.viewWillDisappear(animated)
         activationTask?.cancel()
         activationTask = nil
+        scanGate.reset()
         lifecycle.deactivate()
     }
 
@@ -158,15 +211,17 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard lifecycle.isActive, !deliveredCode,
+        guard lifecycle.isActive,
               let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let value = object.stringValue
         else {
             return
         }
-        deliveredCode = true
-        lifecycle.deactivate()
-        onCode?(value)
+        if scanGate.receive(value, accept: { [weak self] code in
+            self?.onValidateCode?(code) ?? true
+        }) {
+            lifecycle.deactivate()
+        }
     }
 }
 
@@ -246,9 +301,24 @@ private final class IrisQrCaptureSession: @unchecked Sendable {
 }
 #else
 struct QrScannerSheet: View {
-    let onCode: (String) -> Void
+    let onValidateCode: (String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var pastedCode = ""
+
+    init(onCode: @escaping (String) -> Void) {
+        self.onValidateCode = { code in
+            onCode(code)
+            return true
+        }
+    }
+
+    private init(validator: @escaping (String) -> Bool) {
+        self.onValidateCode = validator
+    }
+
+    static func validating(_ onValidateCode: @escaping (String) -> Bool) -> Self {
+        Self(validator: onValidateCode)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -276,8 +346,9 @@ struct QrScannerSheet: View {
                 }
 
                 Button("Use code") {
-                    onCode(pastedCode)
-                    dismiss()
+                    if onValidateCode(pastedCode) {
+                        dismiss()
+                    }
                 }
                 .disabled(pastedCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

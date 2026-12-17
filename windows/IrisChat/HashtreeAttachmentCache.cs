@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -66,15 +67,15 @@ public sealed class HashtreeAttachmentCache
             if (generation != _generation) return null;
             Directory.CreateDirectory(_downloadedDir);
             var key = $"{Safe(attachment.nhash)}-{Safe(attachment.filename)}";
-            var path = Path.Combine(_downloadedDir, key);
-            if (!File.Exists(path))
+            var fullPath = Path.GetFullPath(Path.Combine(_downloadedDir, key));
+            if (!File.Exists(fullPath))
             {
-                File.WriteAllBytes(path, data);
-                StampMarkOfTheWeb(path);
+                File.WriteAllBytes(fullPath, data);
+                StampMarkOfTheWeb(fullPath);
             }
-            else File.SetLastWriteTime(path, DateTime.Now);
-            Prune(path);
-            return path;
+            else File.SetLastWriteTime(fullPath, DateTime.Now);
+            Prune(fullPath);
+            return fullPath;
         }
     }
 
@@ -87,9 +88,65 @@ public sealed class HashtreeAttachmentCache
         lock (_gate)
         {
             Directory.CreateDirectory(OutgoingDir);
-            var dest = Path.Combine(OutgoingDir, $"{Guid.NewGuid()}-{filename}");
+            var dest = Path.Combine(OutgoingDir, $"{Guid.NewGuid()}-{SanitizeFileName(filename)}");
             File.Copy(sourcePath, dest, overwrite: true);
             return (dest, filename);
+        }
+    }
+
+    public void RemoveOutgoing(IEnumerable<string> paths)
+    {
+        if (paths == null) return;
+        lock (_gate)
+        {
+            var outgoingRoot = Path.GetFullPath(OutgoingDir);
+            if (!outgoingRoot.EndsWith(Path.DirectorySeparatorChar))
+                outgoingRoot += Path.DirectorySeparatorChar;
+            foreach (var raw in paths)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                try
+                {
+                    var full = Path.GetFullPath(raw);
+                    if (!full.StartsWith(outgoingRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (File.Exists(full)) File.Delete(full);
+                }
+                catch { /* Best-effort cleanup. */ }
+            }
+        }
+    }
+
+    public void SweepOutgoing(IReadOnlyCollection<string>? preservePaths = null)
+    {
+        lock (_gate)
+        {
+            if (!Directory.Exists(OutgoingDir)) return;
+            HashSet<string>? preserved = null;
+            if (preservePaths != null && preservePaths.Count > 0)
+            {
+                preserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in preservePaths)
+                {
+                    if (!string.IsNullOrWhiteSpace(p))
+                    {
+                        try { preserved.Add(Path.GetFullPath(p)); } catch { }
+                    }
+                }
+            }
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(OutgoingDir))
+                {
+                    try
+                    {
+                        var full = Path.GetFullPath(file);
+                        if (preserved != null && preserved.Contains(full)) continue;
+                        File.Delete(full);
+                    }
+                    catch { /* Best-effort cleanup. */ }
+                }
+            }
+            catch { /* Best-effort cleanup. */ }
         }
     }
 
@@ -126,10 +183,11 @@ public sealed class HashtreeAttachmentCache
             if (generation != _generation) return null;
             try
             {
+                var fullPath = Path.GetFullPath(path);
                 Directory.CreateDirectory(_downloadedDir);
-                File.WriteAllBytes(path, data);
-                StampMarkOfTheWeb(path);
-                Prune(path);
+                File.WriteAllBytes(fullPath, data);
+                StampMarkOfTheWeb(fullPath);
+                Prune(fullPath);
             }
             catch { /* Cache write is best-effort. */ }
             return data;
@@ -169,11 +227,19 @@ public sealed class HashtreeAttachmentCache
         }
     }
 
-    private static void StampMarkOfTheWeb(string path)
+    private static readonly HashSet<string> ReservedWindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    internal static void StampMarkOfTheWeb(string path)
     {
         try
         {
-            File.WriteAllText(path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+            var fullPath = Path.GetFullPath(path);
+            File.WriteAllText(fullPath + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
         }
         catch
         {
@@ -189,10 +255,17 @@ public sealed class HashtreeAttachmentCache
         || (c >= '\u202A' && c <= '\u202E')
         || (c >= '\u2066' && c <= '\u2069');
 
-    private static string Safe(string value)
+    private static bool IsReservedWindowsDeviceName(string fileName)
+    {
+        var dot = fileName.IndexOf('.');
+        var stem = (dot >= 0 ? fileName[..dot] : fileName).TrimEnd();
+        return ReservedWindowsDeviceNames.Contains(stem);
+    }
+
+    public static string SanitizeFileName(string value)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var s = string.IsNullOrWhiteSpace(value) ? "attachment" : value.Trim();
+        var s = string.IsNullOrWhiteSpace(value) ? "attachment" : value;
         var sb = new System.Text.StringBuilder(s.Length);
         for (int i = 0; i < s.Length; i++)
         {
@@ -200,7 +273,17 @@ public sealed class HashtreeAttachmentCache
             if (IsBidiOrControl(c)) continue;
             sb.Append((Array.IndexOf(invalid, c) >= 0 || c == ':' || c == '\\' || c == '/') ? '-' : c);
         }
-        var result = sb.ToString().Trim().Trim('.');
-        return string.IsNullOrEmpty(result) ? "attachment" : result;
+        var start = 0;
+        var end = sb.Length;
+        while (start < end && (sb[start] == '.' || char.IsWhiteSpace(sb[start])))
+            start++;
+        while (end > start && (sb[end - 1] == '.' || char.IsWhiteSpace(sb[end - 1])))
+            end--;
+        var result = start < end ? sb.ToString(start, end - start) : string.Empty;
+        if (string.IsNullOrEmpty(result)) return "attachment";
+        if (IsReservedWindowsDeviceName(result)) result = "_" + result;
+        return result;
     }
+
+    private static string Safe(string value) => SanitizeFileName(value);
 }

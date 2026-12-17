@@ -25,6 +25,14 @@ impl AppCore {
         let Some(normalized_chat_id) = self.normalize_chat_id(chat_id) else {
             return;
         };
+        if self.thread_is_message_request(&normalized_chat_id)
+            || (!is_group_chat_id(&normalized_chat_id)
+                && self.is_owner_blocked(&normalized_chat_id))
+            || (is_group_chat_id(&normalized_chat_id)
+                && self.is_removed_from_group(&normalized_chat_id))
+        {
+            return;
+        }
         let Some(owner_pubkey) = self
             .logged_in
             .as_ref()
@@ -57,6 +65,14 @@ impl AppCore {
         let Some(normalized_chat_id) = self.normalize_chat_id(chat_id) else {
             return;
         };
+        if self.thread_is_message_request(&normalized_chat_id)
+            || (!is_group_chat_id(&normalized_chat_id)
+                && self.is_owner_blocked(&normalized_chat_id))
+            || (is_group_chat_id(&normalized_chat_id)
+                && self.is_removed_from_group(&normalized_chat_id))
+        {
+            return;
+        }
         let Some(owner_pubkey) = self
             .logged_in
             .as_ref()

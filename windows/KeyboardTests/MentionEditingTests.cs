@@ -93,6 +93,18 @@ internal static class MentionEditingTests
         input.Redo(); pump();
         Identities(saved());
 
+        // Emoji picker insertion replaces selection via BeginChange/SelectedText,
+        // preserving surrounding mention identities and editor undo history.
+        composer.RestoreDraft(one + " hi " + two);
+        input.Select("@Alex ".Length, "hi".Length);
+        composer.InsertAtCaret("🎉"); pump();
+        Check(input.Text == "@Alex 🎉 @Alex", "Emoji picker replaces active selection at caret");
+        Check(input.CaretIndex == "@Alex 🎉".Length, "Emoji picker advances caret past inserted emoji");
+        Identities(saved(), first, second);
+        input.Undo(); pump();
+        Check(input.Text == "@Alex hi @Alex", "Emoji picker insertion is one reversible undo step");
+        Identities(saved(), first, second);
+
         // Loading another draft also starts a fresh native undo history.
         composer.RestoreDraft(two);
         Check(!input.CanUndo && !input.CanRedo, "Restored drafts cannot replay another draft's history");

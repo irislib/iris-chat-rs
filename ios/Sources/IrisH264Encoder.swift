@@ -4,6 +4,8 @@ import VideoToolbox
 /// Hardware encoding stays on the call's serial media queue. VideoToolbox may
 /// invoke its output callback elsewhere; that callback never waits for network IO.
 final class IrisH264Encoder {
+    private let stateLock = NSLock()
+    private var sessionInvalidated = false
     private var session: VTCompressionSession?
     private var dimensions = CGSize.zero
     private var bitrate = 2_000_000
@@ -26,7 +28,14 @@ final class IrisH264Encoder {
 
     func requestKeyFrame() { forceKeyFrame = true }
 
+    static func isRecoverableStatus(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr
+            || status == kVTVideoEncoderMalfunctionErr
+            || status == kVTVideoEncoderNotAvailableNowErr
+    }
+
     func encode(_ pixel: CVPixelBuffer, timestampUs: UInt64, isCurrent: @escaping () -> Bool = { true }) throws {
+        if takeSessionInvalidated() { stop() }
         let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
         guard width > 0, height > 0, width * height <= 1920 * 1080 else { return }
         // Bitrate alone cannot make detailed 720p/30 input fit a narrow link.
@@ -37,7 +46,13 @@ final class IrisH264Encoder {
         let encodedHeight = max(2, Int(Double(height) * scale) / 2 * 2)
         if session == nil || dimensions != CGSize(width: encodedWidth, height: encodedHeight) {
             stop()
-            try create(width: encodedWidth, height: encodedHeight)
+            do {
+                try create(width: encodedWidth, height: encodedHeight)
+            } catch let error as NSError
+                where error.domain == NSOSStatusErrorDomain && Self.isRecoverableStatus(OSStatus(error.code)) {
+                stop()
+                return
+            }
         }
         if frameRate < 30, let lastEncodedTimestamp, timestampUs >= lastEncodedTimestamp,
            timestampUs - lastEncodedTimestamp < UInt64(950_000 / frameRate) { return }
@@ -53,6 +68,10 @@ final class IrisH264Encoder {
         if status != noErr {
             Unmanaged<PendingFrame>.fromOpaque(context).release()
             pendingFrames.signal()
+            if Self.isRecoverableStatus(status) {
+                stop()
+                return
+            }
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
     }
@@ -73,6 +92,10 @@ final class IrisH264Encoder {
                 defer { encoder.pendingFrames.signal() }
                 guard let frameRefcon else { return }
                 let context = Unmanaged<PendingFrame>.fromOpaque(frameRefcon).takeRetainedValue()
+                if IrisH264Encoder.isRecoverableStatus(status) {
+                    encoder.markSessionInvalidated()
+                    return
+                }
                 guard context.isCurrent(), status == noErr, let sample, CMSampleBufferDataIsReady(sample) else { return }
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 let key = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
@@ -116,6 +139,32 @@ final class IrisH264Encoder {
         session = nil
         dimensions = .zero
         lastEncodedTimestamp = nil
+        forceKeyFrame = true
+        clearSessionInvalidated()
+    }
+
+    func invalidateSessionForTesting() {
+        if let session { VTCompressionSessionInvalidate(session) }
+    }
+
+    private func markSessionInvalidated() {
+        stateLock.lock()
+        sessionInvalidated = true
+        stateLock.unlock()
+    }
+
+    private func takeSessionInvalidated() -> Bool {
+        stateLock.lock()
+        let invalidated = sessionInvalidated
+        sessionInvalidated = false
+        stateLock.unlock()
+        return invalidated
+    }
+
+    private func clearSessionInvalidated() {
+        stateLock.lock()
+        sessionInvalidated = false
+        stateLock.unlock()
     }
 
     deinit { stop() }

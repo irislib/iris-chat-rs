@@ -19,7 +19,7 @@ const OUTBOX_BATCH: usize = 16;
 mod tests;
 
 pub(super) struct MeshProtocolSubscriptions {
-    groups: Vec<Vec<Filter>>,
+    pub(in crate::core) groups: Vec<Vec<Filter>>,
     subscriptions: Vec<Box<dyn NostrEventSubscription>>,
     publish_slots: Arc<tokio::sync::Semaphore>,
     outbox_cursor: Option<String>,
@@ -314,9 +314,12 @@ impl AppCore {
         let own_authors = self.mesh_public_service_authors();
         filters.retain(|filter| {
             let sensitive = filter.kinds.as_ref().is_some_and(|kinds| {
-                kinds
-                    .iter()
-                    .any(|kind| matches!(kind.as_u16(), 0 | 10002 | 10050 | 30078 | 37368 | 37195))
+                kinds.iter().any(|kind| {
+                    matches!(
+                        kind.as_u16(),
+                        0 | 1059 | 10002 | 10050 | 30078 | 37368 | 37195
+                    )
+                })
             });
             if sensitive
                 && filter.authors.as_ref().is_some_and(|authors| {

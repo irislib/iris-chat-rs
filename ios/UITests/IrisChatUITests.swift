@@ -540,7 +540,7 @@ final class IrisChatComposerUITests: IrisChatUITestCase {
         let app = launchCleanApp()
 
         createAccount(app)
-        openChatWithPeer(app)
+        openSelfOnlyGroup(app)
 
         XCTAssertTrue(element(app, "chatComposerBar").waitForExistence(timeout: 10))
         XCTAssertTrue(element(app, "chatMessageInput").waitForExistence(timeout: 10))

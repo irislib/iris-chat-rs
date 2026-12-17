@@ -505,7 +505,17 @@ struct IrisImageViewer: View {
         .background(Color.black.opacity(backdropOpacity).ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .irisOnExitCommand(onClose)
-        .irisOnEscapeKey(onClose)
+        #if os(macOS)
+        .irisOnMacKeyDown([
+            53: onClose,
+            123: {
+                if !imageZoomed && currentIndex > 0 { currentIndex -= 1 }
+            },
+            124: {
+                if !imageZoomed && currentIndex < item.attachments.count - 1 { currentIndex += 1 }
+            },
+        ])
+        #endif
         .zIndex(10)
         .task(id: loadTaskID) {
             let index = currentIndex
@@ -513,6 +523,11 @@ struct IrisImageViewer: View {
             guard !Task.isCancelled else { return }
             await updateSharedFile()
             await preloadAdjacent(index: index)
+        }
+        .onDisappear {
+            let previous = sharedFileURL
+            sharedFileURL = nil
+            cleanupTempImage(at: previous)
         }
     }
 
@@ -589,12 +604,6 @@ struct IrisImageViewer: View {
                 .padding(.horizontal, 18)
             }
         }
-        .irisOnLeftArrowKey {
-            if !imageZoomed && currentIndex > 0 { currentIndex -= 1 }
-        }
-        .irisOnRightArrowKey {
-            if !imageZoomed && currentIndex < item.attachments.count - 1 { currentIndex += 1 }
-        }
         .onChange(of: currentIndex) { _, _ in imageZoomed = false }
         #endif
     }
@@ -652,16 +661,24 @@ struct IrisImageViewer: View {
 
     @MainActor
     private func updateSharedFile() async {
+        let previous = sharedFileURL
         guard let attachment = currentAttachment, let data = loadedData[attachment.htreeUrl] else {
             sharedFileURL = nil
+            cleanupTempImage(at: previous)
             return
         }
         let filename = attachment.filename
         let url = await Task.detached(priority: .utility) {
             writeTempImage(data: data, filename: filename)
         }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            cleanupTempImage(at: url)
+            return
+        }
         sharedFileURL = url
+        if previous != url {
+            cleanupTempImage(at: previous)
+        }
     }
 
     private func topChrome(topInset: CGFloat) -> some View {
@@ -766,17 +783,29 @@ struct IrisImageViewer: View {
     }
 }
 
+let irisImageViewerTempDirectoryName = "iris-image-viewer"
+
 func writeTempImage(data: Data, filename: String) -> URL? {
     let safeName = safeImageShareFilename(data: data, filename: filename)
-    let url = FileManager.default.temporaryDirectory
-        .appendingPathComponent(UUID().uuidString)
-        .appendingPathComponent(safeName)
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent(irisImageViewerTempDirectoryName, isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let url = directory.appendingPathComponent(safeName)
     do {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
         return url
     } catch {
+        try? FileManager.default.removeItem(at: directory)
         return nil
+    }
+}
+
+func cleanupTempImage(at url: URL?) {
+    guard let url else { return }
+    let directory = url.deletingLastPathComponent()
+    Task.detached(priority: .utility) {
+        try? FileManager.default.removeItem(at: directory)
     }
 }
 

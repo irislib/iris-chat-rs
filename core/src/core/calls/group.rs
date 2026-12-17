@@ -8,6 +8,7 @@
 //!   authenticated group sender-key ratchets with `["expiration", ...]` and ZERO `p` tags,
 //!   and is never persisted into chat history.
 //! - Roster revocation immediately rotates the SFrame sender epoch and kicks removed members.
+use super::super::fips_nearby::InflightPacketBudget;
 use super::group_signal::{
     ephemeral_compressed_peer_from_keys, generate_call_id,
 };
@@ -21,22 +22,43 @@ use crate::core::calls::v4::{
     crypto::hex_encode,
     session::{GroupCallConfig, GroupCallEvent, GroupCallOutbox, GroupCallSession},
     topology::{CallTopologyMode, ListenerRouteOptions},
-    wire::{PORT_V4, TRACK_AUDIO},
+    wire::{PORT_V4, TRACK_AUDIO, TRACK_SCREEN, TRACK_VIDEO_HIGH, TRACK_VIDEO_LOW},
 };
 use crate::state::{ActiveGroupCallSnapshot, GroupCallParticipantSnapshot, GroupCallSnapshot};
 use crate::update_announcements::websocket_seed_urls;
 use std::collections::BTreeSet;
 
-pub(crate) struct GroupCallEndpointHandle(pub(crate) Arc<fips_core::FipsEndpoint>);
+pub(crate) struct GroupCallEndpointHandle(
+    pub(crate) Result<Arc<fips_core::FipsEndpoint>, String>,
+);
 
 impl std::fmt::Debug for GroupCallEndpointHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("GroupCallEndpointHandle")
+        match &self.0 {
+            Ok(_) => f.write_str("GroupCallEndpointHandle(Ok)"),
+            Err(err) => f
+                .debug_tuple("GroupCallEndpointHandle")
+                .field(err)
+                .finish(),
+        }
     }
 }
 
 const GROUP_CALL_NOTICE_STALE_SECS: u64 = 95;
-const GROUP_CALL_TICK_MS: u64 = 1500;
+const GROUP_CALL_MEDIA_TICK_MS: u64 = 30;
+const GROUP_CALL_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(1500);
+const GROUP_CALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(45);
+const MAX_PENDING_GROUP_CALL_OUTBOX: usize = 256;
+const MAX_GROUP_CALL_DATAGRAM_BYTES: usize = 1400;
+const GROUP_CALL_MAX_INFLIGHT_PACKETS: usize = 512;
+const GROUP_CALL_LEAVE_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GroupCallParticipantMediaState {
+    pub(super) video: bool,
+    pub(super) screen: bool,
+    pub(super) muted: bool,
+}
 
 #[derive(Clone, Debug)]
 struct RemoteGroupCallParticipant {
@@ -63,13 +85,27 @@ pub(in crate::core) struct ActiveGroupCall {
     pub(super) session: GroupCallSession,
     pub(super) member_by_peer: BTreeMap<String, String>,
     pub(super) peer_by_member: BTreeMap<String, String>,
+    pub(super) participant_state: BTreeMap<String, GroupCallParticipantMediaState>,
+    pub(super) pending_outbox: VecDeque<GroupCallOutbox>,
     pub(super) video: bool,
     pub(super) screen: bool,
     pub(super) muted: bool,
     pub(super) started_at_secs: u64,
+    pub(super) last_maintenance_at: Clock,
+    pub(super) last_heartbeat_at: Clock,
+    pub(super) rx_budget: InflightPacketBudget,
     pub(super) endpoint: Option<Arc<fips_core::FipsEndpoint>>,
     pub(super) send_tx: Option<Sender<GroupCallOutbox>>,
     pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn queue_pending_outbox(queue: &mut VecDeque<GroupCallOutbox>, outbox: Vec<GroupCallOutbox>) {
+    for pkt in outbox {
+        while queue.len() >= MAX_PENDING_GROUP_CALL_OUTBOX {
+            queue.pop_front();
+        }
+        queue.push_back(pkt);
+    }
 }
 
 #[derive(Default)]
@@ -128,7 +164,6 @@ impl AppCore {
         }
 
         let now_secs = unix_now().get();
-        let now_ms = unix_now_ms();
         self.prune_stale_group_call_notices(now_secs);
 
         let call_id = self
@@ -139,17 +174,44 @@ impl AppCore {
             .map(|n| n.call_id.clone())
             .unwrap_or_else(generate_call_id);
 
+        if self.begin_group_call_session(
+            group_id,
+            chat_id.to_string(),
+            call_id,
+            video,
+            false,
+            false,
+            now_secs,
+        ) {
+            self.sync_group_call_snapshots();
+            self.emit_state();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_group_call_session(
+        &mut self,
+        group_id: String,
+        chat_id: String,
+        call_id: String,
+        video: bool,
+        screen: bool,
+        muted: bool,
+        started_at_secs: u64,
+    ) -> bool {
+        let now_ms = unix_now_ms();
+        let now_clock = Clock::now();
         // Fresh ephemeral FIPS identity per call: completely unlinked from account/device keys!
         let ephemeral_keys = Keys::generate();
         let Some(local_ephemeral_peer) = ephemeral_compressed_peer_from_keys(&ephemeral_keys) else {
             self.report_group_call_error("Could not start group call.");
-            return;
+            return false;
         };
         let Ok(local_secret): Result<[u8; 32], _> =
             ephemeral_keys.secret_key().as_secret_bytes().try_into()
         else {
             self.report_group_call_error("Could not start group call.");
-            return;
+            return false;
         };
         let mobile = is_mobile_platform();
         let cfg = GroupCallConfig {
@@ -166,56 +228,80 @@ impl AppCore {
         };
         let Some(mut session) = GroupCallSession::new(cfg) else {
             self.report_group_call_error("Could not initialize group call session.");
-            return;
+            return false;
         };
 
         let mut member_by_peer = BTreeMap::new();
         let mut peer_by_member = BTreeMap::new();
+        let mut participant_state = BTreeMap::new();
+        let mut pending_outbox = VecDeque::new();
         if let Some(notice) = self.calls.group.notices.get(&group_id).cloned() {
             if notice.call_id == call_id {
                 for p in notice.participants.values() {
                     if self.is_owner_group_member(&group_id, &p.owner_pubkey_hex)
                         && !self.is_owner_blocked(&p.owner_pubkey_hex)
                     {
-                        let _ = session.admit_member(&p.ephemeral_peer, p.video, p.screen, now_ms);
+                        let initial =
+                            session.admit_member(&p.ephemeral_peer, p.video, p.screen, now_ms);
+                        queue_pending_outbox(&mut pending_outbox, initial);
                         member_by_peer
                             .insert(p.ephemeral_peer.clone(), p.owner_pubkey_hex.clone());
                         peer_by_member
                             .insert(p.owner_pubkey_hex.clone(), p.ephemeral_peer.clone());
+                        participant_state.insert(
+                            p.owner_pubkey_hex.clone(),
+                            GroupCallParticipantMediaState {
+                                video: p.video,
+                                screen: p.screen,
+                                muted: p.muted,
+                            },
+                        );
                     }
                 }
             }
         }
 
+        let rx_budget = InflightPacketBudget::new(GROUP_CALL_MAX_INFLIGHT_PACKETS);
         let active = ActiveGroupCall {
-            group_id: group_id.clone(),
-            chat_id: chat_id.to_string(),
+            group_id,
+            chat_id,
             call_id: call_id.clone(),
-            local_ephemeral_peer: local_ephemeral_peer.clone(),
+            local_ephemeral_peer,
             session,
             member_by_peer,
             peer_by_member,
+            participant_state,
+            pending_outbox,
             video,
-            screen: false,
-            muted: false,
-            started_at_secs: now_secs,
+            screen,
+            muted,
+            started_at_secs,
+            last_maintenance_at: now_clock,
+            last_heartbeat_at: now_clock,
+            rx_budget: rx_budget.clone(),
             endpoint: None,
             send_tx: None,
             tasks: Vec::new(),
         };
         self.calls.group.active = Some(active);
 
-        self.spawn_group_call_transport(call_id.clone(), ephemeral_keys);
+        self.spawn_group_call_transport(call_id.clone(), ephemeral_keys, rx_budget);
         self.send_local_group_call_signal("join");
         self.schedule_group_call_tick(&call_id);
+        true
+    }
+
+    pub(in crate::core) fn leave_group_call(&mut self) {
+        let Some(active) = self.calls.group.active.take() else {
+            return;
+        };
+        self.send_group_call_leave_signal(&active);
+        self.teardown_active_group_call(active);
         self.sync_group_call_snapshots();
         self.emit_state();
     }
 
-    pub(in crate::core) fn leave_group_call(&mut self) {
-        let Some(mut active) = self.calls.group.active.take() else {
-            return;
-        };
+    fn send_group_call_leave_signal(&mut self, active: &ActiveGroupCall) {
         if let Some(signal) = encode_group_call_signal(
             "leave",
             &active.call_id,
@@ -233,17 +319,36 @@ impl AppCore {
                 None,
             );
         }
-        if let Some(tx) = &active.send_tx {
-            for pkt in active.session.close_packets() {
-                let _ = tx.try_send(pkt);
-            }
-        }
-        for handle in active.tasks.drain(..) {
+    }
+
+    fn teardown_active_group_call(&self, mut active: ActiveGroupCall) {
+        let close_packets = active.session.close_packets();
+        let endpoint = active.endpoint.take();
+        let tasks: Vec<tokio::task::JoinHandle<()>> = active.tasks.drain(..).collect();
+        drop(active.send_tx.take());
+        for handle in tasks {
             handle.abort();
         }
-        drop(active.endpoint.take());
-        self.sync_group_call_snapshots();
-        self.emit_state();
+        if let Some(endpoint) = endpoint {
+            self.runtime.spawn(async move {
+                let _ = tokio::time::timeout(GROUP_CALL_LEAVE_DRAIN_TIMEOUT, async {
+                    for pkt in close_packets {
+                        let peer_xonly = pkt
+                            .dst
+                            .strip_prefix("02")
+                            .or_else(|| pkt.dst.strip_prefix("03"))
+                            .unwrap_or(&pkt.dst);
+                        if let Some(peer) = fips_peer_from_hex(peer_xonly) {
+                            let _ = endpoint
+                                .send_datagram(peer, PORT_V4, PORT_V4, pkt.payload)
+                                .await;
+                        }
+                    }
+                })
+                .await;
+                let _ = endpoint.shutdown().await;
+            });
+        }
     }
 
     pub(in crate::core) fn set_group_call_muted(&mut self, muted: bool) {
@@ -323,8 +428,12 @@ impl AppCore {
             let Some(active) = self.calls.group.active.as_mut() else {
                 return;
             };
-            if track_id == TRACK_AUDIO && active.muted {
-                return;
+            match track_id {
+                TRACK_AUDIO if active.muted => return,
+                TRACK_VIDEO_LOW | TRACK_VIDEO_HIGH if !active.video => return,
+                TRACK_SCREEN if !active.screen => return,
+                TRACK_AUDIO | TRACK_VIDEO_LOW | TRACK_VIDEO_HIGH | TRACK_SCREEN => {}
+                _ => return,
             }
             active.session.send_media_frame(
                 track_id,
@@ -369,6 +478,29 @@ impl AppCore {
         };
 
         self.prune_stale_group_call_notices(now_secs);
+        let active_call_id_for_group = self
+            .calls
+            .group
+            .active
+            .as_ref()
+            .filter(|a| a.group_id == group_id)
+            .map(|a| a.call_id.clone());
+
+        // Deterministic glare resolution: when two peers start calls concurrently in
+        // the same group, the lexicographically smallest call_id wins.
+        if signal.t != "leave" {
+            if let Some(active_call_id) = active_call_id_for_group.as_deref() {
+                if active_call_id < signal.call_id.as_str() {
+                    // Local call wins glare: preserve local notice and notify the peer
+                    // so it migrates into our winning call_id.
+                    if signal.t == "join" {
+                        self.send_local_group_call_signal("state");
+                    }
+                    return;
+                }
+            }
+        }
+
         if signal.t == "leave" {
             if let Some(notice) = self.calls.group.notices.get_mut(&group_id) {
                 if notice.call_id == signal.call_id {
@@ -406,12 +538,40 @@ impl AppCore {
             );
         }
 
+        // If remote wins glare (`signal.call_id < active.call_id`), cleanly migrate
+        // into the winning call while preserving local media preferences.
+        if signal.t != "leave"
+            && active_call_id_for_group
+                .as_deref()
+                .is_some_and(|active_call_id| signal.call_id.as_str() < active_call_id)
+        {
+            if let Some(old) = self.calls.group.active.take() {
+                let (video, screen, muted, started_at_secs) =
+                    (old.video, old.screen, old.muted, old.started_at_secs);
+                self.send_group_call_leave_signal(&old);
+                self.teardown_active_group_call(old);
+                let _ = self.begin_group_call_session(
+                    group_id,
+                    chat_id.to_string(),
+                    signal.call_id,
+                    video,
+                    screen,
+                    muted,
+                    started_at_secs,
+                );
+                self.sync_group_call_snapshots();
+                self.emit_state();
+                return;
+            }
+        }
+
         let now_ms = unix_now_ms();
         let mut outbox = Vec::new();
         let mut reply_state = false;
         if let Some(active) = self.calls.group.active.as_mut() {
             if active.group_id == group_id && active.call_id == signal.call_id {
                 if signal.t == "leave" {
+                    active.participant_state.remove(&sender_hex);
                     if let Some(old_peer) = active.peer_by_member.remove(&sender_hex) {
                         active.member_by_peer.remove(&old_peer);
                         outbox.extend(active.session.remove_member(&old_peer, now_ms));
@@ -423,6 +583,14 @@ impl AppCore {
                             outbox.extend(active.session.remove_member(&prev_peer, now_ms));
                         }
                     }
+                    active.participant_state.insert(
+                        sender_hex.clone(),
+                        GroupCallParticipantMediaState {
+                            video: signal.video,
+                            screen: signal.screen,
+                            muted: signal.muted,
+                        },
+                    );
                     active
                         .peer_by_member
                         .insert(sender_hex.clone(), signal.peer.clone());
@@ -492,12 +660,49 @@ impl AppCore {
                 for (owner, peer) in revoked {
                     active.peer_by_member.remove(&owner);
                     active.member_by_peer.remove(&peer);
+                    active.participant_state.remove(&owner);
                     outbox.extend(active.session.remove_member(&peer, now_ms));
                 }
             }
         }
         self.flush_group_call_outbox(outbox);
         self.sync_group_call_snapshots();
+    }
+
+    pub(in crate::core) fn remove_blocked_owner_from_group_calls(&mut self, owner_hex: &str) {
+        let owner_hex = owner_hex.trim().to_ascii_lowercase();
+        let mut notices_changed = false;
+        self.calls.group.notices.retain(|_, notice| {
+            if notice.participants.remove(&owner_hex).is_some() {
+                notices_changed = true;
+            }
+            !notice.participants.is_empty()
+        });
+
+        let now_ms = unix_now_ms();
+        let mut outbox = Vec::new();
+        let mut active_changed = false;
+        if let Some(active) = self.calls.group.active.as_mut() {
+            if let Some(peer) = active.peer_by_member.remove(&owner_hex) {
+                active.member_by_peer.remove(&peer);
+                active.participant_state.remove(&owner_hex);
+                outbox.extend(active.session.remove_member(&peer, now_ms));
+                active_changed = true;
+            }
+        }
+        self.flush_group_call_outbox(outbox);
+        if notices_changed || active_changed {
+            self.sync_group_call_snapshots();
+            self.emit_state();
+        }
+    }
+
+    pub(in crate::core) fn release_group_call_rx_budget(&self, call_id: &str) {
+        if let Some(active) = self.calls.group.active.as_ref() {
+            if active.call_id == call_id {
+                active.rx_budget.release_one();
+            }
+        }
     }
 
     pub(in crate::core) fn handle_group_call_internal(&mut self, event: InternalEvent) {
@@ -529,21 +734,55 @@ impl AppCore {
         send_tx: Sender<GroupCallOutbox>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
     ) {
-        let Some(active) = self.calls.group.active.as_mut() else {
-            for handle in tasks {
-                handle.abort();
+        let endpoint = match endpoint.0 {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                for handle in tasks {
+                    handle.abort();
+                }
+                if self
+                    .calls
+                    .group
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.call_id == call_id)
+                {
+                    self.push_debug_log(
+                        "group_call.transport.error",
+                        format!("call_id={call_id} error={error}"),
+                    );
+                    self.leave_group_call();
+                    self.report_group_call_error("Could not connect group call.");
+                }
+                return;
             }
-            return;
         };
-        if active.call_id != call_id {
+        let matches_active = self
+            .calls
+            .group
+            .active
+            .as_ref()
+            .is_some_and(|a| a.call_id == call_id);
+        if !matches_active {
             for handle in tasks {
                 handle.abort();
             }
+            self.runtime.spawn(async move {
+                let _ = endpoint.shutdown().await;
+            });
             return;
         }
-        active.endpoint = Some(endpoint.0);
+        let Some(active) = self.calls.group.active.as_mut() else {
+            return;
+        };
+        active.endpoint = Some(endpoint);
         active.send_tx = Some(send_tx);
         active.tasks = tasks;
+        if let Some(tx) = &active.send_tx {
+            for pkt in active.pending_outbox.drain(..) {
+                let _ = tx.try_send(pkt);
+            }
+        }
     }
 
     pub(in crate::core) fn handle_group_call_packet(
@@ -600,7 +839,7 @@ impl AppCore {
     pub(in crate::core) fn group_call_tick(&mut self, call_id: &str) {
         let now_ms = unix_now_ms();
         let now = Clock::now();
-        let (outbox, events) = {
+        let (outbox, events, run_maintenance, send_heartbeat) = {
             let Some(active) = self.calls.group.active.as_mut() else {
                 return;
             };
@@ -609,13 +848,33 @@ impl AppCore {
             }
             let outbox = active.session.tick(now_ms, now);
             let events = active.session.drain_events();
-            (outbox, events)
+            let run_maintenance =
+                now.duration_since(active.last_maintenance_at) >= GROUP_CALL_MAINTENANCE_INTERVAL;
+            if run_maintenance {
+                active.last_maintenance_at = now;
+            }
+            let send_heartbeat =
+                now.duration_since(active.last_heartbeat_at) >= GROUP_CALL_HEARTBEAT_INTERVAL;
+            if send_heartbeat {
+                active.last_heartbeat_at = now;
+            }
+            (outbox, events, run_maintenance, send_heartbeat)
         };
         self.flush_group_call_outbox(outbox);
         self.process_group_call_events(call_id, events);
-        self.prune_stale_group_call_notices(unix_now().get());
+        if send_heartbeat {
+            self.send_local_group_call_signal("state");
+        }
+        if run_maintenance {
+            let prev_notices = self.state.active_group_calls.clone();
+            let prev_call = self.state.group_call.clone();
+            self.prune_stale_group_call_notices(unix_now().get());
+            self.sync_group_call_snapshots();
+            if self.state.active_group_calls != prev_notices || self.state.group_call != prev_call {
+                self.emit_state();
+            }
+        }
         self.schedule_group_call_tick(call_id);
-        self.sync_group_call_snapshots();
     }
 
     fn process_group_call_events(&mut self, call_id: &str, events: Vec<GroupCallEvent>) {
@@ -635,7 +894,7 @@ impl AppCore {
                         .as_ref()
                         .and_then(|a| a.member_by_peer.get(&sender_peer).cloned());
                     if let Some(owner_hex) = owner_hex {
-                        if self.update_tx.len() < 64 {
+                        if !self.is_owner_blocked(&owner_hex) && self.update_tx.len() < 64 {
                             let _ = self.update_tx.send(AppUpdate::GroupCallMedia {
                                 call_id: call_id.to_string(),
                                 sender_owner_pubkey_hex: owner_hex,
@@ -662,24 +921,55 @@ impl AppCore {
         }
     }
 
-    fn spawn_group_call_transport(&self, call_id: String, ephemeral_keys: Keys) {
+    fn spawn_group_call_transport(
+        &self,
+        call_id: String,
+        ephemeral_keys: Keys,
+        rx_budget: InflightPacketBudget,
+    ) {
         let sender = self.core_sender.clone();
         let seed_urls = websocket_seed_urls(None);
         let config = build_group_call_fips_config(seed_urls);
         let secret_hex = ephemeral_keys.secret_key().to_secret_hex();
         self.runtime.spawn(async move {
-            let Ok(endpoint) = fips_core::FipsEndpoint::builder()
+            let endpoint = match fips_core::FipsEndpoint::builder()
                 .config(config)
                 .identity_nsec(secret_hex)
                 .without_system_tun()
                 .bind()
                 .await
-            else {
-                return;
+            {
+                Ok(endpoint) => Arc::new(endpoint),
+                Err(err) => {
+                    let (tx, _rx) = flume::bounded(1);
+                    let _ = sender.send(CoreMsg::Internal(Box::new(
+                        InternalEvent::GroupCallTransportReady {
+                            call_id,
+                            endpoint: GroupCallEndpointHandle(Err(format!("bind failed: {err}"))),
+                            send_tx: tx,
+                            tasks: Vec::new(),
+                        },
+                    )));
+                    return;
+                }
             };
-            let endpoint = Arc::new(endpoint);
-            let Ok(receiver) = endpoint.register_service_receiver(PORT_V4).await else {
-                return;
+            let receiver = match endpoint.register_service_receiver(PORT_V4).await {
+                Ok(receiver) => receiver,
+                Err(err) => {
+                    let _ = endpoint.shutdown().await;
+                    let (tx, _rx) = flume::bounded(1);
+                    let _ = sender.send(CoreMsg::Internal(Box::new(
+                        InternalEvent::GroupCallTransportReady {
+                            call_id,
+                            endpoint: GroupCallEndpointHandle(Err(format!(
+                                "register receiver failed: {err}"
+                            ))),
+                            send_tx: tx,
+                            tasks: Vec::new(),
+                        },
+                    )));
+                    return;
+                }
             };
 
             let rx_sender = sender.clone();
@@ -688,17 +978,26 @@ impl AppCore {
                 let mut packets = Vec::with_capacity(32);
                 while receiver.recv_batch_into(&mut packets, 32).await.is_some() {
                     for packet in packets.drain(..) {
-                        if packet.data.len() > 1400 {
+                        if packet.data.len() > MAX_GROUP_CALL_DATAGRAM_BYTES {
+                            continue;
+                        }
+                        if !rx_budget.try_acquire() {
                             continue;
                         }
                         let source = packet.source_peer.pubkey().to_string();
-                        let _ = rx_sender.send(CoreMsg::Internal(Box::new(
-                            InternalEvent::GroupCallPacket {
-                                call_id: rx_call_id.clone(),
-                                source_peer_hex: source,
-                                data: packet.data.into_vec(),
-                            },
-                        )));
+                        if rx_sender
+                            .send(CoreMsg::Internal(Box::new(
+                                InternalEvent::GroupCallPacket {
+                                    call_id: rx_call_id.clone(),
+                                    source_peer_hex: source,
+                                    data: packet.data.into_vec(),
+                                },
+                            )))
+                            .is_err()
+                        {
+                            rx_budget.release_one();
+                            return;
+                        }
                     }
                 }
             });
@@ -750,7 +1049,7 @@ impl AppCore {
             let _ = sender.send(CoreMsg::Internal(Box::new(
                 InternalEvent::GroupCallTransportReady {
                     call_id,
-                    endpoint: GroupCallEndpointHandle(endpoint),
+                    endpoint: GroupCallEndpointHandle(Ok(endpoint)),
                     send_tx: tx,
                     tasks: vec![recv_task, send_task, monitor_task],
                 },
@@ -758,24 +1057,25 @@ impl AppCore {
         });
     }
 
-    fn flush_group_call_outbox(&self, outbox: Vec<GroupCallOutbox>) {
-        let Some(tx) = self
-            .calls
-            .group
-            .active
-            .as_ref()
-            .and_then(|a| a.send_tx.as_ref())
-        else {
+    fn flush_group_call_outbox(&mut self, outbox: Vec<GroupCallOutbox>) {
+        if outbox.is_empty() {
+            return;
+        }
+        let Some(active) = self.calls.group.active.as_mut() else {
             return;
         };
-        for pkt in outbox {
-            let _ = tx.try_send(pkt);
+        if let Some(tx) = &active.send_tx {
+            for pkt in outbox {
+                let _ = tx.try_send(pkt);
+            }
+        } else {
+            queue_pending_outbox(&mut active.pending_outbox, outbox);
         }
     }
 
     fn send_local_group_call_signal(&mut self, kind: &str) {
         let (chat_id, payload) = {
-            let Some(active) = self.calls.group.active.as_ref() else {
+            let Some(active) = self.calls.group.active.as_mut() else {
                 return;
             };
             let Some(payload) = encode_group_call_signal(
@@ -788,6 +1088,9 @@ impl AppCore {
             ) else {
                 return;
             };
+            if matches!(kind, "join" | "state") {
+                active.last_heartbeat_at = Clock::now();
+            }
             (active.chat_id.clone(), payload)
         };
         let tags = build_group_call_signal_tags(unix_now().get());
@@ -798,7 +1101,7 @@ impl AppCore {
         let call_id = call_id.to_string();
         let sender = self.core_sender.clone();
         self.runtime.spawn(async move {
-            sleep(Duration::from_millis(GROUP_CALL_TICK_MS)).await;
+            sleep(Duration::from_millis(GROUP_CALL_MEDIA_TICK_MS)).await;
             let _ = sender.send(CoreMsg::Internal(Box::new(
                 InternalEvent::GroupCallTick { call_id },
             )));
@@ -854,13 +1157,21 @@ impl AppCore {
                 .peer_by_member
                 .keys()
                 .map(|owner_hex| {
-                    let info = notice_participants.and_then(|map| map.get(owner_hex));
+                    let media = active.participant_state.get(owner_hex).copied().or_else(|| {
+                        notice_participants.and_then(|map| {
+                            map.get(owner_hex).map(|p| GroupCallParticipantMediaState {
+                                video: p.video,
+                                screen: p.screen,
+                                muted: p.muted,
+                            })
+                        })
+                    });
                     GroupCallParticipantSnapshot {
                         owner_pubkey_hex: owner_hex.clone(),
                         display_name: self.owner_display_label(owner_hex),
-                        video: info.is_some_and(|p| p.video),
-                        screen: info.is_some_and(|p| p.screen),
-                        muted: info.is_some_and(|p| p.muted),
+                        video: media.is_some_and(|p| p.video),
+                        screen: media.is_some_and(|p| p.screen),
+                        muted: media.is_some_and(|p| p.muted),
                     }
                 })
                 .collect();
@@ -887,5 +1198,350 @@ impl AppCore {
         self.state.toast = Some(message.to_string());
         self.has_emitted_state = false;
         self.emit_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::calls::v4::wire::CallV4Header;
+
+    fn group_call_fixture() -> (
+        AppCore,
+        flume::Receiver<AppUpdate>,
+        tempfile::TempDir,
+        String,
+        String,
+        Keys,
+        Keys,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (update_tx, update_rx) = flume::unbounded();
+        let (core_tx, _core_rx) = flume::unbounded();
+        let mut core = AppCore::new(
+            update_tx,
+            core_tx,
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(RwLock::new(AppState::empty())),
+        );
+        core.preferences.nostr_relay_urls.clear();
+        core.handle_action(AppAction::CreateAccount {
+            name: "Alice".to_string(),
+        });
+        let alice_owner = core.logged_in.as_ref().unwrap().owner_pubkey;
+        let bob = Keys::generate();
+        let carol = Keys::generate();
+        let group_id = "grp-call-unit-1".to_string();
+        let chat_id = group_chat_id(&group_id);
+        let now_secs = unix_now().get();
+        let snapshot = GroupSnapshot {
+            group_id: group_id.clone(),
+            protocol: nostr_double_ratchet::GroupProtocol::sender_key_v1(),
+            name: "Team".to_string(),
+            about: None,
+            picture: None,
+            created_by: NdrOwnerPubkey::from_bytes(alice_owner.to_bytes()),
+            created_at: NdrUnixSeconds(now_secs),
+            updated_at: NdrUnixSeconds(now_secs),
+            revision: 1,
+            members: vec![
+                NdrOwnerPubkey::from_bytes(alice_owner.to_bytes()),
+                NdrOwnerPubkey::from_bytes(bob.public_key().to_bytes()),
+                NdrOwnerPubkey::from_bytes(carol.public_key().to_bytes()),
+            ],
+            admins: vec![NdrOwnerPubkey::from_bytes(alice_owner.to_bytes())],
+        };
+        core.apply_group_roster_snapshot(snapshot, now_secs);
+        (core, update_rx, dir, group_id, chat_id, bob, carol)
+    }
+
+    fn bind_loopback_endpoint(core: &AppCore) -> Arc<fips_core::FipsEndpoint> {
+        let mut cfg = fips_core::Config::new();
+        cfg.node.control.enabled = false;
+        cfg.node.discovery.nostr.enabled = false;
+        cfg.node.discovery.lan.enabled = false;
+        cfg.transports.udp =
+            fips_core::config::TransportInstances::Single(fips_core::config::UdpConfig {
+                bind_addr: Some("127.0.0.1:0".into()),
+                advertise_on_nostr: Some(false),
+                public: Some(false),
+                ..Default::default()
+            });
+        Arc::new(
+            core.runtime
+                .block_on(
+                    fips_core::FipsEndpoint::builder()
+                        .config(cfg)
+                        .without_system_tun()
+                        .bind(),
+                )
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn group_call_admit_outbox_queues_until_transport_ready_and_bind_error_cleans_up() {
+        let (mut core, _updates, _dir, _group_id, chat_id, bob, _carol) = group_call_fixture();
+        let now_secs = unix_now().get();
+        let call_id = "11".repeat(16);
+        let bob_eph = ephemeral_compressed_peer_from_keys(&Keys::generate()).unwrap();
+        let bob_join =
+            encode_group_call_signal("join", &call_id, &bob_eph, true, false, false).unwrap();
+        core.handle_group_call_signal(&chat_id, bob.public_key(), &bob_join, Some(now_secs + 60));
+
+        // Joining with an existing participant must queue initial admit_member packets
+        // instead of dropping them while transport is still binding.
+        core.join_group_call(&chat_id, true);
+        let pending_count = core
+            .calls
+            .group
+            .active
+            .as_ref()
+            .unwrap()
+            .pending_outbox
+            .len();
+        assert!(
+            pending_count > 0,
+            "initial admit_member outbox must be buffered before transport is ready"
+        );
+
+        // Attaching transport drains pending_outbox into send_tx.
+        let endpoint = bind_loopback_endpoint(&core);
+        let (send_tx, send_rx) = flume::bounded(256);
+        core.handle_group_call_transport_ready(
+            &call_id,
+            GroupCallEndpointHandle(Ok(endpoint)),
+            send_tx,
+            Vec::new(),
+        );
+        assert!(core
+            .calls
+            .group
+            .active
+            .as_ref()
+            .unwrap()
+            .pending_outbox
+            .is_empty());
+        assert_eq!(send_rx.len(), pending_count);
+
+        // A transport bind error must tear down the call and report an error toast.
+        core.leave_group_call();
+        core.join_group_call(&chat_id, false);
+        let failing_id = core.calls.group.active.as_ref().unwrap().call_id.clone();
+        let (dummy_tx, _dummy_rx) = flume::bounded(1);
+        core.handle_group_call_transport_ready(
+            &failing_id,
+            GroupCallEndpointHandle(Err("simulated bind error".into())),
+            dummy_tx,
+            Vec::new(),
+        );
+        assert!(core.calls.group.active.is_none());
+        assert!(core.state.group_call.is_none());
+        assert_eq!(
+            core.state.toast.as_deref(),
+            Some("Could not connect group call.")
+        );
+    }
+
+    #[test]
+    fn group_call_fast_tick_heartbeat_participant_state_and_glare_resolution() {
+        assert!(GROUP_CALL_MEDIA_TICK_MS <= 40);
+        let (mut core, _updates, _dir, group_id, chat_id, bob, carol) = group_call_fixture();
+        let now_secs = unix_now().get();
+
+        // Start local call and force a larger call_id so remote glare wins cleanly.
+        core.join_group_call(&chat_id, true);
+        core.set_group_call_muted(true);
+        {
+            let active = core.calls.group.active.as_mut().unwrap();
+            active.call_id = "ff".repeat(16);
+            active.last_maintenance_at = Clock::now();
+        }
+        // Seed a stale notice in another group; a fast tick before maintenance interval
+        // must NOT prune notices yet.
+        let stale_group = "grp-stale".to_string();
+        core.calls.group.notices.insert(
+            stale_group.clone(),
+            ActiveGroupCallNotice {
+                group_id: stale_group.clone(),
+                call_id: "aa".repeat(16),
+                participants: BTreeMap::from([(
+                    bob.public_key().to_hex(),
+                    RemoteGroupCallParticipant {
+                        owner_pubkey_hex: bob.public_key().to_hex(),
+                        ephemeral_peer: format!("02{}", "33".repeat(32)),
+                        video: false,
+                        screen: false,
+                        muted: false,
+                        last_seen_secs: now_secs.saturating_sub(GROUP_CALL_NOTICE_STALE_SECS + 10),
+                    },
+                )]),
+            },
+        );
+        let high_id = "ff".repeat(16);
+        core.group_call_tick(&high_id);
+        assert!(
+            core.calls.group.notices.contains_key(&stale_group),
+            "fast media tick must keep maintenance on the slower cadence"
+        );
+
+        // Advancing heartbeat and maintenance timers triggers both heartbeat and pruning.
+        let before_heartbeat = Clock::now() - GROUP_CALL_HEARTBEAT_INTERVAL - Duration::from_secs(1);
+        {
+            let active = core.calls.group.active.as_mut().unwrap();
+            active.last_maintenance_at =
+                Clock::now() - GROUP_CALL_MAINTENANCE_INTERVAL - Duration::from_millis(10);
+            active.last_heartbeat_at = before_heartbeat;
+        }
+        core.group_call_tick(&high_id);
+        assert!(!core.calls.group.notices.contains_key(&stale_group));
+        assert!(
+            core.calls.group.active.as_ref().unwrap().last_heartbeat_at > before_heartbeat,
+            "periodic state heartbeat must fire and refresh last_heartbeat_at"
+        );
+
+        // Remote joins with lexicographically smaller call_id -> local migrates cleanly,
+        // preserving local video/muted flags and admitting Bob.
+        let winning_id = "00".repeat(16);
+        let bob_eph = ephemeral_compressed_peer_from_keys(&Keys::generate()).unwrap();
+        let bob_join =
+            encode_group_call_signal("join", &winning_id, &bob_eph, true, true, false).unwrap();
+        core.handle_group_call_signal(&chat_id, bob.public_key(), &bob_join, Some(now_secs + 60));
+        {
+            let active = core.calls.group.active.as_ref().unwrap();
+            assert_eq!(active.call_id, winning_id);
+            assert!(active.video && active.muted);
+            assert_eq!(
+                active.peer_by_member.get(&bob.public_key().to_hex()),
+                Some(&bob_eph)
+            );
+        }
+
+        // Participant media state survives even if notices expire/clear.
+        core.calls.group.notices.remove(&group_id);
+        core.sync_group_call_snapshots();
+        let snap = core.state.group_call.as_ref().unwrap();
+        assert_eq!(snap.participants.len(), 1);
+        assert!(snap.participants[0].video);
+        assert!(snap.participants[0].screen);
+        assert!(!snap.participants[0].muted);
+
+        // A losing glare join (`larger_id > winning_id`) must NOT clobber our winning call.
+        let losing_id = "ee".repeat(16);
+        let carol_eph = ephemeral_compressed_peer_from_keys(&Keys::generate()).unwrap();
+        let carol_join =
+            encode_group_call_signal("join", &losing_id, &carol_eph, false, false, false).unwrap();
+        core.handle_group_call_signal(
+            &chat_id,
+            carol.public_key(),
+            &carol_join,
+            Some(now_secs + 60),
+        );
+        assert_eq!(
+            core.calls.group.active.as_ref().unwrap().call_id,
+            winning_id
+        );
+        assert!(core.calls.group.notices.get(&group_id).is_none());
+
+        core.leave_group_call();
+    }
+
+    #[test]
+    fn group_call_block_rotates_epoch_gates_media_tracks_and_disabling_calls_leaves() {
+        let (mut core, update_rx, _dir, _group_id, chat_id, bob, carol) = group_call_fixture();
+        let now_secs = unix_now().get();
+        let call_id = "22".repeat(16);
+        let bob_hex = bob.public_key().to_hex();
+        let bob_eph = ephemeral_compressed_peer_from_keys(&Keys::generate()).unwrap();
+        let carol_eph = ephemeral_compressed_peer_from_keys(&Keys::generate()).unwrap();
+
+        let bob_join =
+            encode_group_call_signal("join", &call_id, &bob_eph, true, false, false).unwrap();
+        let carol_join =
+            encode_group_call_signal("join", &call_id, &carol_eph, false, false, false).unwrap();
+        core.handle_group_call_signal(&chat_id, bob.public_key(), &bob_join, Some(now_secs + 60));
+        core.handle_group_call_signal(
+            &chat_id,
+            carol.public_key(),
+            &carol_join,
+            Some(now_secs + 60),
+        );
+        core.join_group_call(&chat_id, false);
+        assert_eq!(core.calls.group.active.as_ref().unwrap().call_id, call_id);
+
+        // Drain initial admit packets so we can observe track gating cleanly.
+        core.calls
+            .group
+            .active
+            .as_mut()
+            .unwrap()
+            .pending_outbox
+            .clear();
+
+        // Video and screen are OFF -> sending video/screen must emit zero packets.
+        core.send_group_call_media(TRACK_VIDEO_LOW, 1000, true, false, vec![1, 2, 3, 4]);
+        core.send_group_call_media(TRACK_VIDEO_HIGH, 2000, true, false, vec![1, 2, 3, 4]);
+        core.send_group_call_media(TRACK_SCREEN, 3000, true, false, vec![1, 2, 3, 4]);
+        assert!(core
+            .calls
+            .group
+            .active
+            .as_ref()
+            .unwrap()
+            .pending_outbox
+            .is_empty());
+
+        // Blocking Bob immediately evicts Bob from notices & active session and rotates SFrame epoch.
+        let epoch_before = core
+            .calls
+            .group
+            .active
+            .as_ref()
+            .unwrap()
+            .session
+            .current_epoch();
+        core.preferences.blocked_owner_pubkeys.push(bob_hex.clone());
+        core.remove_blocked_owner_from_group_calls(&bob_hex);
+        let active = core.calls.group.active.as_ref().unwrap();
+        assert!(!active.peer_by_member.contains_key(&bob_hex));
+        assert!(!active.member_by_peer.contains_key(&bob_eph));
+        assert!(
+            active.session.current_epoch() > epoch_before,
+            "blocking a participant must rotate the SFrame sender key epoch immediately"
+        );
+        assert!(
+            !active.pending_outbox.is_empty(),
+            "key rotation after block must queue updated sender keys"
+        );
+
+        // Even if a decrypted frame arrives mapped to a blocked owner, it must be dropped.
+        while update_rx.try_recv().is_ok() {}
+        let carol_hex = carol.public_key().to_hex();
+        core.preferences.blocked_owner_pubkeys.push(carol_hex);
+        core.process_group_call_events(
+            &call_id,
+            vec![GroupCallEvent::DecryptedFrame {
+                from_peer: carol_eph.clone(),
+                sender_peer: carol_eph,
+                header: CallV4Header {
+                    room_tag: [0; 8],
+                    sender_tag: 1,
+                    track_id: TRACK_AUDIO,
+                    flags: 0x04,
+                    key_epoch: 1,
+                    seq: 1,
+                    timestamp_us: 1000,
+                },
+                plaintext: vec![9, 9, 9],
+            }],
+        );
+        assert!(!update_rx
+            .try_iter()
+            .any(|u| matches!(u, AppUpdate::GroupCallMedia { .. })));
+
+        // Disabling voice calls leaves an active voice group call.
+        core.set_calls_enabled(false, false);
+        assert!(core.calls.group.active.is_none());
+        assert!(core.state.group_call.is_none());
     }
 }

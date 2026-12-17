@@ -19,6 +19,7 @@ public partial class DesktopShell : UserControl
     private string? _renderedChatId;
     private string? _renderedScreenKey;
     private bool _showingNearby;
+    private long _lastChatOpenVersion;
     private bool _syncingSearchText;
     private string _searchQuery = string.Empty;
     private readonly HashSet<string> _expandedSearchSections = new();
@@ -41,6 +42,7 @@ public partial class DesktopShell : UserControl
         };
         _manager = manager;
         _activeScreen = activeScreen;
+        _lastChatOpenVersion = manager.ChatOpenVersion;
 
         Loaded += (_, _) =>
         {
@@ -52,16 +54,32 @@ public partial class DesktopShell : UserControl
 
     public void SetActiveScreen(Screen screen)
     {
+        if (screen is Screen.Chat or Screen.DirectChatInfo) _showingNearby = false;
         _activeScreen = screen;
+        _lastChatOpenVersion = _manager.ChatOpenVersion;
         Refresh();
     }
 
     private void OnManagerChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!string.IsNullOrEmpty(e.PropertyName)
+            && e.PropertyName is not (nameof(AppManager.State) or nameof(AppManager.NearbySnapshot)))
+        {
+            return;
+        }
         // Always pull the freshest active screen from the manager so back-pops
         // and pushes drive the right-pane content even without explicit shell
         // recreation by RootView.
-        _activeScreen = _manager.ActiveScreen;
+        var nextScreen = _manager.ActiveScreen;
+        var openedChat = _manager.ChatOpenVersion != _lastChatOpenVersion;
+        _lastChatOpenVersion = _manager.ChatOpenVersion;
+        if (_showingNearby && (openedChat
+            || (nextScreen is Screen.Chat or Screen.DirectChatInfo
+                && RootView.ScreenKey(nextScreen) != RootView.ScreenKey(_activeScreen))))
+        {
+            _showingNearby = false;
+        }
+        _activeScreen = nextScreen;
         Refresh();
     }
 
@@ -572,30 +590,38 @@ public partial class DesktopShell : UserControl
         DispatcherTimer? timer = null;
         var fired = false;
 
+        void Cancel()
+        {
+            timer?.Stop();
+            timer = null;
+            fired = false;
+        }
+
         button.PreviewMouseLeftButtonDown += (_, _) =>
         {
             fired = false;
             timer?.Stop();
-            timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-            timer.Tick += (_, _) =>
+            var activeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            timer = activeTimer;
+            activeTimer.Tick += (_, _) =>
             {
-                timer?.Stop();
+                activeTimer.Stop();
+                if (!ReferenceEquals(timer, activeTimer)) return;
+                timer = null;
                 fired = true;
                 action();
             };
-            timer.Start();
+            activeTimer.Start();
         };
         button.PreviewMouseLeftButtonUp += (_, e) =>
         {
-            timer?.Stop();
-            timer = null;
-            if (fired) e.Handled = true;
+            var wasFired = fired;
+            Cancel();
+            if (wasFired) e.Handled = true;
         };
-        button.MouseLeave += (_, _) =>
-        {
-            timer?.Stop();
-            timer = null;
-        };
+        button.MouseLeave += (_, _) => Cancel();
+        button.LostMouseCapture += (_, _) => Cancel();
+        button.Unloaded += (_, _) => Cancel();
     }
 
     private FrameworkElement BuildNearbyAvatarStrip(DesktopNearbyPeerSnapshot[] peers)

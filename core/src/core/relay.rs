@@ -9,6 +9,13 @@ enum AppKeysEventOutcome {
     Changed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventIngestOutcome {
+    Invalid,
+    Duplicate,
+    Processed,
+}
+
 /// In-memory authentication proofs, independent of persisted delivery IDs.
 /// Recompute the content ID before reusing a proof for that exact signature.
 #[derive(Default)]
@@ -58,7 +65,7 @@ impl AppCore {
     /// Return whether the event authenticated, including valid retransmissions
     /// that still need a transport receipt but no repeated application effects.
     pub(super) fn handle_relay_event_with_channel(&mut self, event: Event, channel: &str) -> bool {
-        self.ingest_event(event, channel, false)
+        self.ingest_event_outcome(event, channel, false) != EventIngestOutcome::Invalid
     }
 
     /// For a carrier that addressed the event to this device itself: a call
@@ -66,17 +73,44 @@ impl AppCore {
     /// nobody, so only such a carrier shows that an unknown sender's message
     /// is meant for this device while its handshake is still on the way.
     pub(super) fn handle_directed_private_event(&mut self, event: Event, channel: &str) -> bool {
-        self.ingest_event(event, channel, true)
+        self.ingest_event_outcome(event, channel, true) != EventIngestOutcome::Invalid
     }
 
-    fn ingest_event(&mut self, event: Event, channel: &str, directed: bool) -> bool {
+    /// Variant of [`Self::handle_directed_private_event`] that distinguishes a
+    /// newly processed event from an already-seen duplicate so transport layers
+    /// do not spawn per-packet receipt tasks for replayed duplicates.
+    pub(super) fn handle_directed_private_event_outcome(
+        &mut self,
+        event: Event,
+        channel: &str,
+    ) -> EventIngestOutcome {
+        self.ingest_event_outcome(event, channel, true)
+    }
+
+    fn ingest_event_outcome(
+        &mut self,
+        event: Event,
+        channel: &str,
+        directed: bool,
+    ) -> EventIngestOutcome {
         // Push payloads and other transports also enter here; do not rely on a
         // relay client having authenticated the event before touching any state.
         if !self.event_validation.verify(&event) {
-            return false;
+            return EventIngestOutcome::Invalid;
         }
+        let event_id = event.id.to_string();
+        let was_seen = self.has_seen_event(&event_id);
+        let was_pending_inbound = event.kind.as_u16() as u32 == MESSAGE_EVENT_KIND
+            && self
+                .protocol_engine
+                .as_ref()
+                .is_some_and(|engine| engine.has_pending_inbound_direct_event_id(&event_id));
         self.handle_verified_relay_event_with_channel(event, channel, directed);
-        true
+        if was_seen || was_pending_inbound {
+            EventIngestOutcome::Duplicate
+        } else {
+            EventIngestOutcome::Processed
+        }
     }
 
     fn handle_verified_relay_event_with_channel(

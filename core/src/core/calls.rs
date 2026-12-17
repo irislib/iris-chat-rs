@@ -543,6 +543,16 @@ impl AppCore {
         if !enabled && self.calls.active.as_ref().is_some_and(|c| c.video == video) {
             self.finish_call("Calling turned off");
         }
+        if !enabled
+            && self
+                .calls
+                .group
+                .active
+                .as_ref()
+                .is_some_and(|g| (g.video || g.screen) == video)
+        {
+            self.leave_group_call();
+        }
         self.rebuild_persist_and_emit_state();
     }
     pub(super) fn call_tick(&mut self, id: &str) {

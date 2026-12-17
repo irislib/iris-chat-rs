@@ -104,28 +104,29 @@ pub(super) fn install_link_actions(label: &gtk::Label, urls: Vec<String>) {
         gtk::glib::Propagation::Stop
     });
 
-    let popover = build_link_popover(urls);
-    popover.set_parent(label);
-    let cleanup = popover.downgrade();
-    label.connect_destroy(move |_| {
-        if let Some(popover) = cleanup.upgrade() {
-            popover.unparent();
-        }
-    });
-
-    let popover_for_click = popover.clone();
+    let popover_slot = crate::widgets::dialogs::EphemeralPopoverSlot::new(label);
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     gesture.connect_pressed(move |gesture, _, x, y| {
-        popover_for_click
-            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_for_click.popup();
+        let Some(label) = gesture.widget().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        if label
+            .selection_bounds()
+            .is_some_and(|(start, end)| start != end)
+        {
+            return;
+        }
         gesture.set_state(gtk::EventSequenceState::Claimed);
+        let popover = build_link_popover(&urls);
+        popover.set_widget_name("chatLinkMenu");
+        popover_slot.present(&label, &popover, Some((x, y)));
     });
     label.add_controller(gesture);
 }
 
-fn build_link_popover(urls: Vec<String>) -> gtk::Popover {
+fn build_link_popover(urls: &[String]) -> gtk::Popover {
     let popover = gtk::Popover::new();
     popover.set_has_arrow(false);
     popover.set_position(gtk::PositionType::Top);
@@ -138,7 +139,7 @@ fn build_link_popover(urls: Vec<String>) -> gtk::Popover {
 
     let multiple = urls.len() > 1;
     for url in urls {
-        let display = compact_url(&url);
+        let display = compact_url(url);
         let open_label = if multiple {
             format!("Open {display}")
         } else {
@@ -149,10 +150,12 @@ fn build_link_popover(urls: Vec<String>) -> gtk::Popover {
         open.add_css_class("flat");
         open.set_halign(gtk::Align::Fill);
         let url_for_open = url.clone();
-        let popover_for_open = popover.clone();
+        let popover_for_open = popover.downgrade();
         open.connect_clicked(move |_| {
             open_url(&url_for_open);
-            popover_for_open.popdown();
+            if let Some(popover) = popover_for_open.upgrade() {
+                popover.popdown();
+            }
         });
         column.append(&open);
 
@@ -166,10 +169,12 @@ fn build_link_popover(urls: Vec<String>) -> gtk::Popover {
         copy.add_css_class("flat");
         copy.set_halign(gtk::Align::Fill);
         let url_for_copy = url.clone();
-        let popover_for_copy = popover.clone();
+        let popover_for_copy = popover.downgrade();
         copy.connect_clicked(move |_| {
             crate::platform::clipboard::copy(&url_for_copy);
-            popover_for_copy.popdown();
+            if let Some(popover) = popover_for_copy.upgrade() {
+                popover.popdown();
+            }
         });
         column.append(&copy);
     }

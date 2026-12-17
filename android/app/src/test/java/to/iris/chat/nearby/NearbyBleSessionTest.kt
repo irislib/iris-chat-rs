@@ -216,4 +216,35 @@ class NearbyBleSessionTest {
         to.iris.chat.core.AccountImageSession.clear()
         assertFalse(to.iris.chat.core.AccountImageSession.isCurrent(genBefore))
     }
+
+    @Test
+    fun fipsBleEnableGateRequiresBluetoothPermissionAndApi29() {
+        assertFalse(
+            to.iris.chat.core.shouldEnableFipsBle(
+                sdkInt = 34,
+                hasAccount = true,
+                nearbyEnabled = true,
+                nearbyBluetoothEnabled = true,
+                hasBluetoothPermission = false,
+            ),
+        )
+        assertFalse(
+            to.iris.chat.core.shouldEnableFipsBle(
+                sdkInt = 28,
+                hasAccount = true,
+                nearbyEnabled = true,
+                nearbyBluetoothEnabled = true,
+                hasBluetoothPermission = true,
+            ),
+        )
+        assertTrue(
+            to.iris.chat.core.shouldEnableFipsBle(
+                sdkInt = 34,
+                hasAccount = true,
+                nearbyEnabled = true,
+                nearbyBluetoothEnabled = true,
+                hasBluetoothPermission = true,
+            ),
+        )
+    }
 }

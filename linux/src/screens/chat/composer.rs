@@ -23,6 +23,7 @@ struct EditControls {
     send: glib::WeakRef<gtk::Button>,
     attach: glib::WeakRef<gtk::MenuButton>,
     preview: glib::WeakRef<gtk::ScrolledWindow>,
+    preview_row: glib::WeakRef<gtk::Box>,
     direct: glib::WeakRef<gtk::CheckButton>,
 }
 
@@ -64,13 +65,22 @@ impl EditControls {
     fn cancel(&self) {
         let previous = self.state.borrow_mut().take();
         let Some((_, draft)) = previous else { return };
-        let (Some(input), Some(banner), Some(send), Some(attach), Some(preview)) = (
+        let (
+            Some(input),
+            Some(banner),
+            Some(send),
+            Some(attach),
+            Some(preview),
+            Some(preview_row),
+        ) = (
             self.input.upgrade(),
             self.banner.upgrade(),
             self.send.upgrade(),
             self.attach.upgrade(),
             self.preview.upgrade(),
-        ) else {
+            self.preview_row.upgrade(),
+        )
+        else {
             return;
         };
         input.remove_css_class("editing-message");
@@ -79,11 +89,7 @@ impl EditControls {
         send.set_child(Some(&crate::widgets::controls::send_icon()));
         send.add_css_class("circular");
         send.set_tooltip_text(Some("Send"));
-        preview.set_visible(
-            preview
-                .child()
-                .is_some_and(|row| row.first_child().is_some()),
-        );
+        preview.set_visible(preview_row.first_child().is_some());
         restore_mention_draft(&self.buffer, &self.mentions, &draft);
         input.grab_focus();
     }
@@ -409,6 +415,7 @@ impl Composer {
             send: send.downgrade(),
             attach: attach.downgrade(),
             preview: preview_scroll.downgrade(),
+            preview_row: preview_row.downgrade(),
             direct: direct.downgrade(),
         };
         let edit_for_cancel = edit.clone();
@@ -781,13 +788,16 @@ fn attachment_chip(
     let manager_for_remove = manager.clone();
     let chat_id_for_remove = chat_id.to_string();
     let file_path = attachment.file_path.clone();
-    let row_for_remove = row.clone();
+    let row_for_remove = row.downgrade();
     remove.connect_clicked(move |_| {
         manager_for_remove.unstage_attachment(&chat_id_for_remove, &file_path);
+        let Some(row_for_remove) = row_for_remove.upgrade() else {
+            return;
+        };
         rebuild_attachment_previews(&row_for_remove, &manager_for_remove, &chat_id_for_remove);
         if let Some(scroll) = row_for_remove
-            .parent()
-            .and_then(|p| p.downcast::<gtk::ScrolledWindow>().ok())
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
         {
             scroll.set_visible(row_for_remove.first_child().is_some());
         }
@@ -830,13 +840,16 @@ fn image_attachment_chip(
     let manager_for_remove = manager.clone();
     let chat_id_for_remove = chat_id.to_string();
     let file_path = attachment.file_path.clone();
-    let row_for_remove = row.clone();
+    let row_for_remove = row.downgrade();
     remove.connect_clicked(move |_| {
         manager_for_remove.unstage_attachment(&chat_id_for_remove, &file_path);
+        let Some(row_for_remove) = row_for_remove.upgrade() else {
+            return;
+        };
         rebuild_attachment_previews(&row_for_remove, &manager_for_remove, &chat_id_for_remove);
         if let Some(scroll) = row_for_remove
-            .parent()
-            .and_then(|p| p.downcast::<gtk::ScrolledWindow>().ok())
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
         {
             scroll.set_visible(row_for_remove.first_child().is_some());
         }

@@ -12,7 +12,6 @@ impl AppManager {
             }
         }
         self.dispatch_to_rust(AppAction::SetNearbyBluetoothEnabled { enabled }, false);
-        self.notify_nearby_watchers();
     }
 
     pub fn set_nearby_enabled(&self, enabled: bool) {
@@ -27,7 +26,6 @@ impl AppManager {
             self.native_ble_failed.set(false);
         }
         self.dispatch_to_rust(AppAction::SetNearbyEnabled { enabled }, false);
-        self.notify_nearby_watchers();
     }
 
     pub fn set_nearby_show_in_chat_list(&self, enabled: bool) {

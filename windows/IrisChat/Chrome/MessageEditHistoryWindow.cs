@@ -91,7 +91,7 @@ public sealed class MessageEditHistoryWindow : Window
             });
             _versions.Children.Add(new TextBlock
             {
-                Text = DateTimeOffset.FromUnixTimeSeconds((long)Math.Min(version.createdAtSecs, 253402300799UL)).LocalDateTime.ToString("g"),
+                Text = SafeUnixTime.FromUnixTimeSeconds(version.createdAtSecs).LocalDateTime.ToString("g"),
                 Foreground = (Brush)FindResource("TextMuted"),
                 FontSize = 11,
                 Margin = new Thickness(0, 0, 0, 6),

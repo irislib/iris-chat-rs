@@ -104,7 +104,14 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
     content.append(&list);
 
     let rendered = Rc::new(RefCell::new(None));
-    update_list(&list, &status, &manager, &mut rendered.borrow_mut());
+    let dialog_weak = dialog.downgrade();
+    update_list(
+        &list,
+        &status,
+        &manager,
+        &mut rendered.borrow_mut(),
+        Some(&dialog_weak),
+    );
 
     let closed = Rc::new(Cell::new(false));
     {
@@ -119,6 +126,7 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
     let lan_for_updates = lan.downgrade();
     let bluetooth_for_updates = bluetooth.downgrade();
     let mailbag_for_updates = mailbag.downgrade();
+    let dialog_for_updates = dialog.downgrade();
     let manager_for_updates = manager.clone();
     manager.subscribe_nearby_changes(move || {
         if closed.get() {
@@ -157,6 +165,7 @@ pub fn present(parent: Option<&gtk::Window>, manager: Rc<AppManager>) {
             &status,
             &manager_for_updates,
             &mut rendered.borrow_mut(),
+            Some(&dialog_for_updates),
         );
         true
     });
@@ -179,6 +188,7 @@ fn update_list(
     status: &gtk::Label,
     manager: &Rc<AppManager>,
     rendered: &mut RenderedNearby,
+    dialog: Option<&gtk::glib::WeakRef<adw::Dialog>>,
 ) {
     let next = (
         manager.current_state().preferences.nearby_enabled,
@@ -187,7 +197,7 @@ fn update_list(
     if rendered.as_ref() == Some(&next) {
         return;
     }
-    refresh(list, status, next.0, &next.1, manager);
+    refresh(list, status, next.0, &next.1, manager, dialog);
     *rendered = Some(next);
 }
 
@@ -197,7 +207,7 @@ pub(crate) fn nearby_list_for_test(
     rendered: &mut Option<(bool, DesktopNearbySnapshot)>,
 ) -> gtk::ListBox {
     let list = gtk::ListBox::new();
-    update_list(&list, &gtk::Label::new(None), manager, rendered);
+    update_list(&list, &gtk::Label::new(None), manager, rendered, None);
     list
 }
 
@@ -207,7 +217,7 @@ pub(crate) fn update_nearby_list_for_test(
     manager: &Rc<AppManager>,
     rendered: &mut Option<(bool, DesktopNearbySnapshot)>,
 ) {
-    update_list(list, &gtk::Label::new(None), manager, rendered);
+    update_list(list, &gtk::Label::new(None), manager, rendered, None);
 }
 
 fn refresh(
@@ -216,6 +226,7 @@ fn refresh(
     nearby_enabled: bool,
     snapshot: &DesktopNearbySnapshot,
     manager: &Rc<AppManager>,
+    dialog: Option<&gtk::glib::WeakRef<adw::Dialog>>,
 ) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
@@ -253,7 +264,7 @@ fn refresh(
     }
 
     for peer in &peers {
-        list.append(&peer_row(peer, manager));
+        list.append(&peer_row(peer, manager, dialog));
     }
 }
 
@@ -273,7 +284,11 @@ fn is_wifi_blocking_status(status: &str) -> bool {
     )
 }
 
-fn peer_row(peer: &DesktopNearbyPeerSnapshot, manager: &Rc<AppManager>) -> adw::ActionRow {
+fn peer_row(
+    peer: &DesktopNearbyPeerSnapshot,
+    manager: &Rc<AppManager>,
+    dialog: Option<&gtk::glib::WeakRef<adw::Dialog>>,
+) -> adw::ActionRow {
     let title = nearby_peer_resolved_name(peer, manager, "Nearby user");
     let subtitle = match (
         manager.nearby_peer_is_bluetooth(&peer.id),
@@ -286,6 +301,7 @@ fn peer_row(peer: &DesktopNearbyPeerSnapshot, manager: &Rc<AppManager>) -> adw::
     };
     let mut builder = adw::ActionRow::builder()
         .title(title.as_str())
+        .use_markup(false)
         .activatable(peer.owner_pubkey_hex.is_some());
     if let Some(subtitle) = subtitle {
         builder = builder.subtitle(subtitle);
@@ -298,11 +314,15 @@ fn peer_row(peer: &DesktopNearbyPeerSnapshot, manager: &Rc<AppManager>) -> adw::
     if let Some(owner) = peer.owner_pubkey_hex.clone() {
         let manager = manager.clone();
         let peer = peer.clone();
+        let dialog = dialog.cloned();
         row.connect_activated(move |row| {
             if is_known_direct_chat(&manager, owner.as_str()) {
                 manager.dispatch(AppAction::OpenChat {
                     chat_id: owner.clone(),
                 });
+                if let Some(dialog) = dialog.as_ref().and_then(|d| d.upgrade()) {
+                    dialog.close();
+                }
                 return;
             }
 

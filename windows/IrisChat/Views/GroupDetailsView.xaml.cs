@@ -28,7 +28,11 @@ public partial class GroupDetailsView : UserControl
         Unloaded += (_, _) => App.CurrentManager.PropertyChanged -= OnChanged;
     }
 
-    private void OnChanged(object? sender, PropertyChangedEventArgs e) => Refresh();
+    private void OnChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(AppManager.State))
+            Refresh();
+    }
 
     private void Refresh()
     {
@@ -95,7 +99,7 @@ public partial class GroupDetailsView : UserControl
             var panel = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
             panel.Children.Add(new TextBlock { Text = invite.title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
             var uses = invite.maxUses is uint limit ? $"{invite.useCount} of {limit} joined" : $"{invite.useCount} joined";
-            if (invite.expiresAt is ulong expiry) uses += " · Expires " + DateTimeOffset.FromUnixTimeSeconds((long)expiry).LocalDateTime.ToShortDateString();
+            if (invite.expiresAt is ulong expiry) uses += " · Expires " + SafeUnixTime.FromUnixTimeSeconds(expiry).LocalDateTime.ToShortDateString();
             panel.Children.Add(new TextBlock { Text = uses, Margin = new Thickness(0, 4, 0, 8), TextWrapping = TextWrapping.Wrap });
             var qr = new IrisChat.Chrome.QrCodeView { Text = invite.url, Visibility = Visibility.Collapsed };
             panel.Children.Add(qr);

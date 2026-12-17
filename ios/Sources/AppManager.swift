@@ -87,6 +87,18 @@ struct PendingShare: Codable, Identifiable, Equatable, Sendable {
             isForward: isForward
         )
     }
+
+    func withAutoSendDisabled() -> PendingShare {
+        PendingShare(
+            id: id,
+            text: text,
+            attachments: attachments,
+            suggestedChatId: suggestedChatId,
+            suggestedChatIds: suggestedChatIds,
+            autoSend: false,
+            isForward: isForward
+        )
+    }
 }
 
 struct ClientDebugLogEntry: Sendable {
@@ -968,6 +980,7 @@ final class AppManager: ObservableObject {
             }
             profiles.apply(state)
             recordInteractionState()
+            notifyStateChangeWaiters()
         }
     }
     private var cachedSharingChats: [ChatThreadSnapshot]?
@@ -1090,6 +1103,13 @@ final class AppManager: ObservableObject {
     private var consumedPendingShareIDs = Set<String>()
     @Published private var pendingShareSendTask: Task<Void, Never>?
     var isSendingPendingShare: Bool { pendingShareSendTask != nil }
+    var multiRecipientUploadStartTimeout: TimeInterval = 5
+    var multiRecipientUploadFinishTimeout: TimeInterval = 180
+    private let outgoingAttachmentTracker = IrisOutgoingAttachmentTracker()
+    private var pendingUploadCleanupPaths: [String] = []
+    private var pendingDirectFileCleanupPaths: [String] = []
+    private var multiRecipientProtectedPaths = Set<String>()
+    private var stateChangeWaiters: [UUID: () -> Void] = [:]
     private var clientDebugLog: [ClientDebugLogEntry] = []
     private var lastRevApplied: UInt64
     private var reconciliationGeneration: UInt64 = 0
@@ -1261,6 +1281,16 @@ final class AppManager: ObservableObject {
         }
         self.state = initialState
         resolvedRust.listenForUpdates(reconciler: reconciler)
+        if !initialState.busy.uploadingAttachment && !initialState.busy.sendingMessage {
+            let startupStaging = IrisAttachmentStaging(
+                dataDir: resolvedDataDir,
+                fileManager: fileManager,
+                tracker: outgoingAttachmentTracker
+            )
+            Task.detached(priority: .utility) {
+                startupStaging.sweepOrphanedFiles()
+            }
+        }
         profiles.bind(resolvedRust)
         profiles.apply(initialState)
         let initialDeviceRevoked = initialState.account?.authorizationState == .revoked
@@ -1912,7 +1942,11 @@ final class AppManager: ObservableObject {
             finishSendingPendingShare(share, to: targets, stagedAttachments: [])
             return
         }
-        let staging = IrisAttachmentStaging(dataDir: dataDir, fileManager: fileManager)
+        let staging = IrisAttachmentStaging(
+            dataDir: dataDir,
+            fileManager: fileManager,
+            tracker: outgoingAttachmentTracker
+        )
         let generation = reconciliationGeneration
         pendingShareSendTask = Task { [weak self] in
             do {
@@ -1922,13 +1956,26 @@ final class AppManager: ObservableObject {
                     await Task.detached(priority: .utility) { staging.discard(attachments) }.value
                     return
                 }
-                self.pendingShareSendTask = nil
 #if os(iOS)
                 if share.shouldAutoSend && !self.canProcessPendingShareNow {
+                    self.pendingShareSendTask = nil
                     await Task.detached(priority: .utility) { staging.discard(attachments) }.value
                     return
                 }
 #endif
+                if targets.count >= 2 && !attachments.isEmpty {
+                    await self.finishSendingMultiRecipientAttachments(
+                        share,
+                        to: targets,
+                        stagedAttachments: attachments,
+                        generation: generation
+                    )
+                    if !Task.isCancelled && self.reconciliationGeneration == generation {
+                        self.pendingShareSendTask = nil
+                    }
+                    return
+                }
+                self.pendingShareSendTask = nil
                 self.finishSendingPendingShare(share, to: targets, stagedAttachments: attachments)
             } catch {
                 guard let self, !Task.isCancelled, self.reconciliationGeneration == generation,
@@ -1942,15 +1989,245 @@ final class AppManager: ObservableObject {
                 }
 #endif
                 if share.shouldAutoSend {
-                    self.removePendingShareFiles(for: share)
-                    self.pendingShare = nil
+                    self.pendingShare = share.withAutoSendDisabled()
                 }
             }
         }
     }
 
+    private enum AttachmentUploadCycleResult {
+        case succeeded
+        case failed(String?)
+        case cancelled
+    }
+
+    @MainActor
+    private final class StateChangeWaiterBox {
+        var resumed = false
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private func notifyStateChangeWaiters() {
+        guard !stateChangeWaiters.isEmpty else { return }
+        let waiters = Array(stateChangeWaiters.values)
+        stateChangeWaiters.removeAll()
+        for waiter in waiters {
+            waiter()
+        }
+    }
+
+    private func waitForStateChange(until deadline: Date) async -> Bool {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0, !Task.isCancelled else { return false }
+        let waiterID = UUID()
+        let box = StateChangeWaiterBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let finish: @MainActor (Bool) -> Void = { [weak self] changed in
+                    guard !box.resumed else { return }
+                    box.resumed = true
+                    self?.stateChangeWaiters.removeValue(forKey: waiterID)
+                    box.timeoutTask?.cancel()
+                    box.timeoutTask = nil
+                    continuation.resume(returning: changed)
+                }
+                self.stateChangeWaiters[waiterID] = {
+                    finish(true)
+                }
+                box.timeoutTask = Task { @MainActor in
+                    let clamped = min(max(remaining, 0), 3600)
+                    try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    finish(false)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.stateChangeWaiters.removeValue(forKey: waiterID)?()
+            }
+        }
+    }
+
+    private func waitForAttachmentUploadCycle(
+        sinceRev: UInt64,
+        previousToast: String?,
+        shareID: String,
+        generation: UInt64
+    ) async -> AttachmentUploadCycleResult {
+        func isStillValid() -> Bool {
+            !Task.isCancelled
+                && !localResetInFlight
+                && reconciliationGeneration == generation
+                && pendingShare?.id == shareID
+        }
+
+        let startDeadline = Date().addingTimeInterval(multiRecipientUploadStartTimeout)
+        while !state.busy.uploadingAttachment {
+            guard isStillValid() else { return .cancelled }
+            if state.rev > sinceRev,
+               let toast = state.toast,
+               !toast.isEmpty,
+               toast != previousToast || state.rev > sinceRev {
+                return .failed(toast)
+            }
+            if Date() >= startDeadline {
+                return .failed("Couldn’t send right now.")
+            }
+            _ = await waitForStateChange(until: startDeadline)
+        }
+
+        let finishDeadline = Date().addingTimeInterval(multiRecipientUploadFinishTimeout)
+        while state.busy.uploadingAttachment {
+            guard isStillValid() else { return .cancelled }
+            if Date() >= finishDeadline {
+                return .failed("Couldn’t finish sending right now.")
+            }
+            _ = await waitForStateChange(until: finishDeadline)
+        }
+
+        guard isStillValid() else { return .cancelled }
+        if let toast = state.toast, !toast.isEmpty {
+            return .failed(toast)
+        }
+        return .succeeded
+    }
+
+    private func finishSendingMultiRecipientAttachments(
+        _ share: PendingShare,
+        to targets: [String],
+        stagedAttachments: [StagedAttachment],
+        generation: UInt64
+    ) async {
+        let stagedPaths = stagedAttachments.map(\.path)
+        for path in stagedPaths {
+            multiRecipientProtectedPaths.insert(path)
+        }
+        defer {
+            for path in stagedPaths {
+                multiRecipientProtectedPaths.remove(path)
+            }
+            if state.busy.uploadingAttachment {
+                enqueuePendingUploadCleanupPaths(stagedPaths)
+            } else {
+                let staging = IrisAttachmentStaging(
+                    dataDir: dataDir,
+                    fileManager: fileManager,
+                    tracker: outgoingAttachmentTracker
+                )
+                Task.detached(priority: .utility) {
+                    staging.discard(paths: stagedPaths)
+                }
+            }
+        }
+
+        let outgoing = stagedAttachments.map {
+            OutgoingAttachment(filePath: $0.path, filename: $0.filename)
+        }
+        var allSucceeded = true
+        var lastFailureMessage: String?
+
+        for chatId in targets {
+            guard !Task.isCancelled,
+                  !localResetInFlight,
+                  reconciliationGeneration == generation,
+                  pendingShare?.id == share.id else {
+                return
+            }
+            if state.busy.uploadingAttachment {
+                let priorDeadline = Date().addingTimeInterval(multiRecipientUploadFinishTimeout)
+                while state.busy.uploadingAttachment {
+                    guard !Task.isCancelled,
+                          !localResetInFlight,
+                          reconciliationGeneration == generation,
+                          pendingShare?.id == share.id else {
+                        return
+                    }
+                    if Date() >= priorDeadline {
+                        allSucceeded = false
+                        lastFailureMessage = lastFailureMessage ?? "Couldn’t send right now."
+                        break
+                    }
+                    _ = await waitForStateChange(until: priorDeadline)
+                }
+                if state.busy.uploadingAttachment {
+                    break
+                }
+            }
+            if shouldBlockOutgoingChat(chatId: chatId) {
+                allSucceeded = false
+                lastFailureMessage = lastFailureMessage ?? "User is blocked"
+                continue
+            }
+            let revBefore = state.rev
+            let toastBefore = state.toast
+            guard dispatchToRust(
+                .sendAttachments(
+                    chatId: chatId,
+                    attachments: outgoing,
+                    caption: share.text
+                )
+            ) else {
+                allSucceeded = false
+                lastFailureMessage = lastFailureMessage ?? "Couldn’t send right now."
+                continue
+            }
+            switch await waitForAttachmentUploadCycle(
+                sinceRev: revBefore,
+                previousToast: toastBefore,
+                shareID: share.id,
+                generation: generation
+            ) {
+            case .succeeded:
+                continue
+            case .failed(let message):
+                allSucceeded = false
+                if lastFailureMessage == nil {
+                    lastFailureMessage = message
+                }
+            case .cancelled:
+                return
+            }
+            if state.busy.uploadingAttachment {
+                break
+            }
+        }
+
+        guard !Task.isCancelled,
+              !localResetInFlight,
+              reconciliationGeneration == generation,
+              pendingShare?.id == share.id else {
+            return
+        }
+        dispatch(.openChat(chatId: targets[0]))
+        guard allSucceeded else {
+            let errorMessage = lastFailureMessage ?? "Couldn’t send right now."
+            showToast(errorMessage)
+#if os(iOS)
+            if !share.isForwarding {
+                let inbox = pendingShares
+                Task { await inbox.writeResult(id: share.id, ok: false, error: errorMessage) }
+            }
+#endif
+            if share.shouldAutoSend {
+                pendingShare = share.withAutoSendDisabled()
+            }
+            return
+        }
+#if os(iOS)
+        if !share.isForwarding {
+            let inbox = pendingShares
+            Task { await inbox.writeResult(id: share.id, ok: true, error: nil) }
+        }
+        shareSuggestionDonor.donateSelectedChats(resolvedShareSuggestionChats(
+            sharingChats.filter { targets.contains($0.chatId) }, ownChatId: state.account?.publicKeyHex
+        ) { profiles[$0] })
+#endif
+        removePendingShareFiles(for: share)
+        pendingShare = nil
+    }
+
     private func finishSendingPendingShare(_ share: PendingShare, to targets: [String], stagedAttachments: [StagedAttachment]) {
         var dispatchedAll = true
+        var dispatchedAnyAttachment = false
         for chatId in targets {
             if shouldBlockOutgoingChat(chatId: chatId) {
                 dispatchedAll = false
@@ -1959,7 +2236,7 @@ final class AppManager: ObservableObject {
             if stagedAttachments.isEmpty {
                 dispatchedAll = dispatchToRust(.sendMessage(chatId: chatId, text: share.text)) && dispatchedAll
             } else {
-                dispatchedAll = dispatchToRust(
+                let dispatched = dispatchToRust(
                     .sendAttachments(
                         chatId: chatId,
                         attachments: stagedAttachments.map {
@@ -1967,7 +2244,19 @@ final class AppManager: ObservableObject {
                         },
                         caption: share.text
                     )
-                ) && dispatchedAll
+                )
+                dispatchedAnyAttachment = dispatchedAnyAttachment || dispatched
+                dispatchedAll = dispatched && dispatchedAll
+            }
+        }
+        if !dispatchedAnyAttachment && !stagedAttachments.isEmpty {
+            let staging = IrisAttachmentStaging(
+                dataDir: dataDir,
+                fileManager: fileManager,
+                tracker: outgoingAttachmentTracker
+            )
+            Task.detached(priority: .utility) {
+                staging.discard(stagedAttachments)
             }
         }
         dispatch(.openChat(chatId: targets[0]))
@@ -1979,8 +2268,7 @@ final class AppManager: ObservableObject {
             }
 #endif
             if share.shouldAutoSend {
-                removePendingShareFiles(for: share)
-                pendingShare = nil
+                pendingShare = share.withAutoSendDisabled()
             }
             return
         }
@@ -2242,16 +2530,25 @@ final class AppManager: ObservableObject {
         notificationTapSequence &+= 1
         let sequence = notificationTapSequence
         let generation = reconciliationGeneration
+        let directChatID = chatID(fromPushPayloadJson: payloadJson)
         // Let the live core ingest immediately, including while restoring. The
         // preview reader can then find its result without blocking navigation.
         dispatchToRust(.ingestMobilePushPayload(payloadJson: payloadJson), showsToastOnFailure: false)
+        if userInfo[foregroundDecryptedPushMarkerKey] as? Bool == true,
+           let directChatID, !directChatID.isEmpty {
+            handleNotificationTap(chatID: directChatID, accountID: accountID)
+            return
+        }
         Task { [weak self] in
             guard let self, generation == self.reconciliationGeneration,
+                  sequence == self.notificationTapSequence else { return }
+            let resolution = await self.resolvePushNotification(payloadJson: payloadJson)
+            guard !self.localResetInFlight,
+                  generation == self.reconciliationGeneration,
                   sequence == self.notificationTapSequence,
-                  let resolution = await self.resolvePushNotification(payloadJson: payloadJson),
-                  sequence == self.notificationTapSequence,
-                  let chatID = chatID(fromPushPayloadJson: resolution.payloadJson),
-                  !chatID.isEmpty else { return }
+                  accountID == nil || accountID == self.currentNotificationAccountID else { return }
+            let resolvedChatID = resolution.flatMap { chatID(fromPushPayloadJson: $0.payloadJson) }
+            guard let chatID = resolvedChatID ?? directChatID, !chatID.isEmpty else { return }
             self.handleNotificationTap(chatID: chatID, accountID: accountID)
         }
     }
@@ -2966,12 +3263,26 @@ final class AppManager: ObservableObject {
         let generation = reconciliationGeneration
         try Task.checkCancellation()
         let sourceURLs = await loadSourceURLs()
+        let files = fileManager
+        var handedOffToStaging = false
+        defer {
+            if !handedOffToStaging {
+                let urlsToClean = sourceURLs
+                Task.detached(priority: .utility) {
+                    irisRemoveTemporaryPickURLs(urlsToClean, fileManager: files)
+                }
+            }
+        }
         try Task.checkCancellation()
         guard generation == reconciliationGeneration else { throw CancellationError() }
+        handedOffToStaging = true
         let staged: [StagedAttachment]
         do {
-            staged = try await IrisAttachmentStaging(dataDir: dataDir, fileManager: fileManager)
-                .stageAsync(sourceURLs, convertUnsupportedPhotos: convertUnsupportedPhotos)
+            staged = try await IrisAttachmentStaging(
+                dataDir: dataDir,
+                fileManager: fileManager,
+                tracker: outgoingAttachmentTracker
+            ).stageAsync(sourceURLs, convertUnsupportedPhotos: convertUnsupportedPhotos)
         } catch {
             try Task.checkCancellation()
             guard generation == reconciliationGeneration else { throw CancellationError() }
@@ -2985,7 +3296,11 @@ final class AppManager: ObservableObject {
     }
 
     func discardOutgoingAttachments(_ attachments: [StagedAttachment]) async {
-        let staging = IrisAttachmentStaging(dataDir: dataDir, fileManager: fileManager)
+        let staging = IrisAttachmentStaging(
+            dataDir: dataDir,
+            fileManager: fileManager,
+            tracker: outgoingAttachmentTracker
+        )
         await Task.detached(priority: .utility) { staging.discard(attachments) }.value
     }
 
@@ -3112,6 +3427,11 @@ final class AppManager: ObservableObject {
         // Invalidate old snapshots and in-flight attachment work before yielding
         // to bridge/core shutdown, not after the replacement has been created.
         reconciliationGeneration &+= 1
+        notifyStateChangeWaiters()
+        pendingUploadCleanupPaths.removeAll()
+        pendingDirectFileCleanupPaths.removeAll()
+        multiRecipientProtectedPaths.removeAll()
+        outgoingAttachmentTracker.removeAll()
         callMediaDispatch.invalidate()
         let generation = reconciliationGeneration
         let previousRust = rust
@@ -3310,6 +3630,12 @@ final class AppManager: ObservableObject {
         lastRevApplied = nextState.rev
         syncDebugLogging(reconciledState.preferences.debugLoggingEnabled)
         state = reconciledState
+        if oldState.busy.uploadingAttachment && !reconciledState.busy.uploadingAttachment {
+            cleanupCompletedOutgoingAttachments(from: &pendingUploadCleanupPaths)
+        }
+        if oldState.busy.sendingMessage && !reconciledState.busy.sendingMessage {
+            cleanupCompletedOutgoingAttachments(from: &pendingDirectFileCleanupPaths)
+        }
         if nextState.currentChat?.chatId == reconciledState.currentChat?.chatId {
             recordInteractionState(historyLoaded: true)
         }
@@ -3806,6 +4132,10 @@ final class AppManager: ObservableObject {
             }
             nextState.groupDetails = nil
         case .groupDetails(let groupId):
+            let groupChatId = "group:\(groupId)"
+            if nextState.currentChat?.chatId != groupChatId {
+                nextState.currentChat = cachedChatSnapshot(chatId: groupChatId)
+            }
             if nextState.groupDetails?.groupId != groupId {
                 nextState.groupDetails = nil
             }
@@ -3895,10 +4225,65 @@ final class AppManager: ObservableObject {
         }
         do {
             try rust.dispatch(action: action)
+            trackDispatchedOutgoingAttachments(for: action)
             return true
         } catch {
             handleDispatchFailure(action: action, error: error, showsToast: showsToastOnFailure)
             return false
+        }
+    }
+
+    private func isOutgoingAttachmentPath(_ path: String) -> Bool {
+        let outgoingRoot = dataDir
+            .appendingPathComponent("attachments", isDirectory: true)
+            .appendingPathComponent("outgoing", isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        let candidate = URL(fileURLWithPath: path)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        return candidate.hasPrefix(outgoingRoot + "/")
+    }
+
+    private func enqueuePendingUploadCleanupPaths(_ paths: [String]) {
+        for path in paths where isOutgoingAttachmentPath(path) && !multiRecipientProtectedPaths.contains(path) {
+            if !pendingUploadCleanupPaths.contains(path) {
+                pendingUploadCleanupPaths.append(path)
+            }
+        }
+    }
+
+    private func trackDispatchedOutgoingAttachments(for action: AppAction) {
+        switch action {
+        case .sendAttachments(_, let attachments, _):
+            enqueuePendingUploadCleanupPaths(attachments.map(\.filePath))
+        case .sendAttachment(_, let filePath, _, _),
+             .uploadProfilePicture(let filePath),
+             .updateGroupPicture(_, let filePath, _),
+             .createGroupWithPicture(_, _, let filePath, _):
+            enqueuePendingUploadCleanupPaths([filePath])
+        case .sendDirectFiles(_, let attachments, _):
+            for path in attachments.map(\.filePath) where isOutgoingAttachmentPath(path) {
+                if !pendingDirectFileCleanupPaths.contains(path) {
+                    pendingDirectFileCleanupPaths.append(path)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func cleanupCompletedOutgoingAttachments(from queue: inout [String]) {
+        guard !queue.isEmpty else { return }
+        let remaining = queue.filter { multiRecipientProtectedPaths.contains($0) }
+        let removable = queue.filter { !multiRecipientProtectedPaths.contains($0) }
+        queue = remaining
+        guard !removable.isEmpty else { return }
+        let staging = IrisAttachmentStaging(
+            dataDir: dataDir,
+            fileManager: fileManager,
+            tracker: outgoingAttachmentTracker
+        )
+        Task.detached(priority: .utility) {
+            staging.discard(paths: removable)
         }
     }
 

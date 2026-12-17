@@ -33,7 +33,7 @@ internal sealed class MessageTimeline
         _editMessage = editMessage;
         scroll.ScrollChanged += (_, e) =>
         {
-            if (_updating) return;
+            if (_updating || !scroll.IsLoaded) return;
             if (e.ExtentHeightChange != 0) { SchedulePlacement(); return; }
             if (e.VerticalChange == 0) return;
             _following = scroll.VerticalOffset >= scroll.ScrollableHeight - 24;
@@ -77,7 +77,10 @@ internal sealed class MessageTimeline
 
     public void FollowLatest() { _following = true; _scroll.ScrollToBottom(); }
 
-    public void Update(CurrentChatSnapshot chat, Func<string, string> authorLabel)
+    public void Update(CurrentChatSnapshot chat, Func<string, string> authorLabel) =>
+        Update(chat, (ChatMessageSnapshot message) => authorLabel(message.author));
+
+    public void Update(CurrentChatSnapshot chat, Func<ChatMessageSnapshot, string> authorLabel)
     {
         if (!_updating) CaptureAnchor();
         var desired = new List<MessageBubble>();
@@ -90,7 +93,7 @@ internal sealed class MessageTimeline
             if (!ids.Add(message.id)) continue;
             var grouping = MessageGrouping.For(previous, message, chat.messages.ElementAtOrDefault(index + 1), chat.kind);
             var author = chat.kind == ChatKind.Group && !message.isOutgoing && grouping.Start;
-            var label = authorLabel(message.author);
+            var label = authorLabel(message);
             if (!_rows.TryGetValue(message.id, out var row))
             {
                 row = new Row(new MessageBubble { Uid = message.id }, message, author, label, grouping);
@@ -125,9 +128,10 @@ internal sealed class MessageTimeline
     {
         _heldOffset = _scroll.VerticalOffset;
         _anchor = null;
-        if (_following) return;
+        if (_following || !_scroll.IsLoaded) return;
         foreach (var row in _list.Items.OfType<MessageBubble>())
         {
+            if (!_scroll.IsAncestorOf(row)) continue;
             var y = row.TranslatePoint(new Point(), _scroll).Y;
             if (y + row.ActualHeight > 0) { _anchor = (row.Uid, y); break; }
         }
@@ -139,10 +143,19 @@ internal sealed class MessageTimeline
         var generation = ++_generation;
         _scroll.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
         {
-            if (generation != _generation) return;
+            if (generation != _generation || !_scroll.IsLoaded)
+            {
+                if (generation == _generation) _updating = false;
+                return;
+            }
             _scroll.UpdateLayout();
+            if (!_scroll.IsLoaded)
+            {
+                _updating = false;
+                return;
+            }
             if (_following) _scroll.ScrollToBottom();
-            else if (_anchor is {} anchor && _rows.TryGetValue(anchor.Id, out var row))
+            else if (_anchor is {} anchor && _rows.TryGetValue(anchor.Id, out var row) && _scroll.IsAncestorOf(row.View))
                 _scroll.ScrollToVerticalOffset(_scroll.VerticalOffset + row.View.TranslatePoint(new Point(), _scroll).Y - anchor.Y);
             else _scroll.ScrollToVerticalOffset(_heldOffset);
             _scroll.UpdateLayout();

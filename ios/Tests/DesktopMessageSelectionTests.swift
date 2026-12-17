@@ -252,6 +252,49 @@ final class DesktopMessageSelectionTests: XCTestCase {
         XCTAssertEqual(selection.selectedText, "")
     }
 
+    func testMouseDownExitsPromptlyWhenMouseUpIsLost() {
+        let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 420, height: 300),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for (i, view) in views.enumerated() {
+            view.frame = NSRect(x: 20, y: 220 - i * 90, width: 240, height: 60)
+            window.contentView?.addSubview(view)
+        }
+        let down = NSPoint(x: 25, y: 270)
+        let drag = NSPoint(x: 50, y: 0)
+        func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 1,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                               clickCount: 1, pressure: 1)!
+        }
+
+        XCTAssertFalse(IrisMessageTextView.shouldContinueDragTracking(
+            window: window, currentWindow: window, pressedMouseButtons: 0, appIsActive: true, windowIsVisible: true
+        ))
+        XCTAssertFalse(IrisMessageTextView.shouldContinueDragTracking(
+            window: window, currentWindow: window, pressedMouseButtons: 1, appIsActive: false, windowIsVisible: true
+        ))
+        XCTAssertFalse(IrisMessageTextView.shouldContinueDragTracking(
+            window: window, currentWindow: window, pressedMouseButtons: 1, appIsActive: true, windowIsVisible: false
+        ))
+        XCTAssertTrue(IrisMessageTextView.shouldContinueDragTracking(
+            window: window, currentWindow: window, pressedMouseButtons: 1, appIsActive: true, windowIsVisible: true
+        ))
+
+        // Lost mouse-up during initial peek must return promptly.
+        let peekStart = Date()
+        views[0].mouseDown(with: event(.leftMouseDown, down))
+        XCTAssertLessThan(Date().timeIntervalSince(peekStart), 1.0)
+
+        // Lost mouse-up after drag starts must also break out of the tracking loop.
+        NSApp.postEvent(event(.leftMouseDragged, drag), atStart: true)
+        let dragStart = Date()
+        views[0].mouseDown(with: event(.leftMouseDown, down))
+        XCTAssertLessThan(Date().timeIntervalSince(dragStart), 1.0)
+        XCTAssertFalse(selection.selectedText.isEmpty)
+    }
+
     func testHostedBubblesShareSelectionAndRenderHighlights() throws {
         let fixture = VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(zip(["a", "b", "c"], ["A little selection starts here", "Across another message 🙂", "And ends here."])), id: \.0) { id, text in

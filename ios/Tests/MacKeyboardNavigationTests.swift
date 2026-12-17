@@ -188,6 +188,66 @@ final class MacKeyboardNavigationTests: XCTestCase {
         XCTAssertEqual(state.openCount, 1)
     }
 
+#if !IRIS_KEYBOARD_HARNESS
+    func testMacKeyDownHandlesEscapeLeftAndRightWithoutStealingFirstResponder() {
+        prepareApplication()
+        var events: [String] = []
+        let content = Color.clear
+            .frame(width: 240, height: 160)
+            .irisOnMacKeyDown([
+                53: { events.append("escape") },
+                123: { events.append("left") },
+                124: { events.append("right") },
+            ])
+        let previous = NSApp.keyWindow
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 240, height: 160),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: content)
+        let responderView = NSTextView(frame: NSRect(x: 0, y: 0, width: 40, height: 20))
+        host.addSubview(responderView)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close(); previous?.makeKeyAndOrderFront(nil) }
+        pumpEvents()
+        XCTAssertTrue(window.makeFirstResponder(responderView))
+
+        press(123, "\u{F702}", modifiers: [.numericPad, .function], in: window)
+        press(124, "\u{F703}", modifiers: [.numericPad, .function], in: window)
+        press(123, "\u{F702}", modifiers: [.command, .numericPad, .function], in: window)
+        press(53, "\u{1B}", in: window)
+
+        XCTAssertEqual(events, ["left", "right", "escape"])
+        XCTAssertTrue(window.firstResponder === responderView, "Unified key monitor must not steal firstResponder")
+    }
+
+    func testOutsideClickDismissIgnoresChildPopoversAndHigherLevelWindows() {
+        prepareApplication()
+        let parentWindow = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 400, height: 300),
+                                    styleMask: [.titled], backing: .buffered, defer: false)
+        let sheetWindow = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 300, height: 220),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+        let popoverWindow = NSWindow(contentRect: NSRect(x: 140, y: 140, width: 180, height: 120),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
+        let menuWindow = NSWindow(contentRect: NSRect(x: 150, y: 150, width: 160, height: 100),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+        menuWindow.level = .popUpMenu
+        for w in [parentWindow, sheetWindow, popoverWindow, menuWindow] {
+            w.isReleasedWhenClosed = false
+        }
+        sheetWindow.addChildWindow(popoverWindow, ordered: .above)
+        defer {
+            sheetWindow.removeChildWindow(popoverWindow)
+            for w in [menuWindow, popoverWindow, sheetWindow, parentWindow] { w.close() }
+        }
+
+        XCTAssertFalse(irisOutsideClickShouldIgnoreEventWindow(parentWindow, sheetWindow: sheetWindow))
+        XCTAssertTrue(irisOutsideClickShouldIgnoreEventWindow(popoverWindow, sheetWindow: sheetWindow))
+        XCTAssertTrue(irisOutsideClickShouldIgnoreEventWindow(menuWindow, sheetWindow: sheetWindow))
+        XCTAssertTrue(irisOutsideClickShouldIgnoreEventWindow(nil, sheetWindow: sheetWindow))
+    }
+#endif
+
     private func capture(_ window: NSWindow, suffix: String = "") throws {
         if let path = ProcessInfo.processInfo.environment["IRIS_KEYBOARD_SCREENSHOT"],
            let view = window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {

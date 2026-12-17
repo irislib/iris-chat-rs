@@ -18,6 +18,10 @@ const K_DNS_SERVICE_FLAGS_SHARE_CONNECTION: u32 = 0x4000;
 const K_DNS_SERVICE_PROTOCOL_IPV4: u32 = 0x01;
 const K_DNS_SERVICE_PROTOCOL_IPV6: u32 = 0x02;
 const MAX_ACTIVE_RESOLVES: usize = 64;
+const MAX_ACTIVE_ADDR_LOOKUPS: usize = 64;
+const MAX_TRACKED_INSTANCES: usize = 128;
+const MAX_TRACKED_PEERS: usize = 64;
+const MAX_ADDRS_PER_INSTANCE: usize = 16;
 
 type DNSServiceRef = *mut c_void;
 type DNSServiceFlags = u32;
@@ -231,6 +235,7 @@ struct ActiveResolve {
 struct ActiveAddrLookup {
     sd_ref: DNSServiceRef,
     context: *mut AddrCtx,
+    seq: u64,
 }
 
 struct ResolveCtx {
@@ -248,6 +253,206 @@ struct AddrCtx {
 struct ResolvedInstance {
     npub: String,
     addresses: BTreeSet<SocketAddr>,
+    seq: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PeerEffects {
+    report: Vec<(String, Vec<String>)>,
+    remove: Vec<String>,
+    evicted_keys: Vec<InstanceKey>,
+}
+
+#[derive(Default)]
+struct PeerRegistry {
+    next_seq: u64,
+    instances: BTreeMap<InstanceKey, ResolvedInstance>,
+    peer_instances: BTreeMap<String, BTreeSet<InstanceKey>>,
+}
+
+impl PeerRegistry {
+    fn clear(&mut self) -> Vec<String> {
+        let previous: Vec<String> = self.peer_instances.keys().cloned().collect();
+        self.instances.clear();
+        self.peer_instances.clear();
+        previous
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn collect_addresses(&self, npub: &str) -> Vec<String> {
+        let Some(keys) = self.peer_instances.get(npub) else {
+            return Vec::new();
+        };
+        let mut addresses = Vec::new();
+        for key in keys {
+            if let Some(instance) = self.instances.get(key) {
+                for addr in &instance.addresses {
+                    addresses.push(addr.to_string());
+                }
+            }
+        }
+        addresses
+    }
+
+    fn oldest_instance_key(&self) -> Option<InstanceKey> {
+        self.instances
+            .iter()
+            .min_by_key(|(_, inst)| inst.seq)
+            .map(|(k, _)| k.clone())
+    }
+
+    fn oldest_peer_npub(&self, exclude: Option<&str>) -> Option<String> {
+        self.peer_instances
+            .iter()
+            .filter(|(npub, _)| exclude != Some(npub.as_str()))
+            .min_by_key(|(_, keys)| {
+                keys.iter()
+                    .filter_map(|k| self.instances.get(k).map(|i| i.seq))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .map(|(npub, _)| npub.clone())
+    }
+
+    fn detach_key_from_peer(&mut self, npub: &str, key: &InstanceKey, effects: &mut PeerEffects) {
+        let mut still_present = false;
+        if let Some(keys) = self.peer_instances.get_mut(npub) {
+            keys.remove(key);
+            still_present = !keys.is_empty();
+        }
+        if still_present {
+            let addresses = self.collect_addresses(npub);
+            if addresses.is_empty() {
+                effects.remove.push(npub.to_string());
+            } else {
+                effects.report.push((npub.to_string(), addresses));
+            }
+        } else {
+            self.peer_instances.remove(npub);
+            effects.remove.push(npub.to_string());
+        }
+    }
+
+    fn remove_instance_into(&mut self, key: &InstanceKey, effects: &mut PeerEffects) {
+        if let Some(instance) = self.instances.remove(key) {
+            self.detach_key_from_peer(&instance.npub, key, effects);
+        }
+    }
+
+    fn evict_peer_into(&mut self, npub: &str, effects: &mut PeerEffects) {
+        if let Some(keys) = self.peer_instances.remove(npub) {
+            for key in keys {
+                self.instances.remove(&key);
+                effects.evicted_keys.push(key);
+            }
+            effects.remove.push(npub.to_string());
+        }
+    }
+
+    fn upsert_resolved(&mut self, key: InstanceKey, npub: String) -> PeerEffects {
+        let seq = self.bump_seq();
+        let mut effects = PeerEffects::default();
+        let existing_old_npub = if let Some(existing) = self.instances.get_mut(&key) {
+            let old = if existing.npub != npub {
+                Some(std::mem::replace(&mut existing.npub, npub.clone()))
+            } else {
+                None
+            };
+            existing.addresses.clear();
+            existing.seq = seq;
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(old_npub_opt) = existing_old_npub {
+            if let Some(old_npub) = old_npub_opt {
+                self.detach_key_from_peer(&old_npub, &key, &mut effects);
+                if !self.peer_instances.contains_key(&npub) {
+                    while self.peer_instances.len() >= MAX_TRACKED_PEERS {
+                        let Some(oldest) = self.oldest_peer_npub(Some(&npub)) else {
+                            break;
+                        };
+                        self.evict_peer_into(&oldest, &mut effects);
+                    }
+                }
+            }
+            self.peer_instances.entry(npub).or_default().insert(key);
+            return effects;
+        }
+        while self.instances.len() >= MAX_TRACKED_INSTANCES {
+            let Some(oldest) = self.oldest_instance_key() else {
+                break;
+            };
+            self.remove_instance_into(&oldest, &mut effects);
+            effects.evicted_keys.push(oldest);
+        }
+        if !self.peer_instances.contains_key(&npub) {
+            while self.peer_instances.len() >= MAX_TRACKED_PEERS {
+                let Some(oldest) = self.oldest_peer_npub(Some(&npub)) else {
+                    break;
+                };
+                self.evict_peer_into(&oldest, &mut effects);
+            }
+        }
+        self.instances.insert(
+            key.clone(),
+            ResolvedInstance {
+                npub: npub.clone(),
+                addresses: BTreeSet::new(),
+                seq,
+            },
+        );
+        self.peer_instances.entry(npub).or_default().insert(key);
+        effects
+    }
+
+    fn update_address(
+        &mut self,
+        key: &InstanceKey,
+        expected_npub: &str,
+        sock_addr: SocketAddr,
+        add: bool,
+    ) -> PeerEffects {
+        let mut effects = PeerEffects::default();
+        let next_seq = self.bump_seq();
+        let changed = {
+            let Some(instance) = self.instances.get_mut(key) else {
+                return effects;
+            };
+            if instance.npub != expected_npub {
+                return effects;
+            }
+            if add {
+                instance.seq = next_seq;
+                if instance.addresses.len() >= MAX_ADDRS_PER_INSTANCE
+                    && !instance.addresses.contains(&sock_addr)
+                {
+                    false
+                } else {
+                    instance.addresses.insert(sock_addr)
+                }
+            } else {
+                instance.addresses.remove(&sock_addr)
+            }
+        };
+        if changed {
+            let addresses = self.collect_addresses(expected_npub);
+            if !addresses.is_empty() {
+                effects.report.push((expected_npub.to_string(), addresses));
+            }
+        }
+        effects
+    }
+
+    fn remove_instance(&mut self, key: &InstanceKey) -> PeerEffects {
+        let mut effects = PeerEffects::default();
+        self.remove_instance_into(key, &mut effects);
+        effects
+    }
 }
 
 struct WorkerState {
@@ -256,13 +461,42 @@ struct WorkerState {
     register_ref: DNSServiceRef,
     browse_ref: DNSServiceRef,
     current_advert: Option<NearbyLanAdvertisement>,
+    next_lookup_seq: u64,
     resolves: BTreeMap<InstanceKey, ActiveResolve>,
     addr_lookups: BTreeMap<InstanceKey, ActiveAddrLookup>,
-    instances: BTreeMap<InstanceKey, ResolvedInstance>,
-    peer_instances: BTreeMap<String, BTreeSet<InstanceKey>>,
+    registry: PeerRegistry,
 }
 
 impl WorkerState {
+    fn deallocate_key_lookups(&mut self, key: &InstanceKey) {
+        if let Some(lookup) = self.addr_lookups.remove(key) {
+            // SAFETY: subordinate ref deallocated cleanly.
+            unsafe {
+                DNSServiceRefDeallocate(lookup.sd_ref);
+                drop(Box::from_raw(lookup.context));
+            }
+        }
+        if let Some(resolve) = self.resolves.remove(key) {
+            // SAFETY: subordinate ref deallocated cleanly.
+            unsafe {
+                DNSServiceRefDeallocate(resolve.sd_ref);
+                drop(Box::from_raw(resolve.context));
+            }
+        }
+    }
+
+    fn apply_effects(&mut self, effects: PeerEffects) {
+        for key in effects.evicted_keys {
+            self.deallocate_key_lookups(&key);
+        }
+        for npub in effects.remove {
+            self.app.remove_nearby_lan_peer(npub);
+        }
+        for (npub, addresses) in effects.report {
+            self.app.report_nearby_lan_peer(npub, addresses);
+        }
+    }
+
     fn clear_operations(&mut self) {
         for (_, lookup) in std::mem::take(&mut self.addr_lookups) {
             // SAFETY: subordinate ref deallocated before parent shared ref.
@@ -288,9 +522,7 @@ impl WorkerState {
             unsafe { DNSServiceRefDeallocate(self.register_ref) };
             self.register_ref = ptr::null_mut();
         }
-        let previous_npubs: Vec<String> = self.peer_instances.keys().cloned().collect();
-        self.instances.clear();
-        self.peer_instances.clear();
+        let previous_npubs = self.registry.clear();
         for npub in previous_npubs {
             self.app.remove_nearby_lan_peer(npub);
         }
@@ -363,51 +595,9 @@ impl WorkerState {
     }
 
     fn remove_instance(&mut self, key: &InstanceKey) {
-        if let Some(lookup) = self.addr_lookups.remove(key) {
-            // SAFETY: subordinate ref deallocated cleanly.
-            unsafe {
-                DNSServiceRefDeallocate(lookup.sd_ref);
-                drop(Box::from_raw(lookup.context));
-            }
-        }
-        if let Some(resolve) = self.resolves.remove(key) {
-            // SAFETY: subordinate ref deallocated cleanly.
-            unsafe {
-                DNSServiceRefDeallocate(resolve.sd_ref);
-                drop(Box::from_raw(resolve.context));
-            }
-        }
-        if let Some(instance) = self.instances.remove(key) {
-            let npub = instance.npub;
-            let mut still_present = false;
-            if let Some(keys) = self.peer_instances.get_mut(&npub) {
-                keys.remove(key);
-                still_present = !keys.is_empty();
-            }
-            if still_present {
-                self.report_peer(&npub);
-            } else {
-                self.peer_instances.remove(&npub);
-                self.app.remove_nearby_lan_peer(npub);
-            }
-        }
-    }
-
-    fn report_peer(&self, npub: &str) {
-        let Some(keys) = self.peer_instances.get(npub) else {
-            return;
-        };
-        let mut addresses = Vec::new();
-        for key in keys {
-            if let Some(instance) = self.instances.get(key) {
-                for addr in &instance.addresses {
-                    addresses.push(addr.to_string());
-                }
-            }
-        }
-        if !addresses.is_empty() {
-            self.app.report_nearby_lan_peer(npub.to_string(), addresses);
-        }
+        self.deallocate_key_lookups(key);
+        let effects = self.registry.remove_instance(key);
+        self.apply_effects(effects);
     }
 }
 
@@ -426,10 +616,10 @@ fn run_worker(app: Arc<FfiApp>, rx: flume::Receiver<Command>, wake_read_fd: c_in
         register_ref: ptr::null_mut(),
         browse_ref: ptr::null_mut(),
         current_advert: None,
+        next_lookup_seq: 0,
         resolves: BTreeMap::new(),
         addr_lookups: BTreeMap::new(),
-        instances: BTreeMap::new(),
-        peer_instances: BTreeMap::new(),
+        registry: PeerRegistry::default(),
     });
 
     let mut running = true;
@@ -607,18 +797,22 @@ unsafe extern "C" fn on_resolve(
         DNSServiceRefDeallocate(existing.sd_ref);
         drop(Box::from_raw(existing.context));
     }
-    state.instances.insert(
-        key.clone(),
-        ResolvedInstance {
-            npub: npub.clone(),
-            addresses: BTreeSet::new(),
-        },
-    );
-    state
-        .peer_instances
-        .entry(npub.clone())
-        .or_default()
-        .insert(key.clone());
+    while state.addr_lookups.len() >= MAX_ACTIVE_ADDR_LOOKUPS {
+        let Some(oldest_key) = state
+            .addr_lookups
+            .iter()
+            .min_by_key(|(_, lookup)| lookup.seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(evicted) = state.addr_lookups.remove(&oldest_key) {
+            DNSServiceRefDeallocate(evicted.sd_ref);
+            drop(Box::from_raw(evicted.context));
+        }
+    }
+    let effects = state.registry.upsert_resolved(key.clone(), npub.clone());
+    state.apply_effects(effects);
 
     let addr_ctx = Box::into_raw(Box::new(AddrCtx {
         worker: state as *mut WorkerState,
@@ -637,20 +831,25 @@ unsafe extern "C" fn on_resolve(
         addr_ctx.cast::<c_void>(),
     );
     if err == 0 {
+        state.next_lookup_seq = state.next_lookup_seq.wrapping_add(1);
+        let seq = state.next_lookup_seq;
         state.addr_lookups.insert(
             key,
             ActiveAddrLookup {
                 sd_ref: addr_ref,
                 context: addr_ctx,
+                seq,
             },
         );
     } else {
         drop(Box::from_raw(addr_ctx));
+        let effects = state.registry.remove_instance(&key);
+        state.apply_effects(effects);
     }
 }
 
 unsafe extern "C" fn on_addr_info(
-    _sd_ref: DNSServiceRef,
+    sd_ref: DNSServiceRef,
     flags: DNSServiceFlags,
     _interface_index: u32,
     error_code: DNSServiceErrorType,
@@ -659,11 +858,29 @@ unsafe extern "C" fn on_addr_info(
     _ttl: u32,
     context: *mut c_void,
 ) {
-    if error_code != 0 || address.is_null() || context.is_null() {
+    if context.is_null() {
         return;
     }
     let ctx = &*context.cast::<AddrCtx>();
     let state = &mut *ctx.worker;
+    if error_code != 0 {
+        let key = ctx.key.clone();
+        // Clean up failed lookup ref so mDNSResponder handles never leak.
+        if state
+            .addr_lookups
+            .get(&key)
+            .is_some_and(|active| active.sd_ref == sd_ref)
+        {
+            if let Some(lookup) = state.addr_lookups.remove(&key) {
+                DNSServiceRefDeallocate(lookup.sd_ref);
+                drop(Box::from_raw(lookup.context));
+            }
+        }
+        return;
+    }
+    if address.is_null() {
+        return;
+    }
     let Some(ip) = sockaddr_to_ip(address) else {
         return;
     };
@@ -671,18 +888,13 @@ unsafe extern "C" fn on_addr_info(
         return;
     }
     let sock_addr = SocketAddr::new(ip, ctx.port);
-    let Some(instance) = state.instances.get_mut(&ctx.key) else {
-        return;
-    };
-    if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 {
-        if instance.addresses.insert(sock_addr) {
-            let npub = ctx.npub.clone();
-            state.report_peer(&npub);
-        }
-    } else if instance.addresses.remove(&sock_addr) {
-        let npub = ctx.npub.clone();
-        state.report_peer(&npub);
-    }
+    let effects = state.registry.update_address(
+        &ctx.key,
+        &ctx.npub,
+        sock_addr,
+        (flags & K_DNS_SERVICE_FLAGS_ADD) != 0,
+    );
+    state.apply_effects(effects);
 }
 
 unsafe fn sockaddr_to_ip(addr: *const libc::sockaddr) -> Option<IpAddr> {
@@ -758,5 +970,45 @@ mod tests {
         assert_eq!(decoded.get("npub"), Some(&advert.npub));
         assert_eq!(decoded.get("scope"), Some(&advert.scope));
         assert_eq!(decoded.get("v").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn peer_registry_prevents_npub_cross_pollution_and_enforces_caps() {
+        let mut reg = PeerRegistry::default();
+        let key = ("fips-shared".to_string(), 4);
+        let old_addr: SocketAddr = "192.168.1.10:5000".parse().unwrap();
+        let new_addr: SocketAddr = "192.168.1.20:5001".parse().unwrap();
+
+        let _ = reg.upsert_resolved(key.clone(), "npub_old".to_string());
+        let fx = reg.update_address(&key, "npub_old", old_addr, true);
+        assert_eq!(
+            fx.report,
+            vec![("npub_old".to_string(), vec![old_addr.to_string()])]
+        );
+
+        // Reassigning the same service instance to a different npub must detach
+        // the old npub cleanly so new_npub's IP never cross-pollutes old_npub.
+        let fx = reg.upsert_resolved(key.clone(), "npub_new".to_string());
+        assert_eq!(fx.remove, vec!["npub_old".to_string()]);
+        assert!(!reg.peer_instances.contains_key("npub_old"));
+
+        // Stale address callback for old_npub is ignored.
+        let stale = reg.update_address(&key, "npub_old", new_addr, true);
+        assert!(stale.report.is_empty());
+
+        let fx = reg.update_address(&key, "npub_new", new_addr, true);
+        assert_eq!(
+            fx.report,
+            vec![("npub_new".to_string(), vec![new_addr.to_string()])]
+        );
+
+        // Flood beyond MAX_TRACKED_PEERS and MAX_TRACKED_INSTANCES stays strictly capped.
+        for i in 0..(MAX_TRACKED_INSTANCES + 40) {
+            let k = (format!("fips-flood-{i}"), 4);
+            let p = format!("npub_peer_{i}");
+            let _ = reg.upsert_resolved(k, p);
+        }
+        assert!(reg.instances.len() <= MAX_TRACKED_INSTANCES);
+        assert!(reg.peer_instances.len() <= MAX_TRACKED_PEERS);
     }
 }

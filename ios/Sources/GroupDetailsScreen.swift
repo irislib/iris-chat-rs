@@ -12,14 +12,45 @@ import UIKit
 import PhotosUI
 #endif
 
+struct GroupDetailsDraftState: Equatable {
+    var syncedGroupId: String?
+    var syncedName = ""
+    var syncedAbout = ""
+    var name = ""
+    var about = ""
+
+    mutating func sync(groupId: String, name serverName: String, about serverAbout: String?) {
+        let normalizedAbout = serverAbout ?? ""
+        if syncedGroupId != groupId {
+            syncedGroupId = groupId
+            syncedName = serverName
+            syncedAbout = normalizedAbout
+            name = serverName
+            about = normalizedAbout
+            return
+        }
+        if serverName != syncedName {
+            if name == syncedName {
+                name = serverName
+            }
+            syncedName = serverName
+        }
+        if normalizedAbout != syncedAbout {
+            if about == syncedAbout {
+                about = normalizedAbout
+            }
+            syncedAbout = normalizedAbout
+        }
+    }
+}
+
 struct GroupDetailsScreen: View {
     @Environment(\.irisPalette) private var palette
     @ScaledMetric(relativeTo: .body) private var memberRowHeight = 52.0
     @ObservedObject var manager: AppManager
     let groupId: String
 
-    @State private var groupName = ""
-    @State private var groupAbout = ""
+    @State private var draft: GroupDetailsDraftState
     @State private var memberInput = ""
     @State private var selectedAddMemberOwners = Set<String>()
     @State private var addMemberSuggestionsVisible = true
@@ -36,6 +67,16 @@ struct GroupDetailsScreen: View {
     @State private var showingGroupPicturePhotoPicker = false
     @State private var pickedGroupPicturePhotos: [PhotosPickerItem] = []
     #endif
+
+    init(manager: AppManager, groupId: String) {
+        self.manager = manager
+        self.groupId = groupId
+        var initialDraft = GroupDetailsDraftState()
+        if let details = manager.state.groupDetails, details.groupId == groupId {
+            initialDraft.sync(groupId: details.groupId, name: details.name, about: details.about)
+        }
+        _draft = State(initialValue: initialDraft)
+    }
 
     private var normalizedMemberInput: String {
         normalizePeerInput(input: memberInput)
@@ -83,36 +124,40 @@ struct GroupDetailsScreen: View {
                         }
                     }
 
-                    TextField("Name", text: Binding(
-                        get: { groupName.isEmpty ? details.name : groupName },
-                        set: { groupName = $0 }
-                    ))
-                    .textFieldStyle(.plain)
-                    .irisInputField()
-                    .accessibilityIdentifier("groupDetailsNameInput")
-
                     if details.canManage {
+                        TextField("Name", text: $draft.name)
+                            .textFieldStyle(.plain)
+                            .irisInputField()
+                            .accessibilityIdentifier("groupDetailsNameInput")
+
                         Button(manager.state.busy.updatingGroup ? "Renaming…" : "Rename") {
-                            let nextName = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            manager.dispatch(.updateGroupName(groupId: groupId, name: nextName.isEmpty ? details.name : nextName))
+                            let nextName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !nextName.isEmpty else { return }
+                            manager.dispatch(.updateGroupName(groupId: groupId, name: nextName))
                         }
                         .buttonStyle(IrisPrimaryButtonStyle())
-                        .disabled(manager.state.busy.updatingGroup)
+                        .disabled(
+                            manager.state.busy.updatingGroup
+                                || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
                         .accessibilityIdentifier("groupDetailsRenameButton")
+                    } else {
+                        Text(details.name)
+                            .font(.system(.headline, design: .rounded, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("groupDetailsNameLabel")
                     }
 
                     if details.canManage {
-                        TextField("Add a description", text: Binding(
-                            get: { groupAbout.isEmpty ? (details.about ?? "") : groupAbout },
-                            set: { groupAbout = $0 }
-                        ), axis: .vertical)
+                        TextField("Add a description", text: $draft.about, axis: .vertical)
                         .lineLimit(2...5)
                         .textFieldStyle(.plain)
                         .irisInputField()
                         .accessibilityIdentifier("groupDetailsAboutInput")
 
                         Button("Save description") {
-                            let trimmed = groupAbout.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmed = draft.about.trimmingCharacters(in: .whitespacesAndNewlines)
                             manager.dispatch(.updateGroupAbout(
                                 groupId: groupId,
                                 about: trimmed.isEmpty ? nil : trimmed
@@ -344,6 +389,21 @@ struct GroupDetailsScreen: View {
             handlePickedGroupPicturePhotos(items)
         }
         #endif
+        .onAppear {
+            if let details = manager.state.groupDetails, details.groupId == groupId {
+                draft.sync(groupId: details.groupId, name: details.name, about: details.about)
+            }
+        }
+        .irisOnChange(of: manager.state.groupDetails) { details in
+            if let details, details.groupId == groupId {
+                draft.sync(groupId: details.groupId, name: details.name, about: details.about)
+            }
+        }
+        .irisOnChange(of: groupId) { nextGroupId in
+            if let details = manager.state.groupDetails, details.groupId == nextGroupId {
+                draft.sync(groupId: details.groupId, name: details.name, about: details.about)
+            }
+        }
         .onDisappear {
             groupPictureTask?.cancel()
             groupPictureTask = nil

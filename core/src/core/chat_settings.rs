@@ -21,6 +21,42 @@ impl AppCore {
         let Some(normalized_chat_id) = self.normalize_chat_id(chat_id) else {
             return;
         };
+        if is_group_chat_id(&normalized_chat_id) {
+            if self.reject_removed_group_send(&normalized_chat_id) {
+                return;
+            }
+            let Some(owner_pubkey) = self
+                .logged_in
+                .as_ref()
+                .map(|logged_in| logged_in.owner_pubkey)
+            else {
+                return;
+            };
+            let is_admin = parse_group_id_from_chat_id(&normalized_chat_id)
+                .and_then(|group_id| self.groups.get(&group_id))
+                .is_some_and(|group| {
+                    group
+                        .admins
+                        .contains(&NdrOwnerPubkey::from_bytes(owner_pubkey.to_bytes()))
+                });
+            if !is_admin {
+                self.state.toast =
+                    Some("Only group admins can change disappearing messages.".to_string());
+                self.emit_state();
+                return;
+            }
+            if self.thread_is_message_request(&normalized_chat_id) {
+                return;
+            }
+        } else if self.is_owner_blocked(&normalized_chat_id)
+            || self.thread_is_message_request(&normalized_chat_id)
+        {
+            if self.is_owner_blocked(&normalized_chat_id) {
+                self.state.toast = Some("User is blocked.".to_string());
+                self.emit_state();
+            }
+            return;
+        }
         let previous_ttl = self
             .chat_message_ttl_seconds
             .get(&normalized_chat_id)

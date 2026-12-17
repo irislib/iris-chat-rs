@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(in crate::core) const GROUP_INVITE_JOIN_NOTICE_KIND: u32 = 10463;
 const GROUP_MEMBER_ADDED_SUFFIX: &str = " was added to the group";
 const GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX: &str = " joined via invite link";
+const PENDING_INVITE_JOIN_PREFIX: &str = "pending-invite:";
+const MAX_PENDING_INVITE_JOIN_NOTICES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GroupMemberAddSource {
@@ -454,6 +456,7 @@ impl AppCore {
         self.apply_group_roster_snapshot(group.clone(), unix_now().get());
         self.push_debug_log(debug_category, group.group_id.clone());
         self.apply_group_metadata_notice_with_add_source(previous, &group, add_source);
+        self.replay_pending_group_invite_join_notices(&group.group_id, group.revision);
         self.publish_group_roster_fact(&group);
         self.request_protocol_subscription_refresh();
         self.broadcast_device_sync_snapshot();
@@ -461,9 +464,12 @@ impl AppCore {
 
     pub(super) fn apply_group_roster_snapshot(
         &mut self,
-        group: GroupSnapshot,
+        mut group: GroupSnapshot,
         updated_at_secs: u64,
     ) -> bool {
+        group.created_at = NdrUnixSeconds(clamp_safe_unix_secs(group.created_at.get()));
+        group.updated_at = NdrUnixSeconds(clamp_safe_unix_secs(group.updated_at.get()));
+        let updated_at_secs = clamp_safe_unix_secs(updated_at_secs);
         if self.chat_activity_is_deleted(&group_chat_id(&group.group_id), group.updated_at.get())
             || self.groups.get(&group.group_id).is_some_and(|current| {
                 current.revision > group.revision
@@ -501,21 +507,26 @@ impl AppCore {
     ) -> bool {
         self.mark_mobile_push_dirty();
         match event {
-            GroupIncomingEvent::MetadataUpdated(group) => {
+            GroupIncomingEvent::MetadataUpdated(mut group) => {
+                let now = unix_now().get();
+                let clamped_updated_at = group.updated_at.get().min(now.saturating_add(300));
+                group.updated_at = NdrUnixSeconds(clamped_updated_at);
+                group.created_at = NdrUnixSeconds(clamp_safe_unix_secs(group.created_at.get()));
                 if self.chat_activity_is_deleted(
                     &group_chat_id(&group.group_id),
-                    group.updated_at.get(),
+                    clamped_updated_at,
                 ) {
                     return true;
                 }
                 let previous = self.groups.get(&group.group_id).cloned();
                 if !self.apply_group_roster_snapshot(
                     group.clone(),
-                    unix_now().get().max(group.updated_at.get()),
+                    now.max(clamped_updated_at),
                 ) {
                     return true;
                 }
                 self.apply_group_metadata_notice(previous.as_ref(), &group);
+                self.replay_pending_group_invite_join_notices(&group.group_id, group.revision);
             }
             GroupIncomingEvent::Message(message) => {
                 let chat_id = group_chat_id(&message.group_id);
@@ -578,18 +589,17 @@ impl AppCore {
             );
             return true;
         }
+        let created_at_secs = clamp_safe_unix_secs(runtime_rumor.created_at_secs);
         if (self.is_owner_blocked(&sender_owner.to_hex())
-            || !self.block_allows_history(
-                chat_id,
-                &sender_owner.to_hex(),
-                runtime_rumor.created_at_secs,
-            ))
+            || !self.block_allows_history(chat_id, &sender_owner.to_hex(), created_at_secs))
             && matches!(
                 runtime_rumor.kind,
                 CHAT_MESSAGE_KIND
                     | REACTION_KIND
                     | TYPING_KIND
                     | RECEIPT_KIND
+                    | CHAT_SETTINGS_KIND
+                    | GROUP_INVITE_JOIN_NOTICE_KIND
                     | MESSAGE_EDIT_KIND
                     | MESSAGE_DELETE_KIND
             )
@@ -604,7 +614,6 @@ impl AppCore {
         if is_outgoing && matches!(runtime_rumor.kind, MESSAGE_EDIT_KIND | MESSAGE_DELETE_KIND) {
             return true;
         }
-        let created_at_secs = runtime_rumor.created_at_secs;
         let expires_at_secs = message_expiration_from_tags(runtime_rumor.tags.iter());
         let inner_event_id = runtime_rumor.id.clone();
         if !self.capture_device_sync_control(
@@ -724,6 +733,16 @@ impl AppCore {
         sender_owner: PublicKey,
         content: &str,
     ) {
+        self.apply_group_invite_join_notice_inner(chat_id, sender_owner, content, true);
+    }
+
+    fn apply_group_invite_join_notice_inner(
+        &mut self,
+        chat_id: &str,
+        sender_owner: PublicKey,
+        content: &str,
+        allow_buffer: bool,
+    ) {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Notice {
@@ -731,7 +750,7 @@ impl AppCore {
             member: String,
             revision: u64,
         }
-        if content.len() > 512 {
+        if content.len() > 512 || self.is_owner_blocked(&sender_owner.to_hex()) {
             return;
         }
         let Ok(notice) = serde_json::from_str::<Notice>(content) else {
@@ -746,18 +765,39 @@ impl AppCore {
         let Some(group_id) = parse_group_id_from_chat_id(chat_id) else {
             return;
         };
+        let member_hex = member_pk.to_hex();
+        let sender_ndr = NdrOwnerPubkey::from_bytes(sender_owner.to_bytes());
+        let member_ndr = NdrOwnerPubkey::from_bytes(member_pk.to_bytes());
+        let should_buffer = match self.groups.get(&group_id) {
+            None => allow_buffer,
+            Some(group) => {
+                allow_buffer
+                    && (notice.revision > group.revision
+                        || (notice.revision == group.revision
+                            && !group.members.contains(&member_ndr)))
+            }
+        };
+        if should_buffer {
+            let sender_hex = sender_owner.to_hex();
+            if !self.is_owner_blocked(&sender_hex) {
+                self.buffer_pending_group_invite_join_notice(
+                    &group_id,
+                    &member_hex,
+                    notice.revision,
+                    &sender_hex,
+                );
+            }
+            return;
+        }
         let Some(group) = self.groups.get(&group_id) else {
             return;
         };
-        let sender_ndr = NdrOwnerPubkey::from_bytes(sender_owner.to_bytes());
-        let member_ndr = NdrOwnerPubkey::from_bytes(member_pk.to_bytes());
         if !group.admins.contains(&sender_ndr)
             || !group.members.contains(&member_ndr)
             || notice.revision > group.revision
         {
             return;
         }
-        let member_hex = member_pk.to_hex();
         let is_local_member = self
             .logged_in
             .as_ref()
@@ -766,14 +806,39 @@ impl AppCore {
             if group.created_by == member_ndr {
                 return;
             }
+            let mut handled_in_memory = false;
+            let mut updated_row: Option<(String, String)> = None;
             if let Some(thread) = self.threads.get_mut(chat_id) {
-                if let Some(message) = thread.messages.iter_mut().find(|message| {
-                    message.kind == ChatMessageKind::System
-                        && message.author == "Iris"
-                        && message.body.starts_with("Group created: ")
-                }) {
-                    message.body = "You joined via invite link".to_string();
+                for message in thread.messages.iter_mut().rev() {
+                    if message.kind != ChatMessageKind::System || message.author != "Iris" {
+                        continue;
+                    }
+                    if message.body.starts_with("Group created: ")
+                        || (message.system_notice_owner_pubkey_hex.as_deref()
+                            == Some(member_hex.as_str())
+                            && message.body.ends_with(GROUP_MEMBER_ADDED_SUFFIX))
+                    {
+                        message.body = "You joined via invite link".to_string();
+                        updated_row = Some((message.id.clone(), message.body.clone()));
+                        handled_in_memory = true;
+                        break;
+                    }
+                    if message.body == "You were removed from the group"
+                        || message.body == "You joined via invite link"
+                    {
+                        handled_in_memory = true;
+                        break;
+                    }
                 }
+            }
+            if let Some((message_id, body)) = updated_row {
+                let _ = self
+                    .app_store
+                    .update_system_notice_body(chat_id, &message_id, &body);
+            } else if !handled_in_memory {
+                let _ = self
+                    .app_store
+                    .rewrite_latest_local_group_join_notice(chat_id);
             }
             return;
         }
@@ -783,39 +848,163 @@ impl AppCore {
             .cloned();
         let member_left_notice =
             format!("{} left the group", self.owner_display_label(&member_hex));
-        let Some(thread) = self.threads.get_mut(chat_id) else {
-            return;
-        };
         if let Some((prev_rev, added_rev, message_id)) = tracked {
             if prev_rev < notice.revision && notice.revision <= added_rev {
-                if let Some(message) = thread
-                    .messages
-                    .iter_mut()
-                    .rev()
-                    .find(|message| message.id == message_id)
-                {
-                    if let Some(prefix) = message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX) {
-                        message.body = format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
+                let mut updated_row: Option<String> = None;
+                let mut found_in_memory = false;
+                if let Some(thread) = self.threads.get_mut(chat_id) {
+                    if let Some(message) = thread
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .find(|message| message.id == message_id)
+                    {
+                        found_in_memory = true;
+                        if let Some(prefix) = message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX) {
+                            message.body =
+                                format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
+                            updated_row = Some(message.body.clone());
+                        }
+                    }
+                }
+                if let Some(body) = updated_row {
+                    let _ = self
+                        .app_store
+                        .update_system_notice_body(chat_id, &message_id, &body);
+                } else if !found_in_memory {
+                    if let Ok(stored) = self.app_store.load_messages_around(chat_id, &message_id, 0, 0)
+                    {
+                        if let Some(message) = stored.first() {
+                            if let Some(prefix) =
+                                message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX)
+                            {
+                                let body =
+                                    format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
+                                let _ = self.app_store.update_system_notice_body(
+                                    chat_id,
+                                    &message_id,
+                                    &body,
+                                );
+                            }
+                        }
                     }
                 }
             }
             return;
         }
-        for message in thread.messages.iter_mut().rev() {
-            if message.kind != ChatMessageKind::System || message.author != "Iris" {
+        let mut handled_in_memory = false;
+        let mut updated_row: Option<(String, String)> = None;
+        if let Some(thread) = self.threads.get_mut(chat_id) {
+            for message in thread.messages.iter_mut().rev() {
+                if message.kind != ChatMessageKind::System || message.author != "Iris" {
+                    continue;
+                }
+                if message.system_notice_owner_pubkey_hex.as_deref() == Some(member_hex.as_str()) {
+                    if let Some(prefix) = message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX) {
+                        message.body =
+                            format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
+                        updated_row = Some((message.id.clone(), message.body.clone()));
+                    }
+                    handled_in_memory = true;
+                    break;
+                }
+                if message.body == member_left_notice
+                    || message.body == "You were removed from the group"
+                {
+                    handled_in_memory = true;
+                    break;
+                }
+            }
+        }
+        if let Some((message_id, body)) = updated_row {
+            let _ = self
+                .app_store
+                .update_system_notice_body(chat_id, &message_id, &body);
+        } else if !handled_in_memory {
+            let _ = self
+                .app_store
+                .rewrite_latest_member_add_notice_to_invite_join(
+                    chat_id,
+                    &member_hex,
+                    &member_left_notice,
+                    GROUP_MEMBER_ADDED_SUFFIX,
+                    GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX,
+                );
+        }
+    }
+
+    fn buffer_pending_group_invite_join_notice(
+        &mut self,
+        group_id: &str,
+        member_hex: &str,
+        revision: u64,
+        sender_hex: &str,
+    ) {
+        let key = (
+            group_id.to_string(),
+            format!("{PENDING_INVITE_JOIN_PREFIX}{member_hex}:{revision}"),
+        );
+        if !self.group_member_add_notice_ids.contains_key(&key) {
+            let pending_count = self
+                .group_member_add_notice_ids
+                .keys()
+                .filter(|(_, member_key)| member_key.starts_with(PENDING_INVITE_JOIN_PREFIX))
+                .count();
+            if pending_count >= MAX_PENDING_INVITE_JOIN_NOTICES {
+                return;
+            }
+        }
+        self.group_member_add_notice_ids
+            .insert(key, (revision, 0, sender_hex.to_string()));
+    }
+
+    pub(super) fn replay_pending_group_invite_join_notices(
+        &mut self,
+        group_id: &str,
+        current_revision: u64,
+    ) {
+        let ready_keys: Vec<(String, String)> = self
+            .group_member_add_notice_ids
+            .iter()
+            .filter_map(|((k_group, k_member), (rev, _, _))| {
+                (k_group == group_id
+                    && k_member.starts_with(PENDING_INVITE_JOIN_PREFIX)
+                    && *rev <= current_revision)
+                    .then(|| (k_group.clone(), k_member.clone()))
+            })
+            .collect();
+        if ready_keys.is_empty() {
+            return;
+        }
+        let mut ready = Vec::with_capacity(ready_keys.len());
+        for key in ready_keys {
+            if let Some((revision, _, sender_hex)) = self.group_member_add_notice_ids.remove(&key) {
+                if let Some(member_hex) = key
+                    .1
+                    .strip_prefix(PENDING_INVITE_JOIN_PREFIX)
+                    .and_then(|rest| rest.rsplit_once(':'))
+                    .map(|(member, _)| member.to_string())
+                {
+                    ready.push((revision, member_hex, sender_hex));
+                }
+            }
+        }
+        ready.sort();
+        let chat_id = group_chat_id(group_id);
+        for (revision, member_hex, sender_hex) in ready {
+            if self.is_owner_blocked(&sender_hex) {
                 continue;
             }
-            if message.system_notice_owner_pubkey_hex.as_deref() == Some(member_hex.as_str()) {
-                if let Some(prefix) = message.body.strip_suffix(GROUP_MEMBER_ADDED_SUFFIX) {
-                    message.body = format!("{prefix}{GROUP_MEMBER_JOINED_VIA_INVITE_SUFFIX}");
-                }
-                break;
-            }
-            if message.body == member_left_notice
-                || message.body == "You were removed from the group"
-            {
-                break;
-            }
+            let Ok(sender_pk) = PublicKey::from_hex(&sender_hex) else {
+                continue;
+            };
+            let content = serde_json::json!({
+                "v": 1,
+                "member": member_hex,
+                "revision": revision,
+            })
+            .to_string();
+            self.apply_group_invite_join_notice_inner(&chat_id, sender_pk, &content, false);
         }
     }
 
@@ -922,8 +1111,9 @@ impl AppCore {
                     .iter()
                     .filter(|owner| !group.members.iter().any(|existing| existing == *owner))
                 {
+                    let owner_hex = owner.to_string();
                     self.group_member_add_notice_ids
-                        .remove(&(group.group_id.clone(), owner.to_string()));
+                        .remove(&(group.group_id.clone(), owner_hex.clone()));
                     let notice = if self
                         .logged_in
                         .as_ref()
@@ -933,10 +1123,10 @@ impl AppCore {
                     } else {
                         format!(
                             "{} left the group",
-                            self.owner_display_label(&owner.to_string())
+                            self.owner_display_label(&owner_hex)
                         )
                     };
-                    self.push_system_notice(&chat_id, notice, now);
+                    self.push_system_notice_with_profile(&chat_id, notice, now, Some(owner_hex));
                 }
                 if previous.admins != group.admins {
                     self.push_system_notice(

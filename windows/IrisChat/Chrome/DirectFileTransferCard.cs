@@ -21,7 +21,12 @@ public sealed class DirectFileTransferCard : StackPanel
             var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
             if (transfer.status == DirectFileTransferStatus.Completed && file.localPath is {} path)
             {
-                var open = Action("Open", transfer.id, () => PlatformDocumentOpener.Open(path));
+                var isReceived = !transfer.isSender;
+                var open = Action("Open", transfer.id, () =>
+                {
+                    if (isReceived) HashtreeAttachmentCache.StampMarkOfTheWeb(path);
+                    PlatformDocumentOpener.Open(path);
+                });
                 DockPanel.SetDock(open, Dock.Right);
                 row.Children.Add(open);
             }

@@ -12,7 +12,7 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
 import org.json.JSONObject
-import to.iris.chat.core.pushNotificationChatCandidates
+import to.iris.chat.core.pushNotificationDeepLinkChatId
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -96,7 +96,7 @@ object MobilePushNotifier {
     private fun localTag(owner: String, chat: String) = "$LOCAL_TAG_PREFIX$owner:$chat"
 
     internal fun launchIntent(context: Context, payload: String, owner: String?): Intent {
-        val chatId = runCatching { pushNotificationChatCandidates(JSONObject(payload)).firstOrNull() }.getOrNull()
+        val chatId = runCatching { pushNotificationDeepLinkChatId(JSONObject(payload)) }.getOrNull()
         return Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .apply {

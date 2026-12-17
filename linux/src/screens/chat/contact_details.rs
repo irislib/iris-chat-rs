@@ -13,6 +13,7 @@ pub(super) fn nickname_card(info: &ChatInfoSnapshot, manager: Rc<AppManager>) ->
         .map(ToString::to_string);
     let nickname_row = adw::ActionRow::builder()
         .title("Nickname and note")
+        .use_markup(false)
         .activatable(true)
         .build();
     if let Some(nickname) = stored_nickname.as_deref() {
@@ -28,8 +29,11 @@ pub(super) fn nickname_card(info: &ChatInfoSnapshot, manager: Rc<AppManager>) ->
 
     group.add(&nickname_row);
     if let Some(note) = info.contact_note.as_deref() {
-        let row = adw::ActionRow::builder().title("Note").build();
-        row.set_subtitle(&gtk::glib::markup_escape_text(note));
+        let row = adw::ActionRow::builder()
+            .title("Note")
+            .use_markup(false)
+            .build();
+        row.set_subtitle(note);
         group.add(&row);
     }
 
@@ -47,6 +51,7 @@ pub(super) fn nickname_card(info: &ChatInfoSnapshot, manager: Rc<AppManager>) ->
         let profile_row = adw::ActionRow::builder()
             .title("Profile name")
             .subtitle(profile_name)
+            .use_markup(false)
             .build();
         group.add(&profile_row);
     }

@@ -1,5 +1,13 @@
 use super::*;
 
+/// Upper bound for persisted and projected Unix timestamps (9999-12-31T23:59:59Z),
+/// keeping values safe for SQLite `i64` milliseconds and .NET `DateTimeOffset`.
+pub(in crate::core) const MAX_SAFE_UNIX_SECS: u64 = 253_402_300_799;
+
+pub(in crate::core) fn clamp_safe_unix_secs(secs: u64) -> u64 {
+    secs.min(MAX_SAFE_UNIX_SECS)
+}
+
 pub(super) fn is_group_chat_id(chat_id: &str) -> bool {
     chat_id.starts_with(GROUP_CHAT_PREFIX)
 }
@@ -69,7 +77,7 @@ pub(super) fn message_expiration_from_tags<'a>(
     while value > 9_999_999_999 {
         value /= 1_000;
     }
-    (value > 0).then_some(value)
+    (value > 0).then_some(clamp_safe_unix_secs(value))
 }
 
 pub(super) fn chat_id_for_tags<'a>(
@@ -138,7 +146,7 @@ pub(super) fn parse_runtime_rumor(content: &str) -> Option<RuntimeRumor> {
             pubkey: event.pubkey,
             kind: event.kind.as_u16() as u32,
             content: event.content.clone(),
-            created_at_secs: event.created_at.as_secs(),
+            created_at_secs: clamp_safe_unix_secs(event.created_at.as_secs()),
             tags: event.tags.iter().cloned().collect(),
         });
     }

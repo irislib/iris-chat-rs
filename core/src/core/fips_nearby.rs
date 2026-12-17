@@ -24,6 +24,86 @@ pub(in crate::core) use private_targets::is_private_transport_event;
 
 pub(super) const FIPS_NEARBY_PORT: u16 = 7370;
 pub(super) const FIPS_NEARBY_SCOPE: &str = "iris-chat-nearby-v1";
+pub(in crate::core) const FIPS_NEARBY_MAX_DATAGRAM_BYTES: usize = outbox::FIPS_NEARBY_MAX_PACKET_BYTES;
+pub(in crate::core) const FIPS_NEARBY_MAX_INFLIGHT_PACKETS: usize = 128;
+
+/// Semaphore-backed in-flight packet budget bounding how many datagrams a
+/// transport receive loop can enqueue into the unbounded `core_sender` channel.
+#[derive(Clone)]
+pub(in crate::core) struct InflightPacketBudget {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    outstanding: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl InflightPacketBudget {
+    pub(in crate::core) fn new(max_inflight: usize) -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max_inflight)),
+            outstanding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub(in crate::core) fn try_acquire(&self) -> bool {
+        if let Ok(permit) = self.semaphore.clone().try_acquire_owned() {
+            self.outstanding
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            permit.forget();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::core) fn release_one(&self) {
+        let mut current = self.outstanding.load(std::sync::atomic::Ordering::Acquire);
+        while current > 0 {
+            match self.outstanding.compare_exchange_weak(
+                current,
+                current - 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.semaphore.add_permits(1);
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::core) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+}
+
+static NEARBY_RX_BUDGETS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, InflightPacketBudget>>,
+> = std::sync::OnceLock::new();
+
+pub(in crate::core) fn register_nearby_rx_budget(
+    endpoint: &Arc<fips_core::FipsEndpoint>,
+) -> InflightPacketBudget {
+    let budget = InflightPacketBudget::new(FIPS_NEARBY_MAX_INFLIGHT_PACKETS);
+    let key = Arc::as_ptr(endpoint) as usize;
+    if let Ok(mut map) = NEARBY_RX_BUDGETS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        map.insert(key, budget.clone());
+    }
+    budget
+}
+
+pub(in crate::core) fn unregister_nearby_rx_budget(endpoint: &Arc<fips_core::FipsEndpoint>) {
+    let key = Arc::as_ptr(endpoint) as usize;
+    if let Some(lock) = NEARBY_RX_BUDGETS.get() {
+        if let Ok(mut map) = lock.lock() {
+            map.remove(&key);
+        }
+    }
+}
 /// How long a nearby peer stays listed after its last local link drops.
 /// FIPS declares a silent link dead after 30 seconds; the hold also covers
 /// rediscovery and handshake after a brief Wi-Fi or Bluetooth gap.
@@ -521,6 +601,20 @@ impl AppCore {
             .send(AppUpdate::NearbyLanAdvertisementChanged { advertisement });
     }
 
+    pub(in crate::core) fn release_nearby_rx_budget(&self) {
+        let Some(endpoint) = self.device_sync.as_ref().map(|runtime| &runtime.endpoint) else {
+            return;
+        };
+        let key = Arc::as_ptr(endpoint) as usize;
+        let budget = NEARBY_RX_BUDGETS
+            .get()
+            .and_then(|lock| lock.lock().ok())
+            .and_then(|map| map.get(&key).cloned());
+        if let Some(budget) = budget {
+            budget.release_one();
+        }
+    }
+
     pub(super) fn handle_fips_nearby_packet(
         &mut self,
         source_pubkey_hex: &str,
@@ -556,16 +650,24 @@ impl AppCore {
                 // Only the opt-in diagnostic lane computes this extra hash.
                 // Authentication and application effects retain their existing path.
                 let id_valid = debug_snapshot_file_writes_enabled().then(|| event.verify_id());
-                if !self.handle_directed_private_event(event, "FIPS nearby") {
-                    let reason = if id_valid == Some(false) {
-                        "event_hash"
-                    } else {
-                        "signature"
-                    };
-                    self.record_fips_nearby_outcome(reason, kind, data.len());
-                    return;
+                match self.handle_directed_private_event_outcome(event, "FIPS nearby") {
+                    super::relay::EventIngestOutcome::Invalid => {
+                        let reason = if id_valid == Some(false) {
+                            "event_hash"
+                        } else {
+                            "signature"
+                        };
+                        self.record_fips_nearby_outcome(reason, kind, data.len());
+                        return;
+                    }
+                    super::relay::EventIngestOutcome::Duplicate => {
+                        self.record_fips_nearby_outcome("duplicate", kind, data.len());
+                        return;
+                    }
+                    super::relay::EventIngestOutcome::Processed => {
+                        self.record_fips_nearby_outcome("accepted", kind, data.len());
+                    }
                 }
-                self.record_fips_nearby_outcome("accepted", kind, data.len());
                 let Some(source) = fips_peer_from_hex(source_pubkey_hex) else {
                     self.record_fips_nearby_outcome("receipt_source", kind, data.len());
                     return;
@@ -897,6 +999,66 @@ mod tests;
 
 #[cfg(test)]
 mod ownership_tests;
+
+#[cfg(test)]
+mod queue_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn inflight_packet_budget_caps_queue_and_duplicate_events_skip_receipts() {
+        let budget = InflightPacketBudget::new(4);
+        for _ in 0..4 {
+            assert!(budget.try_acquire());
+        }
+        assert_eq!(budget.available_permits(), 0);
+        assert!(
+            !budget.try_acquire(),
+            "queue budget must drop excess datagrams once full"
+        );
+        budget.release_one();
+        assert_eq!(budget.available_permits(), 1);
+        assert!(budget.try_acquire());
+        assert_eq!(budget.available_permits(), 0);
+        for _ in 0..10 {
+            budget.release_one();
+        }
+        assert_eq!(
+            budget.available_permits(),
+            4,
+            "extra releases must never inflate permits above max"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = AppCore::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(RwLock::new(AppState::empty())),
+        );
+        core.preferences.nostr_relay_urls.clear();
+        core.start_primary_session(Keys::generate(), Keys::generate(), false, false)
+            .unwrap();
+        let author = Keys::generate();
+        let event = EventBuilder::new(Kind::TextNote, "nearby dedup test")
+            .sign_with_keys(&author)
+            .unwrap();
+        assert_eq!(
+            core.handle_directed_private_event_outcome(event.clone(), "FIPS nearby"),
+            super::super::relay::EventIngestOutcome::Processed
+        );
+        assert_eq!(
+            core.handle_directed_private_event_outcome(event.clone(), "FIPS nearby"),
+            super::super::relay::EventIngestOutcome::Duplicate
+        );
+
+        let mut forged = event;
+        forged.content.push_str("tampered");
+        assert_eq!(
+            core.handle_directed_private_event_outcome(forged, "FIPS nearby"),
+            super::super::relay::EventIngestOutcome::Invalid
+        );
+    }
+}
 
 mod bootstrap;
 pub(super) use bootstrap::FipsNearbyBootstrapCache;

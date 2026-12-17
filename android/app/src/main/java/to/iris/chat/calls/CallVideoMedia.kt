@@ -35,6 +35,8 @@ internal class CallVideoMedia(
     private val decoder: CallVideoDecoder
     private var camera: CameraVideoCapturer? = null
     private var textures: SurfaceTextureHelper? = null
+    private var currentCameraName: String? = null
+    private var currentCameraIsFront = true
     private var capturing = false
     private var switchingCamera = false
     private var high = false
@@ -52,11 +54,11 @@ internal class CallVideoMedia(
     fun update(enabled: Boolean, quality: CallQuality, targetBitrate: Int, keyGeneration: UInt) {
         val requestKey = this.keyGeneration != keyGeneration || enabled && !this.enabled
         this.keyGeneration = keyGeneration
-        lastQuality = quality
-        lastTargetBitrate = targetBitrate
         val ticket = synchronized(privacyLock) {
             if (this.enabled != enabled) generation.incrementAndGet()
             this.enabled = enabled
+            lastQuality = quality
+            lastTargetBitrate = targetBitrate
             encoder.update(enabled, quality.profile, minOf(quality.bitrate, targetBitrate), requestKey)
             generation.get()
         }
@@ -67,12 +69,12 @@ internal class CallVideoMedia(
                 if (enabled) {
                     if (!this.enabled || ticket != generation.get()) return@post
                     if (camera == null) {
-                        val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(context)) Camera2Enumerator(context)
-                            else Camera1Enumerator(true)
-                        val name = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-                            ?: enumerator.deviceNames.first()
-                        localVideo.setMirror(shouldMirrorCamera(enumerator.isFrontFacing(name)))
-                        val capture = checkNotNull(enumerator.createCapturer(name, cameraEvents(ticket)))
+                        val enumerator = createCameraEnumerator(context)
+                        val selected = checkNotNull(selectInitialCallCamera(enumerateCallCameras(enumerator)))
+                        currentCameraName = selected.name
+                        currentCameraIsFront = selected.isFrontFacing
+                        localVideo.setMirror(shouldMirrorCamera(selected.isFrontFacing))
+                        val capture = checkNotNull(enumerator.createCapturer(selected.name, cameraEvents(ticket)))
                         camera = capture
                         val helper = SurfaceTextureHelper.create("Iris-camera", egl.eglBaseContext).also { textures = it }
                         capture.initialize(helper, context, observer(ticket))
@@ -91,28 +93,53 @@ internal class CallVideoMedia(
         handler.post {
             if (closed.get() || !enabled || !capturing || switchingCamera) return@post
             val capturer = camera ?: return@post
+            val target = runCatching {
+                selectOppositeCallCamera(
+                    enumerateCallCameras(createCameraEnumerator(context)),
+                    currentIsFrontFacing = currentCameraIsFront,
+                    currentCameraName = currentCameraName,
+                )
+            }.getOrNull()
+            if (target == null) {
+                onError()
+                return@post
+            }
             val ticket = generation.get()
             switchingCamera = true
-            capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
-                override fun onCameraSwitchDone(isFrontCamera: Boolean) {
-                    handler.post {
-                        switchingCamera = false
-                        if (closed.get() || ticket != generation.get()) return@post
-                        localVideo.setMirror(shouldMirrorCamera(isFrontCamera))
-                        synchronized(privacyLock) {
-                            if (!closed.get() && enabled && ticket == generation.get()) {
-                                encoder.update(true, lastQuality.profile, minOf(lastQuality.bitrate, lastTargetBitrate), true)
+            try {
+                capturer.switchCamera(
+                    object : CameraVideoCapturer.CameraSwitchHandler {
+                        override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                            handler.post {
+                                if (closed.get() || ticket != generation.get()) return@post
+                                switchingCamera = false
+                                currentCameraName = target.name
+                                currentCameraIsFront = isFrontCamera
+                                localVideo.setMirror(shouldMirrorCamera(isFrontCamera))
+                                synchronized(privacyLock) {
+                                    if (!closed.get() && enabled && ticket == generation.get()) {
+                                        encoder.update(true, lastQuality.profile, minOf(lastQuality.bitrate, lastTargetBitrate), true)
+                                    }
+                                }
                             }
                         }
-                    }
+
+                        override fun onCameraSwitchError(error: String) {
+                            handler.post {
+                                if (closed.get() || ticket != generation.get()) return@post
+                                switchingCamera = false
+                                onError()
+                            }
+                        }
+                    },
+                    target.name,
+                )
+            } catch (_: Exception) {
+                if (!closed.get() && ticket == generation.get()) {
+                    switchingCamera = false
+                    onError()
                 }
-                override fun onCameraSwitchError(error: String) {
-                    handler.post {
-                        switchingCamera = false
-                        if (!closed.get() && ticket == generation.get()) onError()
-                    }
-                }
-            })
+            }
         }
     }
 
@@ -150,6 +177,8 @@ internal class CallVideoMedia(
 
     private fun stopCamera() {
         switchingCamera = false
+        currentCameraName = null
+        currentCameraIsFront = true
         runCatching { if (capturing) camera?.stopCapture() }
         runCatching { camera?.dispose() }; camera = null; capturing = false
         runCatching { textures?.dispose() }; textures = null
@@ -170,10 +199,7 @@ internal class CallVideoMedia(
     companion object {
         private var initialized = false
         fun canFlipCamera(context: Context): Boolean = runCatching {
-            val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(context)) Camera2Enumerator(context)
-                else Camera1Enumerator(true)
-            val names = enumerator.deviceNames
-            names.any { enumerator.isFrontFacing(it) } && names.any { enumerator.isBackFacing(it) } || names.size >= 2
+            hasOpposingCallCameras(enumerateCallCameras(createCameraEnumerator(context)))
         }.getOrDefault(false)
         @Synchronized private fun initialize(context: Context) {
             if (!initialized) {
@@ -184,3 +210,38 @@ internal class CallVideoMedia(
         }
     }
 }
+
+internal data class CallCameraDevice(
+    val name: String,
+    val isFrontFacing: Boolean,
+    val isBackFacing: Boolean,
+)
+
+private fun createCameraEnumerator(context: Context): CameraEnumerator =
+    if (Camera2Enumerator.isSupported(context)) Camera2Enumerator(context) else Camera1Enumerator(true)
+
+private fun enumerateCallCameras(enumerator: CameraEnumerator): List<CallCameraDevice> =
+    enumerator.deviceNames.map { name ->
+        CallCameraDevice(
+            name = name,
+            isFrontFacing = enumerator.isFrontFacing(name),
+            isBackFacing = enumerator.isBackFacing(name),
+        )
+    }
+
+internal fun selectInitialCallCamera(devices: List<CallCameraDevice>): CallCameraDevice? =
+    devices.firstOrNull { it.isFrontFacing } ?: devices.firstOrNull()
+
+internal fun selectOppositeCallCamera(
+    devices: List<CallCameraDevice>,
+    currentIsFrontFacing: Boolean,
+    currentCameraName: String? = null,
+): CallCameraDevice? =
+    if (currentIsFrontFacing) {
+        devices.firstOrNull { it.isBackFacing && it.name != currentCameraName }
+    } else {
+        devices.firstOrNull { it.isFrontFacing && it.name != currentCameraName }
+    }
+
+internal fun hasOpposingCallCameras(devices: List<CallCameraDevice>): Boolean =
+    devices.any { it.isFrontFacing } && devices.any { it.isBackFacing }

@@ -82,7 +82,6 @@ fun GroupDetailsScreen(
     var memberResultsVisible by remember(groupId) { mutableStateOf(true) }
     var showScanner by remember { mutableStateOf(false) }
     var showGroupPhotoSourceMenu by remember { mutableStateOf(false) }
-    var pendingCameraPhoto by remember { mutableStateOf<PendingCameraImage?>(null) }
     val normalizedInput = normalizePeerInput(memberInput)
     val localOwnerHex = appState.account?.publicKeyHex
     val existingMemberHexes =
@@ -134,20 +133,10 @@ fun GroupDetailsScreen(
                 }
             }
         }
-    val pictureCameraPicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { didTakePhoto ->
-            val pending = pendingCameraPhoto
-            pendingCameraPhoto = null
-            if (didTakePhoto && pending != null) {
-                appManager.updateGroupPicture(groupId, pending.attachment.path, pending.attachment.filename)
-            }
+    val takeGroupPhoto =
+        rememberCameraPhotoLauncher { photo ->
+            appManager.updateGroupPicture(groupId, photo.path, photo.filename)
         }
-
-    fun takeGroupPhoto() {
-        val pending = createPendingCameraImage(context) ?: return
-        pendingCameraPhoto = pending
-        pictureCameraPicker.launch(pending.uri)
-    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,

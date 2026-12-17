@@ -212,8 +212,8 @@ internal fun CallSurface(
                             if (active.video) onAction(AppAction.SetCallVideoEnabled(false))
                             else permissions(true) { onAction(AppAction.SetCallVideoEnabled(true)) }
                         }
-                        if (active.videoCapable && videoAllowed && active.video && canFlipCamera) CallControl("Flip", Icons.Filled.Cameraswitch) {
-                            onFlipCamera()
+                        if (shouldShowFlipCameraControl(active.videoCapable, videoAllowed, active.video, canFlipCamera, active.phase)) {
+                            CallControl("Flip", Icons.Filled.Cameraswitch) { onFlipCamera() }
                         }
                         if (active.videoCapable && active.phase == "connected") CallControl("Quality", Icons.Filled.Tune) { qualityOpen = true }
                     }
@@ -251,3 +251,11 @@ private fun CallControl(label: String, icon: ImageVector, color: Color = Color(0
         Text(label, color = Color.White, style = MaterialTheme.typography.labelMedium)
     }
 }
+
+internal fun shouldShowFlipCameraControl(
+    videoCapable: Boolean,
+    videoAllowed: Boolean,
+    videoEnabled: Boolean,
+    canFlipCamera: Boolean,
+    phase: String,
+): Boolean = videoCapable && videoAllowed && videoEnabled && canFlipCamera && phase == "connected"

@@ -95,6 +95,8 @@ struct ProfileQrModal: View {
     let showsInviteJoinPreference: Bool
     let closeSettings: (() -> Void)?
     @State private var selectedTab: ProfileQrTab
+    @State private var scanError: String?
+    @State private var scanErrorClearTask: Task<Void, Never>?
 
     init(
         manager: AppManager,
@@ -122,7 +124,7 @@ struct ProfileQrModal: View {
                 if selectedTab == .code {
                     ProfileQrCodePane(manager: manager, account: account, codeContent: codeContent, showsInviteJoinPreference: showsInviteJoinPreference)
                 } else {
-                    ProfileQrScanPane { code in
+                    ProfileQrScanPane(errorMessage: scanError) { code in
                         handleScannedCode(code)
                     }
                 }
@@ -130,6 +132,10 @@ struct ProfileQrModal: View {
         }
         .accessibilityIdentifier("profileQrModal")
         .irisModalSurface()
+        .onDisappear {
+            scanErrorClearTask?.cancel()
+            scanErrorClearTask = nil
+        }
     }
 
     private var header: some View {
@@ -161,14 +167,33 @@ struct ProfileQrModal: View {
         .padding(.bottom, 4)
     }
 
-    private func handleScannedCode(_ raw: String) {
+    private func handleScannedCode(_ raw: String) -> Bool {
         guard let action = actionForScannedCode(raw) else {
-            return
+            showScanError("Not a valid chat code.")
+            return false
         }
+        scanErrorClearTask?.cancel()
+        scanErrorClearTask = nil
+        scanError = nil
         manager.dispatch(action)
         dismiss()
         DispatchQueue.main.async {
             closeSettings?()
+        }
+        return true
+    }
+
+    private func showScanError(_ message: String) {
+        scanError = message
+        scanErrorClearTask?.cancel()
+        scanErrorClearTask = Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if scanError == message {
+                    scanError = nil
+                }
+            }
         }
     }
 
@@ -315,18 +340,27 @@ struct ProfileQrCodePane: View {
 
 struct ProfileQrScanPane: View {
     @Environment(\.irisPalette) private var palette
-    let onCode: (String) -> Void
+    var errorMessage: String? = nil
+    let onValidateCode: (String) -> Bool
 
     var body: some View {
         VStack(spacing: 14) {
-            QrScannerSheet(onCode: onCode)
+            QrScannerSheet.validating(onValidateCode)
                 .frame(maxWidth: .infinity, minHeight: 420)
                 .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .accessibilityIdentifier("profileQrScanner")
 
-            Text("Scan a chat QR code.")
-                .font(.system(.footnote, design: .rounded))
-                .foregroundStyle(palette.muted)
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(.footnote, design: .rounded, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("profileQrScanError")
+            } else {
+                Text("Scan a chat QR code.")
+                    .font(.system(.footnote, design: .rounded))
+                    .foregroundStyle(palette.muted)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.top, 22)

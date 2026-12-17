@@ -433,9 +433,10 @@ impl Calls {
                 media.stop();
             }
         }
+        let allow_alert = incoming && self.manager.should_alert_for_call(&call.chat_id);
         if changed {
             self.window.present();
-            if incoming {
+            if allow_alert {
                 if let Some(target) = self.manager.notification_target(&call.chat_id) {
                     crate::platform::notifications::notify(
                         "iris-call",
@@ -446,7 +447,7 @@ impl Calls {
                 }
             }
         }
-        if !incoming {
+        if !allow_alert {
             if let Some(app) = gio::Application::default() {
                 app.withdraw_notification("iris-call");
             }
@@ -481,14 +482,17 @@ impl Calls {
             self.stop_screen(true);
         }
 
-        if self
+        if let Some(call) = self
             .call
             .as_ref()
-            .is_some_and(|c| c.phase == "incoming" && self.ending.as_deref() != Some(&c.call_id))
-            && self.last_ring.elapsed() >= Duration::from_secs(3)
+            .filter(|c| c.phase == "incoming" && self.ending.as_deref() != Some(&c.call_id))
         {
-            self.window.error_bell();
-            self.last_ring = std::time::Instant::now();
+            if self.last_ring.elapsed() >= Duration::from_secs(3) {
+                if self.manager.should_alert_for_call(&call.chat_id) {
+                    self.window.error_bell();
+                }
+                self.last_ring = std::time::Instant::now();
+            }
         }
         if self.audio_refreshed.elapsed() >= Duration::from_secs(1) {
             self.audio_refreshed = std::time::Instant::now();
@@ -647,6 +651,57 @@ pub fn verify_ui(manager: Rc<AppManager>) {
     #[cfg(target_os = "linux")]
     screen_share::verify_capture_ui();
     let parent = adw::ApplicationWindow::builder().title("Call test").build();
+    let original_state = manager.current_state();
+    let mut alert_state = original_state.clone();
+    alert_state.preferences.desktop_notifications_enabled = true;
+    alert_state.chat_list = vec![iris_chat_core::ChatThreadSnapshot {
+        new_chat_notification_id: None,
+        social_connection: None,
+        chat_id: "peer".into(),
+        kind: iris_chat_core::ChatKind::Direct,
+        display_name: "Alex".into(),
+        nickname: None,
+        contact_note: None,
+        profile_name: None,
+        subtitle: None,
+        picture_url: None,
+        about: None,
+        member_count: 2,
+        last_message_preview: None,
+        last_message_author: None,
+        last_message_at_secs: None,
+        last_message_is_outgoing: None,
+        last_message_id: None,
+        unread_mention_messages: vec![],
+        last_message_delivery: None,
+        unread_count: 0,
+        is_typing: false,
+        is_muted: false,
+        is_pinned: false,
+        draft: String::new(),
+        is_request: false,
+    }];
+    alert_state.rev = manager.current_state().rev + 1;
+    manager.apply_update(iris_chat_core::AppUpdate::FullState(alert_state.clone()));
+    assert!(manager.should_alert_for_call("peer"));
+    alert_state.chat_list[0].is_muted = true;
+    alert_state.rev += 1;
+    manager.apply_update(iris_chat_core::AppUpdate::FullState(alert_state.clone()));
+    assert!(
+        !manager.should_alert_for_call("peer"),
+        "muted chat must suppress incoming call notifications and ring bell"
+    );
+    alert_state.chat_list[0].is_muted = false;
+    alert_state.preferences.desktop_notifications_enabled = false;
+    alert_state.rev += 1;
+    manager.apply_update(iris_chat_core::AppUpdate::FullState(alert_state));
+    assert!(
+        !manager.should_alert_for_call("peer"),
+        "disabled desktop notifications must suppress incoming call alerts"
+    );
+    let mut restore_state = original_state;
+    restore_state.rev = manager.current_state().rev + 1;
+    manager.apply_update(iris_chat_core::AppUpdate::FullState(restore_state));
     let calls = Calls::new(&parent, manager);
     assert!(
         calls.borrow().poll_source.is_none(),

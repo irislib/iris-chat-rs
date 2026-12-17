@@ -54,8 +54,12 @@ final class ShareViewController: NSViewController {
         let collected = await collectSharedItems(filesDir: filesDir)
         let text = collected.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !collected.attachments.isEmpty else {
+            try? FileManager.default.removeItem(at: filesDir)
             complete()
             return
+        }
+        if collected.attachments.isEmpty {
+            try? FileManager.default.removeItem(at: filesDir)
         }
 
         let payload = StoredSharePayload(id: shareID, text: text, attachments: collected.attachments)
@@ -64,6 +68,7 @@ final class ShareViewController: NSViewController {
             let payloadURL = sharesDir.appendingPathComponent(shareID).appendingPathExtension("json")
             try data.write(to: payloadURL, options: .atomic)
         } catch {
+            try? FileManager.default.removeItem(at: filesDir)
             complete()
             return
         }
@@ -105,15 +110,51 @@ final class ShareViewController: NSViewController {
         guard provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
+        enum URLItemResult {
+            case resolved(String?)
+            case tryFallback
+        }
+        let itemResult: URLItemResult = await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
                 if let url = item as? URL {
-                    continuation.resume(returning: url.absoluteString)
+                    continuation.resume(returning: .resolved(url.isFileURL ? nil : url.absoluteString))
+                } else if let nsurl = item as? NSURL {
+                    let url = nsurl as URL
+                    continuation.resume(returning: .resolved(url.isFileURL ? nil : url.absoluteString))
                 } else if let string = item as? String {
-                    continuation.resume(returning: string)
+                    let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolved = (trimmed.isEmpty || URL(string: trimmed)?.isFileURL == true) ? nil : trimmed
+                    continuation.resume(returning: .resolved(resolved))
+                } else if let data = item as? Data {
+                    if let string = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !string.isEmpty,
+                       let url = URL(string: string),
+                       url.scheme != nil {
+                        continuation.resume(returning: .resolved(url.isFileURL ? nil : url.absoluteString))
+                    } else if let url = URL(dataRepresentation: data, relativeTo: nil), url.scheme != nil {
+                        continuation.resume(returning: .resolved(url.isFileURL ? nil : url.absoluteString))
+                    } else {
+                        continuation.resume(returning: .tryFallback)
+                    }
                 } else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .tryFallback)
                 }
+            }
+        }
+        if case let .resolved(value) = itemResult {
+            return value
+        }
+        // Some senders vend encoded URL data through NSURL object representation.
+        guard provider.canLoadObject(ofClass: NSURL.self) else {
+            return nil
+        }
+        return await withCheckedContinuation { continuation in
+            provider.loadObject(ofClass: NSURL.self) { item, _ in
+                guard let url = item as? URL, !url.isFileURL else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: url.absoluteString)
             }
         }
     }
@@ -128,7 +169,11 @@ final class ShareViewController: NSViewController {
             : UTType.text.identifier
         return await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
-                if let string = item as? String {
+                if let url = item as? URL, url.isFileURL {
+                    continuation.resume(returning: nil)
+                } else if let nsurl = item as? NSURL, (nsurl as URL).isFileURL {
+                    continuation.resume(returning: nil)
+                } else if let string = item as? String {
                     continuation.resume(returning: string)
                 } else if let data = item as? Data {
                     continuation.resume(returning: String(data: data, encoding: .utf8))
@@ -142,42 +187,111 @@ final class ShareViewController: NSViewController {
     private func copyAttachment(from provider: NSItemProvider, to filesDir: URL) async -> StoredShareAttachment? {
         let type = provider.registeredTypeIdentifiers.first {
             $0 != UTType.url.identifier &&
+                $0 != UTType.fileURL.identifier &&
                 $0 != UTType.plainText.identifier &&
                 $0 != UTType.text.identifier
+        } ?? provider.registeredTypeIdentifiers.first {
+            $0 == UTType.fileURL.identifier
+        } ?? provider.registeredTypeIdentifiers.first {
+            $0 == UTType.plainText.identifier || $0 == UTType.text.identifier
         }
         guard let type else {
             return nil
         }
         let suggestedName = provider.suggestedName
         let fallbackExtension = UTType(type)?.preferredFilenameExtension
-        return await withCheckedContinuation { continuation in
+        let copiedFromFileRep: StoredShareAttachment? = await withCheckedContinuation { continuation in
             provider.loadFileRepresentation(forTypeIdentifier: type) { sourceURL, _ in
                 guard let sourceURL else {
                     continuation.resume(returning: nil)
                     return
                 }
-                let filename = safeFilename(
-                    suggestedName,
-                    fallbackExtension: fallbackExtension
-                )
-                let destination = uniqueDestination(in: filesDir, filename: filename)
-                do {
-                    try FileManager.default.copyItem(at: sourceURL, to: destination)
-                    continuation.resume(
-                        returning: StoredShareAttachment(
-                            path: destination.path,
-                            filename: destination.lastPathComponent
-                        )
+                continuation.resume(
+                    returning: copySharedFile(
+                        from: sourceURL,
+                        to: filesDir,
+                        suggestedName: suggestedName,
+                        fallbackExtension: fallbackExtension
                     )
-                } catch {
+                )
+            }
+        }
+        if let copiedFromFileRep {
+            return copiedFromFileRep
+        }
+        return await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
+                guard let sourceURL = fileURL(from: item) else {
                     continuation.resume(returning: nil)
+                    return
                 }
+                continuation.resume(
+                    returning: copySharedFile(
+                        from: sourceURL,
+                        to: filesDir,
+                        suggestedName: suggestedName,
+                        fallbackExtension: fallbackExtension
+                    )
+                )
             }
         }
     }
 
     private func complete() {
         extensionContext?.completeRequest(returningItems: nil)
+    }
+}
+
+private func fileURL(from item: NSSecureCoding?) -> URL? {
+    if let url = item as? URL, url.isFileURL {
+        return url
+    }
+    if let nsurl = item as? NSURL {
+        let url = nsurl as URL
+        if url.isFileURL {
+            return url
+        }
+    }
+    if let data = item as? Data {
+        if let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+            return url
+        }
+        if let string = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = URL(string: string),
+           url.isFileURL {
+            return url
+        }
+    }
+    return nil
+}
+
+private func copySharedFile(
+    from sourceURL: URL,
+    to filesDir: URL,
+    suggestedName: String?,
+    fallbackExtension: String?
+) -> StoredShareAttachment? {
+    let trimmedSuggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nameSource = (trimmedSuggested?.isEmpty == false) ? trimmedSuggested : sourceURL.lastPathComponent
+    let filename = safeFilename(
+        nameSource,
+        fallbackExtension: fallbackExtension
+    )
+    let destination = uniqueDestination(in: filesDir, filename: filename)
+    let accessed = sourceURL.startAccessingSecurityScopedResource()
+    defer {
+        if accessed {
+            sourceURL.stopAccessingSecurityScopedResource()
+        }
+    }
+    do {
+        try FileManager.default.copyItem(at: sourceURL, to: destination)
+        return StoredShareAttachment(
+            path: destination.path,
+            filename: destination.lastPathComponent
+        )
+    } catch {
+        return nil
     }
 }
 

@@ -60,6 +60,30 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        let dismissing = isBeingDismissed
+            || isMovingFromParent
+            || (parent?.isBeingDismissed ?? false)
+            || (navigationController?.isBeingDismissed ?? false)
+        if dismissing {
+            preparation?.cancel()
+            preparation = nil
+            activeSendHandle?.cancel()
+            sendTask?.cancel()
+            cleanupDraftFiles()
+        }
+    }
+
+    deinit {
+        preparation?.cancel()
+        activeSendHandle?.cancel()
+        sendTask?.cancel()
+        if let draftFiles {
+            try? FileManager.default.removeItem(at: draftFiles)
+        }
+    }
+
     private func configureView() {
         view.backgroundColor = ShareColors.presentedBackground
 
@@ -789,7 +813,11 @@ final class ShareViewController: UIViewController {
             : UTType.text.identifier
         return await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
-                if let string = item as? String {
+                if let url = item as? URL, url.isFileURL {
+                    continuation.resume(returning: nil)
+                } else if let nsurl = item as? NSURL, (nsurl as URL).isFileURL {
+                    continuation.resume(returning: nil)
+                } else if let string = item as? String {
                     continuation.resume(returning: string)
                 } else if let data = item as? Data {
                     continuation.resume(returning: String(data: data, encoding: .utf8))
@@ -801,14 +829,22 @@ final class ShareViewController: UIViewController {
     }
 
     private func copyAttachment(from provider: NSItemProvider, to filesDir: URL, type preferredType: String? = nil) async -> StoredShareAttachment? {
-        let type = preferredType ?? provider.registeredTypeIdentifiers.first {
-            $0 != UTType.plainText.identifier &&
-                $0 != UTType.text.identifier
-        }
+        let type = preferredType
+            ?? provider.registeredTypeIdentifiers.first {
+                $0 != UTType.url.identifier &&
+                    $0 != UTType.plainText.identifier &&
+                    $0 != UTType.text.identifier
+            }
+            ?? provider.registeredTypeIdentifiers.first {
+                $0 == UTType.plainText.identifier || $0 == UTType.text.identifier
+            }
         guard let type else {
             return nil
         }
-        let suggestedName = provider.suggestedName
+        let suggestedName = provider.suggestedName.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         let fallbackExtension = UTType(type)?.preferredFilenameExtension
         let copiedFile = await withCheckedContinuation { continuation in
             provider.loadFileRepresentation(forTypeIdentifier: type) { sourceURL, _ in
@@ -845,7 +881,13 @@ final class ShareViewController: UIViewController {
         }
         return await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
-                if let sourceURL = item as? URL, sourceURL.isFileURL {
+                var fileURL: URL?
+                if let url = item as? URL, url.isFileURL {
+                    fileURL = url
+                } else if let nsurl = item as? NSURL, (nsurl as URL).isFileURL {
+                    fileURL = nsurl as URL
+                }
+                if let sourceURL = fileURL {
                     continuation.resume(
                         returning: copySharedAttachment(
                             from: sourceURL,

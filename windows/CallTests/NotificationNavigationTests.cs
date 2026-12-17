@@ -1,14 +1,17 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Threading;
 using IrisChat;
 using IrisChat.Bindings;
 
 internal static class NotificationNavigationTests
 {
-    internal static void Run(AppManager manager, string output)
+    internal static void Run(AppManager manager, string output, Program.RecordingNotifications notifications, Window window)
     {
         DesktopReadNotificationTests.Run();
         var directory = Path.Combine(output, "notification-routing");
@@ -50,6 +53,14 @@ internal static class NotificationNavigationTests
         var payload = DesktopNotificationNavigation.Encode(liveRouter.Target(manager.Account!.publicKeyHex, peer));
         manager.OpenNotification(payload);
         Check(Native.RouterOpenChatId(manager.State.router) == peer, "real AppManager opens matching notification chat");
+
+        // Bug 4: ShowToast from a background thread marshals cleanly to the UI dispatcher.
+        Task.Run(() => manager.ShowToast("Background toast")).GetAwaiter().GetResult();
+        PumpUntil(() => manager.ToastMessage == "Background toast");
+
+        // Bug 7: incoming call notifications respect desktopNotificationsEnabled, mute state, foreground, and sound preference.
+        VerifyIncomingCallNotifications(manager, peer, notifications, window);
+
         var beforeLogout = manager.State;
         manager.Logout();
         var stale = beforeLogout with {
@@ -97,6 +108,87 @@ internal static class NotificationNavigationTests
         Check(manager.Account != null, "fresh core after logout accepts a subsequent account creation");
         Console.WriteLine("PASS: Windows device removal clears local data and explains logout");
         Console.WriteLine("PASS: Windows notification warm/cold routing, pending auth, exact target, stale-account/logout safeguards");
+    }
+
+    private static void VerifyIncomingCallNotifications(
+        AppManager manager,
+        string peer,
+        Program.RecordingNotifications notifications,
+        Window window)
+    {
+        var baseState = manager.State;
+        var basePrefs = baseState.preferences with
+        {
+            desktopNotificationsEnabled = true,
+            desktopNotificationSoundEnabled = false,
+            mutedChatIds = Array.Empty<string>(),
+            timedChatMutes = Array.Empty<ChatMuteDeadline>(),
+        };
+        var unmutedChats = baseState.chatList.Select(c => c with { isMuted = false }).ToArray();
+        var prev = baseState with { call = null, preferences = basePrefs, chatList = unmutedChats };
+        var incoming = new CallSnapshot(false, 150000, 0, false, 1200000, "notify-call-1", peer, "Alex", "incoming", true, true, false, true, false, 0, null, null);
+        var enabled = prev with { call = incoming };
+
+        Check(AppManager.ShouldPostIncomingCallNotification(prev, enabled, appForeground: false, nowSecs: 1000),
+            "Background unmuted call with notifications enabled posts");
+        Check(!AppManager.ShouldPostIncomingCallNotification(prev, enabled, appForeground: true, nowSecs: 1000),
+            "Foreground app suppresses incoming call desktop toast");
+        Check(!AppManager.ShouldPostIncomingCallNotification(prev, enabled with { preferences = basePrefs with { desktopNotificationsEnabled = false } }, appForeground: false, nowSecs: 1000),
+            "Disabled desktop notifications suppress incoming call toast");
+        Check(!AppManager.ShouldPostIncomingCallNotification(prev, enabled with { chatList = unmutedChats.Select(c => c.chatId == peer ? c with { isMuted = true } : c).ToArray() }, appForeground: false, nowSecs: 1000),
+            "Muted chatList entry suppresses incoming call toast");
+        Check(!AppManager.ShouldPostIncomingCallNotification(prev, enabled with { preferences = basePrefs with { mutedChatIds = new[] { peer } } }, appForeground: false, nowSecs: 1000),
+            "mutedChatIds suppresses incoming call toast");
+        Check(!AppManager.ShouldPostIncomingCallNotification(prev, enabled with { preferences = basePrefs with { timedChatMutes = new[] { new ChatMuteDeadline(peer, 2000) } } }, appForeground: false, nowSecs: 1000),
+            "Active timed mute suppresses incoming call toast");
+        Check(AppManager.ShouldPostIncomingCallNotification(prev, enabled with { preferences = basePrefs with { timedChatMutes = new[] { new ChatMuteDeadline(peer, 500) } } }, appForeground: false, nowSecs: 1000),
+            "Expired timed mute allows incoming call toast");
+
+        var apply = typeof(AppManager).GetMethod("Apply", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var rev = manager.State.rev;
+        var wasVisible = window.IsVisible;
+        window.Hide();
+        try
+        {
+            notifications.Clear();
+            apply.Invoke(manager, new object[] { new AppUpdate.FullState(prev with {
+                rev = ++rev,
+                preferences = basePrefs with { desktopNotificationsEnabled = false },
+                call = incoming with { callId = "call-disabled" },
+            }) });
+            Check(notifications.Posted.Count == 0, "Disabled preference posts zero call notifications via Apply");
+
+            apply.Invoke(manager, new object[] { new AppUpdate.FullState(prev with {
+                rev = ++rev,
+                preferences = basePrefs with { mutedChatIds = new[] { peer } },
+                call = incoming with { callId = "call-muted" },
+            }) });
+            Check(notifications.Posted.Count == 0, "Muted chat posts zero call notifications via Apply");
+
+            apply.Invoke(manager, new object[] { new AppUpdate.FullState(prev with {
+                rev = ++rev,
+                preferences = basePrefs with { desktopNotificationSoundEnabled = false },
+                call = incoming with { callId = "call-silent" },
+            }) });
+            Check(notifications.Posted.Count == 1 && !notifications.Posted[0].PlaySound && notifications.Posted[0].Target.Kind == "call",
+                "Silent sound preference propagates playSound=false to call notification");
+
+            apply.Invoke(manager, new object[] { new AppUpdate.FullState(prev with {
+                rev = ++rev,
+                preferences = basePrefs with { desktopNotificationSoundEnabled = true },
+                call = incoming with { callId = "call-audible" },
+            }) });
+            Check(notifications.Posted.Count == 2 && notifications.Posted[1].PlaySound,
+                "Audible sound preference propagates playSound=true to call notification");
+
+            apply.Invoke(manager, new object[] { new AppUpdate.FullState(baseState with { rev = ++rev, call = null }) });
+            manager.Calls.Update(null);
+            notifications.Clear();
+        }
+        finally
+        {
+            if (wasVisible) window.Show();
+        }
     }
 
     private static void PumpUntil(Func<bool> ready)

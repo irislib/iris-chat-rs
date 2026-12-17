@@ -49,7 +49,11 @@ public sealed class ContactActions : StackPanel
         };
     }
 
-    private void Changed(object? sender, PropertyChangedEventArgs e) => Refresh();
+    private void Changed(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == nameof(AppManager.State))
+            Refresh();
+    }
 
     private void Refresh()
     {

@@ -28,20 +28,42 @@ internal fun activeNotificationChatIds(
             }
     }
 
+private val PUSH_CHAT_ID_KEYS =
+    listOf(
+        "chat_id",
+        "chatId",
+        "conversation_id",
+        "conversationId",
+        "thread_id",
+        "threadId",
+    )
+
+private val PUSH_GROUP_ID_KEYS =
+    listOf(
+        "group_id",
+        "groupId",
+        "group_chat_id",
+        "groupChatId",
+    )
+
+private val PUSH_SENDER_KEYS =
+    listOf(
+        "sender_pubkey",
+        "senderPubkey",
+        "author_pubkey",
+        "authorPubkey",
+    )
+
 internal fun pushNotificationChatCandidates(payload: JSONObject): Set<String> =
+    pushNotificationChatCandidates { key -> payload.optString(key) }
+
+internal fun pushNotificationChatCandidates(lookup: (String) -> String?): Set<String> =
     buildSet {
-        listOf(
-            "chat_id",
-            "chatId",
-            "conversation_id",
-            "conversationId",
-            "thread_id",
-            "threadId",
-        ).forEach { key ->
-            normalizedNotificationId(payload.optString(key))?.let(::add)
+        PUSH_CHAT_ID_KEYS.forEach { key ->
+            normalizedNotificationId(lookup(key).orEmpty())?.let(::add)
         }
-        listOf("group_id", "groupId", "group_chat_id", "groupChatId").forEach { key ->
-            normalizedNotificationId(payload.optString(key))?.let { groupId ->
+        PUSH_GROUP_ID_KEYS.forEach { key ->
+            normalizedNotificationId(lookup(key).orEmpty())?.let { groupId ->
                 if (groupId.startsWith(MOBILE_PUSH_GROUP_CHAT_PREFIX)) {
                     add(groupId)
                 } else {
@@ -49,10 +71,56 @@ internal fun pushNotificationChatCandidates(payload: JSONObject): Set<String> =
                 }
             }
         }
-        listOf("sender_pubkey", "senderPubkey", "author_pubkey", "authorPubkey").forEach { key ->
-            normalizedNotificationId(payload.optString(key))?.let(::add)
+        // Only fall back to sender/author identity when the payload does not
+        // name a chat or group; otherwise an open DM with a group member would
+        // falsely suppress that group's notifications.
+        if (isEmpty()) {
+            PUSH_SENDER_KEYS.forEach { key ->
+                normalizedNotificationId(lookup(key).orEmpty())?.let(::add)
+            }
         }
     }
+
+internal fun pushNotificationDeepLinkChatId(payload: JSONObject): String? =
+    pushNotificationDeepLinkChatId { key -> payload.optString(key) }
+
+/**
+ * Extracts the chat ID for notification-tap navigation, preserving original
+ * casing for `group:*` identifiers (which are case-sensitive in core).
+ */
+internal fun pushNotificationDeepLinkChatId(lookup: (String) -> String?): String? {
+    for (key in PUSH_CHAT_ID_KEYS) {
+        val raw = lookup(key)?.trim().orEmpty()
+        if (raw.isEmpty()) continue
+        return if (raw.startsWith(MOBILE_PUSH_GROUP_CHAT_PREFIX, ignoreCase = true)) {
+            val groupId = raw.substring(MOBILE_PUSH_GROUP_CHAT_PREFIX.length)
+            if (groupId.isEmpty()) continue
+            "$MOBILE_PUSH_GROUP_CHAT_PREFIX$groupId"
+        } else {
+            raw.lowercase(Locale.ROOT)
+        }
+    }
+    for (key in PUSH_GROUP_ID_KEYS) {
+        val raw = lookup(key)?.trim().orEmpty()
+        if (raw.isEmpty()) continue
+        val groupId =
+            if (raw.startsWith(MOBILE_PUSH_GROUP_CHAT_PREFIX, ignoreCase = true)) {
+                raw.substring(MOBILE_PUSH_GROUP_CHAT_PREFIX.length)
+            } else {
+                raw
+            }
+        if (groupId.isNotEmpty()) {
+            return "$MOBILE_PUSH_GROUP_CHAT_PREFIX$groupId"
+        }
+    }
+    for (key in PUSH_SENDER_KEYS) {
+        val raw = lookup(key)?.trim().orEmpty()
+        if (raw.isNotEmpty()) {
+            return raw.lowercase(Locale.ROOT)
+        }
+    }
+    return null
+}
 
 internal fun notificationChatIdMatches(
     activeChatId: String,

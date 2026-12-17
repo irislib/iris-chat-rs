@@ -33,7 +33,7 @@ internal static class ChatMuteMenu
         {
             var deadline = manager.Preferences.timedChatMutes.FirstOrDefault(mute => mute.chatId == chatId);
             var status = deadline == null ? "Muted always"
-                : $"Muted until {DateTimeOffset.FromUnixTimeSeconds((long)deadline.untilSecs).LocalDateTime:g}";
+                : $"Muted until {SafeUnixTime.FromUnixTimeSeconds(deadline.untilSecs).LocalDateTime:g}";
             items.Add(new MenuItem { Header = status, IsEnabled = false });
             Add("Unmute", () => manager.SetChatMuted(chatId, false));
         }

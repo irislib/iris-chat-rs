@@ -15,6 +15,7 @@ pub(crate) fn load_recent_messages_with_visibility(
     hidden_authors_json: Option<&str>,
     blocked_intervals_json: Option<&str>,
 ) -> anyhow::Result<Vec<PersistedMessage>> {
+    let now_secs = unix_now().get().min(i64::MAX as u64) as i64;
     let mut stmt = conn.prepare_cached(
         "SELECT chat_id, id, kind, author, author_owner_pubkey_hex, body, is_outgoing, created_at_secs, expires_at_secs,
 	                delivery, attachments_json, reactions_json, reactors_json, source_event_id,
@@ -26,6 +27,7 @@ pub(crate) fn load_recent_messages_with_visibility(
 	                    rowid AS storage_order
 	             FROM messages
 	             WHERE chat_id = ?1
+                     AND (expires_at_secs IS NULL OR expires_at_secs > ?5)
                      AND (?3 IS NULL OR kind != 'user' OR is_outgoing != 0 OR author_owner_pubkey_hex IS NULL
                           OR author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?3)))
                    AND (?4 IS NULL OR kind != 'user' OR is_outgoing != 0 OR NOT EXISTS (
@@ -45,7 +47,8 @@ pub(crate) fn load_recent_messages_with_visibility(
             chat_id,
             limit as i64,
             hidden_authors_json,
-            blocked_intervals_json
+            blocked_intervals_json,
+            now_secs
         ],
         persisted_message_from_row,
     )?;
@@ -74,6 +77,26 @@ pub(crate) fn load_messages_before_with_visibility(
     hidden_authors_json: Option<&str>,
     blocked_intervals_json: Option<&str>,
 ) -> anyhow::Result<Vec<PersistedMessage>> {
+    load_messages_before_inner(
+        conn,
+        chat_id,
+        before_message_id,
+        limit,
+        hidden_authors_json,
+        blocked_intervals_json,
+        Some(unix_now().get().min(i64::MAX as u64) as i64),
+    )
+}
+
+fn load_messages_before_inner(
+    conn: &rusqlite::Connection,
+    chat_id: &str,
+    before_message_id: &str,
+    limit: usize,
+    hidden_authors_json: Option<&str>,
+    blocked_intervals_json: Option<&str>,
+    min_expires_at_secs: Option<i64>,
+) -> anyhow::Result<Vec<PersistedMessage>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -96,6 +119,7 @@ pub(crate) fn load_messages_before_with_visibility(
 	                    m.rowid AS storage_order
 	             FROM messages m, anchor
 	             WHERE m.chat_id = ?1
+                   AND (?6 IS NULL OR m.expires_at_secs IS NULL OR m.expires_at_secs > ?6)
                    AND (?4 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR m.author_owner_pubkey_hex IS NULL
                         OR m.author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?4)))
                    AND (?5 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR NOT EXISTS (
@@ -123,7 +147,8 @@ pub(crate) fn load_messages_before_with_visibility(
             before_message_id,
             limit as i64,
             hidden_authors_json,
-            blocked_intervals_json
+            blocked_intervals_json,
+            min_expires_at_secs
         ],
         persisted_message_from_row,
     )?;
@@ -141,12 +166,15 @@ pub(crate) fn load_messages_around(
     before_limit: usize,
     after_limit: usize,
 ) -> anyhow::Result<Vec<PersistedMessage>> {
-    load_messages_around_with_visibility(
+    // Internal callers (mutations, expiry guards, receipts) inspect exact rows
+    // including already-expired ones to validate expiry boundaries.
+    load_messages_around_inner(
         conn,
         chat_id,
         message_id,
         before_limit,
         after_limit,
+        None,
         None,
         None,
     )
@@ -161,13 +189,37 @@ pub(crate) fn load_messages_around_with_visibility(
     hidden_authors_json: Option<&str>,
     blocked_intervals_json: Option<&str>,
 ) -> anyhow::Result<Vec<PersistedMessage>> {
-    let before = load_messages_before_with_visibility(
+    load_messages_around_inner(
+        conn,
+        chat_id,
+        message_id,
+        before_limit,
+        after_limit,
+        hidden_authors_json,
+        blocked_intervals_json,
+        Some(unix_now().get().min(i64::MAX as u64) as i64),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_messages_around_inner(
+    conn: &rusqlite::Connection,
+    chat_id: &str,
+    message_id: &str,
+    before_limit: usize,
+    after_limit: usize,
+    hidden_authors_json: Option<&str>,
+    blocked_intervals_json: Option<&str>,
+    min_expires_at_secs: Option<i64>,
+) -> anyhow::Result<Vec<PersistedMessage>> {
+    let before = load_messages_before_inner(
         conn,
         chat_id,
         message_id,
         before_limit,
         hidden_authors_json,
         blocked_intervals_json,
+        min_expires_at_secs,
     )?;
     let mut stmt = conn.prepare_cached(
         "WITH anchor AS (
@@ -183,6 +235,7 @@ pub(crate) fn load_messages_around_with_visibility(
                 m.delivery_trace_json, m.call_json, m.system_notice_owner_pubkey_hex, m.edit_history_json, m.deleted_for_everyone
          FROM messages m, anchor
          WHERE m.chat_id = ?1
+                   AND (?6 IS NULL OR m.expires_at_secs IS NULL OR m.expires_at_secs > ?6)
                    AND (?4 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR m.author_owner_pubkey_hex IS NULL
                         OR m.author_owner_pubkey_hex NOT IN (SELECT value FROM json_each(?4)))
                    AND (?5 IS NULL OR m.kind != 'user' OR m.is_outgoing != 0 OR NOT EXISTS (
@@ -209,7 +262,8 @@ pub(crate) fn load_messages_around_with_visibility(
             message_id,
             after_limit.saturating_add(1) as i64,
             hidden_authors_json,
-            blocked_intervals_json
+            blocked_intervals_json,
+            min_expires_at_secs
         ],
         persisted_message_from_row,
     )?;

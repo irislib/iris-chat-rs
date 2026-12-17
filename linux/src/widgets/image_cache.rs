@@ -7,7 +7,8 @@ use std::thread;
 use base64::Engine;
 use gtk::gdk;
 use gtk::glib;
-use gtk::prelude::ObjectExt;
+use gtk::glib::object::ObjectType;
+use gtk::prelude::{ObjectExt, WidgetExt};
 use iris_chat_core::{image_load_urls, AttachmentDownloadResult, PreferencesSnapshot};
 
 const MAX_HTTP_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -69,8 +70,41 @@ type ImageLoadCallback = Box<dyn FnOnce(Option<&[u8]>) + 'static>;
 
 thread_local! {
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static NEXT_REQUEST: Cell<u64> = const { Cell::new(0) };
+    static TARGET_REQUESTS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
     static WAITERS: RefCell<HashMap<String, Vec<ImageLoadCallback>>> = RefCell::new(HashMap::new());
     static TEXTURES: RefCell<HashMap<String, gdk::Texture>> = RefCell::new(HashMap::new());
+}
+
+fn register_target_request<W: WidgetExt + ObjectType>(widget: &W) -> (usize, u64) {
+    let key = widget.as_ptr() as usize;
+    let (request_id, first) = next_target_request(key);
+    if first {
+        widget.connect_destroy(move |_| {
+            clear_target_request(key);
+        });
+    }
+    (key, request_id)
+}
+
+fn next_target_request(key: usize) -> (u64, bool) {
+    let request_id = NEXT_REQUEST.with(|next| {
+        let id = next.get().wrapping_add(1);
+        next.set(id);
+        id
+    });
+    let first = TARGET_REQUESTS.with(|map| map.borrow_mut().insert(key, request_id).is_none());
+    (request_id, first)
+}
+
+fn target_request_is_current(key: usize, request_id: u64) -> bool {
+    TARGET_REQUESTS.with(|map| map.borrow().get(&key).copied() == Some(request_id))
+}
+
+fn clear_target_request(key: usize) {
+    TARGET_REQUESTS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
 }
 
 /// Called on the GTK thread when the current account is removed.
@@ -88,17 +122,20 @@ pub fn fetch_into_picture(
     urls: &[String],
     preferences: &PreferencesSnapshot,
 ) {
+    let (key, request_id) = register_target_request(picture);
     let picture = picture.downgrade();
     let current = picture.clone();
     fetch_texture(
         urls.to_vec(),
         original_redirect_source(original, preferences),
         Box::new(move |texture| {
-            if let Some(picture) = picture.upgrade() {
-                picture.set_paintable(Some(&texture));
+            if target_request_is_current(key, request_id) {
+                if let Some(picture) = picture.upgrade() {
+                    picture.set_paintable(Some(&texture));
+                }
             }
         }),
-        Rc::new(move || current.upgrade().is_some()),
+        Rc::new(move || current.upgrade().is_some() && target_request_is_current(key, request_id)),
     );
 }
 
@@ -117,6 +154,7 @@ pub fn fetch_proxied_into_avatar(
     preferences: &PreferencesSnapshot,
     size: u32,
 ) {
+    let (key, request_id) = register_target_request(avatar);
     let urls = image_load_urls(
         url.to_string(),
         preferences.clone(),
@@ -130,11 +168,13 @@ pub fn fetch_proxied_into_avatar(
         urls,
         original_redirect_source(url, preferences),
         Box::new(move |texture| {
-            if let Some(avatar) = avatar.upgrade() {
-                avatar.set_custom_image(Some(&texture));
+            if target_request_is_current(key, request_id) {
+                if let Some(avatar) = avatar.upgrade() {
+                    avatar.set_custom_image(Some(&texture));
+                }
             }
         }),
-        Rc::new(move || current.upgrade().is_some()),
+        Rc::new(move || current.upgrade().is_some() && target_request_is_current(key, request_id)),
     );
 }
 

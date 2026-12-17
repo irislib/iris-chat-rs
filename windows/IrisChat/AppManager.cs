@@ -51,7 +51,10 @@ public sealed partial class AppManager : INotifyPropertyChanged
     private readonly object _toastLock = new();
     private readonly object _clientDebugLogLock = new();
     private readonly List<ClientDebugLogEntry> _clientDebugLog = new();
+    private readonly HashSet<string> _pendingOutgoingFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _inFlightOutgoingFiles = new(StringComparer.OrdinalIgnoreCase);
     private string? _activeToast;
+    private long _toastGeneration;
     private DateTimeOffset _lastUserActivityUtc = DateTimeOffset.UtcNow;
 
     private AppState _state;
@@ -78,6 +81,8 @@ public sealed partial class AppManager : INotifyPropertyChanged
         _notifier = notifier ?? new SystemDesktopNotificationPoster();
         _notificationNavigation = new DesktopNotificationNavigation(dataDir);
         _cache = new HashtreeAttachmentCache(dataDir);
+        _cache.SweepOutgoing();
+        AudioMessagePlayback.SweepStaleTempDirectories();
         _ui = Application.Current.Dispatcher;
 
         _appVersion = typeof(AppManager).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
@@ -127,6 +132,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
     public DesktopNearbySnapshot NearbySnapshot => _nearbySnapshot;
 
     public HashtreeAttachmentCache AttachmentCache => _cache;
+    internal long ChatOpenVersion { get; private set; }
 
     // ───────────────────────────── navigation ─────────────────────────────────
 
@@ -198,7 +204,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
         try
         {
             var staged = _cache.StageOutgoing(sourceFilePath);
-            DispatchToRust(new AppAction.UploadProfilePicture(staged.Path));
+            TrackStagedOutgoing(DispatchToRust(new AppAction.UploadProfilePicture(staged.Path)), new[] { staged.Path });
         }
         catch
         {
@@ -210,6 +216,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
     {
         ResetHistoryPaging();
         Calls.Update(null);
+        AudioMessagePlayback.DisposeAll();
         _automaticRevocationLogoutInFlight = true;
         _logoutPersistBlocked = true;
         bool accountCleared;
@@ -242,6 +249,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
         {
             try { previousFfi.Shutdown(); } catch { }
         }
+        _pendingOutgoingFiles.Clear();
+        _inFlightOutgoingFiles.Clear();
+        _cache.SweepOutgoing();
         try { Directory.Delete(_dataDir, recursive: true); } catch { }
         Directory.CreateDirectory(_dataDir);
         _notificationNavigation.Invalidate();
@@ -266,6 +276,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
     {
         ResetHistoryPaging();
         Calls.Dispose();
+        AudioMessagePlayback.DisposeAll();
         StopDesktopUpdateChecks();
         StopNearbySafely(showToastOnFailure: false);
         try { _ffi.ShutdownAndWait(); }
@@ -273,6 +284,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
         {
             try { _ffi.Shutdown(); } catch { }
         }
+        _pendingOutgoingFiles.Clear();
+        _inFlightOutgoingFiles.Clear();
+        _cache.SweepOutgoing();
     }
 
     public void AppForegrounded()
@@ -364,6 +378,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
     {
         var trimmed = chatId.Trim();
         if (string.IsNullOrEmpty(trimmed)) return;
+        ChatOpenVersion++;
         _notificationNavigation.ClearPending();
         NavigateOptimistically(
             new Screen[] { new Screen.Chat(trimmed) },
@@ -442,16 +457,23 @@ public sealed partial class AppManager : INotifyPropertyChanged
     {
         var c = chatId.Trim();
         if (string.IsNullOrEmpty(c) || sourceFilePaths == null || sourceFilePaths.Count == 0) return;
+        var stagedPaths = new List<string>();
         try
         {
-            var staged = sourceFilePaths
-                .Select(p => _cache.StageOutgoing(p))
-                .Select(s => new OutgoingAttachment(s.Path, s.Filename))
-                .ToArray();
-            DispatchToRust(new AppAction.SendAttachments(c, staged, caption?.Trim() ?? string.Empty));
+            var staged = new List<OutgoingAttachment>(sourceFilePaths.Count);
+            foreach (var p in sourceFilePaths)
+            {
+                var item = _cache.StageOutgoing(p);
+                stagedPaths.Add(item.Path);
+                staged.Add(new OutgoingAttachment(item.Path, item.Filename));
+            }
+            TrackStagedOutgoing(
+                DispatchToRust(new AppAction.SendAttachments(c, staged.ToArray(), caption?.Trim() ?? string.Empty)),
+                stagedPaths);
         }
         catch
         {
+            _cache.RemoveOutgoing(stagedPaths);
             ShowToast("Attachment could not be opened");
         }
     }
@@ -462,7 +484,7 @@ public sealed partial class AppManager : INotifyPropertyChanged
     public async Task<bool> OpenAttachmentAsync(MessageAttachmentSnapshot attachment)
     {
         var generation = _cache.Generation;
-        var data = await DownloadAttachmentAsync(attachment).ConfigureAwait(false);
+        var data = await DownloadAttachmentAsync(attachment);
         if (!_cache.IsCurrent(generation)) return false;
         if (data == null) { ShowToast("Attachment could not be opened"); return false; }
         try
@@ -517,7 +539,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
             try
             {
                 var staged = _cache.StageOutgoing(sourcePicturePath);
-                DispatchToRust(new AppAction.CreateGroupWithPicture(n, members, staged.Path, staged.Filename));
+                TrackStagedOutgoing(
+                    DispatchToRust(new AppAction.CreateGroupWithPicture(n, members, staged.Path, staged.Filename)),
+                    new[] { staged.Path });
                 return;
             }
             catch
@@ -545,7 +569,9 @@ public sealed partial class AppManager : INotifyPropertyChanged
         try
         {
             var staged = _cache.StageOutgoing(sourceFilePath);
-            DispatchToRust(new AppAction.UpdateGroupPicture(groupId, staged.Path, staged.Filename));
+            TrackStagedOutgoing(
+                DispatchToRust(new AppAction.UpdateGroupPicture(groupId, staged.Path, staged.Filename)),
+                new[] { staged.Path });
         }
         catch
         {
@@ -692,10 +718,21 @@ public sealed partial class AppManager : INotifyPropertyChanged
                 var prev = _state;
                 var next = ReconcileHistory(prev, StateByReconcilingPendingNavigation(f.v1));
                 _state = next;
+                ReconcileOutgoingAttachments(prev, next);
                 Calls.Update(next.account != null ? next.call : null);
-                if (next.account != null && next.call?.phase == "incoming" && (prev.call?.callId != next.call.callId || prev.call.phase != "incoming"))
-                { try { _notifier.Post(next.call.peerName, next.call.videoCapable ? "Incoming video call" : "Incoming voice call",
-                    _notificationNavigation.Target(next.account!.publicKeyHex, next.call.chatId)); } catch { } }
+                var isAppForeground = Application.Current?.MainWindow?.IsActive ?? false;
+                if (ShouldPostIncomingCallNotification(prev, next, isAppForeground))
+                {
+                    try
+                    {
+                        _notifier.Post(
+                            next.call!.peerName,
+                            next.call.videoCapable ? "Incoming video call" : "Incoming voice call",
+                            _notificationNavigation.Target(next.account!.publicKeyHex, next.call.chatId) with { Kind = "call" },
+                            playSound: next.preferences.desktopNotificationSoundEnabled);
+                    }
+                    catch { }
+                }
                 _lastRevApplied = f.v1.rev;
                 if (next.account == null)
                 {
@@ -1103,6 +1140,78 @@ public sealed partial class AppManager : INotifyPropertyChanged
         }
     }
 
+    private void TrackStagedOutgoing(bool dispatched, IEnumerable<string> stagedPaths)
+    {
+        if (!dispatched)
+        {
+            _cache.RemoveOutgoing(stagedPaths);
+            return;
+        }
+        foreach (var path in stagedPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(path)) _pendingOutgoingFiles.Add(path);
+        }
+    }
+
+    private void ReconcileOutgoingAttachments(AppState prev, AppState next)
+    {
+        if (next.busy.uploadingAttachment)
+        {
+            if (_pendingOutgoingFiles.Count > 0)
+            {
+                foreach (var path in _pendingOutgoingFiles) _inFlightOutgoingFiles.Add(path);
+                _pendingOutgoingFiles.Clear();
+            }
+            return;
+        }
+        if (!prev.busy.uploadingAttachment) return;
+        if (_inFlightOutgoingFiles.Count > 0)
+        {
+            _cache.RemoveOutgoing(_inFlightOutgoingFiles);
+            _inFlightOutgoingFiles.Clear();
+        }
+        if (_pendingOutgoingFiles.Count == 0 && !next.busy.creatingGroup && !next.busy.updatingGroup)
+        {
+            _cache.SweepOutgoing();
+        }
+    }
+
+    internal static bool IsChatMuted(AppState state, string chatId, ulong? nowSecs = null)
+    {
+        if (string.IsNullOrWhiteSpace(chatId)) return false;
+        if (state.chatList != null && state.chatList.Any(chat =>
+                string.Equals(chat.chatId, chatId, StringComparison.OrdinalIgnoreCase) && chat.isMuted))
+        {
+            return true;
+        }
+        var prefs = state.preferences;
+        if (prefs.mutedChatIds != null && prefs.mutedChatIds.Contains(chatId, StringComparer.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (prefs.timedChatMutes != null && prefs.timedChatMutes.Length > 0)
+        {
+            var now = nowSecs ?? (ulong)Math.Max(0L, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (prefs.timedChatMutes.Any(mute =>
+                    string.Equals(mute.chatId, chatId, StringComparison.OrdinalIgnoreCase) && mute.untilSecs > now))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool ShouldPostIncomingCallNotification(AppState prev, AppState next, bool appForeground, ulong? nowSecs = null)
+    {
+        if (next.account == null || next.call?.phase != "incoming") return false;
+        var isNewIncoming = prev.call?.callId != next.call.callId || prev.call.phase != "incoming";
+        if (!isNewIncoming) return false;
+        if (!next.preferences.desktopNotificationsEnabled) return false;
+        if (appForeground) return false;
+        if (IsChatMuted(next, next.call.chatId, nowSecs)) return false;
+        return true;
+    }
+
     private void NotifyAll()
     {
         Notify(nameof(State));
@@ -1119,7 +1228,6 @@ public sealed partial class AppManager : INotifyPropertyChanged
         Notify(nameof(NetworkStatus));
         Notify(nameof(Preferences));
         Notify(nameof(Busy));
-        Notify(nameof(NearbySnapshot));
     }
 
     private bool DispatchToRust(
@@ -1168,19 +1276,30 @@ public sealed partial class AppManager : INotifyPropertyChanged
 
     public void ShowToast(string text)
     {
-        lock (_toastLock) _activeToast = text;
+        if (!_ui.CheckAccess())
+        {
+            _ui.BeginInvoke(new Action(() => ShowToast(text)));
+            return;
+        }
+        long generation;
+        lock (_toastLock)
+        {
+            _activeToast = text;
+            generation = ++_toastGeneration;
+        }
         Notify(nameof(ToastMessage));
 
-        var captured = text;
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        var timer = new DispatcherTimer(DispatcherPriority.Normal, _ui) { Interval = TimeSpan.FromSeconds(3) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
+            bool cleared;
             lock (_toastLock)
             {
-                if (_activeToast == captured) _activeToast = null;
+                cleared = _toastGeneration == generation;
+                if (cleared) _activeToast = null;
             }
-            Notify(nameof(ToastMessage));
+            if (cleared) Notify(nameof(ToastMessage));
         };
         timer.Start();
     }

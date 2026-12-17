@@ -728,24 +728,24 @@ struct ChatMessageRow: View, Equatable {
                                     onReact(emoji)
                                 },
                                 onShowFullReactionPicker: {
+                                    actionAfterDismiss = { showReactionPicker = true }
                                     showActionsSheet = false
-                                    showReactionPicker = true
                                 },
                                 onReply: {
                                     actionAfterDismiss = onReply
                                     showActionsSheet = false
                                 },
                                 onForward: {
+                                    actionAfterDismiss = onForward
                                     showActionsSheet = false
-                                    onForward()
                                 },
                                 onCopy: {
                                     showActionsSheet = false
                                     PlatformClipboard.setString(copyableMessageText(message))
                                 },
                                 onInfo: {
+                                    actionAfterDismiss = onInfo
                                     showActionsSheet = false
-                                    onInfo()
                                 },
                                 onDelete: {
                                     showActionsSheet = false

@@ -518,6 +518,25 @@ fn decrypt_mobile_push_notification_inner(
     )
 }
 
+pub(super) struct GroupSourceBinding<'a> {
+    sender: PublicKey,
+    event_pubkey: PublicKey,
+    engine: &'a ProtocolEngine,
+}
+
+impl GroupSourceBinding<'_> {
+    pub(super) fn matches(&self, chat_id: &str, sender_hex: &str) -> bool {
+        let Some(group_id) = chat_id.strip_prefix(GROUP_CHAT_PREFIX) else {
+            return false;
+        };
+        sender_hex.eq_ignore_ascii_case(&self.sender.to_hex())
+            && self
+                .engine
+                .group_sender_event_pubkeys_for_group(group_id)
+                .contains(&self.event_pubkey)
+    }
+}
+
 fn authenticated_group_mobile_push_resolution(
     payload_object: &serde_json::Map<String, serde_json::Value>,
     data_dir: &str,
@@ -527,12 +546,18 @@ fn authenticated_group_mobile_push_resolution(
     group_event: &Event,
 ) -> Option<MobilePushNotificationResolution> {
     let conn = open_lookup_connection(data_dir)?;
+    let binding = GroupSourceBinding {
+        sender: authenticated_sender,
+        event_pubkey: group_event.pubkey,
+        engine,
+    };
     if let Some(cached) = lookup_mobile_push_source_preview(
         &conn,
         data_dir,
         &group_event.id.to_hex(),
         &local_owner.to_hex(),
         true,
+        Some(&binding),
     ) {
         return Some(cached);
     }
@@ -730,6 +755,7 @@ fn lookup_mobile_push_preview(
         source_id.as_deref().unwrap_or(outer_event_id),
         owner_pubkey_hex,
         authenticated_group_source,
+        None,
     )
 }
 
@@ -741,6 +767,7 @@ fn lookup_mobile_push_source_preview(
     outer_event_id: &str,
     owner_pubkey_hex: &str,
     authenticated_group_source: bool,
+    group_binding: Option<&GroupSourceBinding<'_>>,
 ) -> Option<MobilePushNotificationResolution> {
     if let Some(control) = control_preview::lookup(
         conn,
@@ -748,6 +775,7 @@ fn lookup_mobile_push_source_preview(
         outer_event_id,
         owner_pubkey_hex,
         authenticated_group_source,
+        group_binding,
     ) {
         return Some(control);
     }
@@ -764,12 +792,16 @@ fn lookup_mobile_push_source_preview(
     if is_group_chat_id(&chat_id) && !authenticated_group_source {
         return Some(suppressed_resolution());
     }
+    let author_key = author_owner
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!is_group_chat_id(&chat_id)).then_some(chat_id.as_str()))
+        .unwrap_or(author_hex.as_str());
+    if group_binding.is_some_and(|binding| !binding.matches(&chat_id, author_key)) {
+        return Some(suppressed_resolution());
+    }
 
-    if block_policy::suppresses(
-        conn,
-        author_owner.as_deref().unwrap_or(&author_hex),
-        Some(created),
-    ) {
+    if block_policy::suppresses(conn, author_key, Some(created)) {
         return Some(suppressed_resolution());
     }
     if dismiss {
@@ -785,7 +817,7 @@ fn lookup_mobile_push_source_preview(
     if mention_policy::suppresses(conn, &chat_id, owner_pubkey_hex, &body, true) {
         return Some(suppressed_resolution());
     }
-    let sender_pubkey = nostr::PublicKey::parse(&author_hex).ok();
+    let sender_pubkey = nostr::PublicKey::parse(author_key).ok();
     let sender_name = sender_pubkey
         .as_ref()
         .and_then(|pubkey| lookup_owner_display_name(conn, pubkey))
@@ -887,6 +919,20 @@ fn lookup_owner_display_name(
     conn: &rusqlite::Connection,
     pubkey: &nostr::PublicKey,
 ) -> Option<String> {
+    if let Ok(resolved) = conn.query_row(
+        "SELECT COALESCE(
+            NULLIF(TRIM(nickname), ''),
+            NULLIF(TRIM(json_extract(contact_memory_json, '$.accepted_name')), ''),
+            NULLIF(TRIM(display_name), ''),
+            NULLIF(TRIM(name), '')
+         )
+         FROM owner_profiles
+         WHERE owner_pubkey_hex = ?1",
+        [pubkey.to_hex()],
+        |row| row.get::<_, Option<String>>(0),
+    ) {
+        return resolved.filter(|value| !value.is_empty());
+    }
     let (display_name, name): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT display_name, name FROM owner_profiles WHERE owner_pubkey_hex = ?1",
@@ -1089,17 +1135,7 @@ pub(in crate::core) fn open_lookup_connection(data_dir: &str) -> Option<rusqlite
 
 fn lookup_sender_display_name(data_dir: &str, sender: &nostr::PublicKey) -> Option<String> {
     let conn = open_lookup_connection(data_dir)?;
-    let (display_name, name): (Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT display_name, name FROM owner_profiles WHERE owner_pubkey_hex = ?1",
-            [sender.to_hex()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .ok()?;
-    display_name
-        .or(name)
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    lookup_owner_display_name(&conn, sender)
 }
 
 fn lookup_direct_thread_sender_name(data_dir: &str, sender: &nostr::PublicKey) -> Option<String> {

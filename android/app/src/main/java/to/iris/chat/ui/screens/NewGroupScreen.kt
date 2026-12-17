@@ -31,6 +31,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,16 +68,35 @@ fun NewGroupScreen(
     appManager: AppManager,
     appState: AppState,
 ) {
-    var step by remember { mutableStateOf(NewGroupStep.MEMBERS) }
+    var step by rememberSaveable { mutableStateOf(NewGroupStep.MEMBERS) }
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val nameFocusRequester = remember { FocusRequester() }
-    var name by remember { mutableStateOf("") }
-    var memberInput by remember { mutableStateOf("") }
-    var selectedOwners by remember { mutableStateOf(setOf<String>()) }
-    var groupPhoto by remember { mutableStateOf<PickedAttachment?>(null) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var memberInput by rememberSaveable { mutableStateOf("") }
+    var selectedOwners by rememberSaveable(
+        stateSaver = listSaver<Set<String>, String>(
+            save = { it.toList() },
+            restore = { it.toSet() },
+        ),
+    ) { mutableStateOf<Set<String>>(emptySet()) }
+    var groupPhoto by rememberSaveable(
+        stateSaver = listSaver<PickedAttachment?, String>(
+            save = { photo -> if (photo == null) emptyList() else listOf(photo.path, photo.filename) },
+            restore = { values -> if (values.size == 2) PickedAttachment(values[0], values[1]) else null },
+        ),
+    ) { mutableStateOf<PickedAttachment?>(null) }
     var showGroupPhotoSourceMenu by remember { mutableStateOf(false) }
-    var pendingCameraPhoto by remember { mutableStateOf<PendingCameraImage?>(null) }
+
+    fun replaceGroupPhoto(next: PickedAttachment?) {
+        val previous = groupPhoto
+        groupPhoto = next
+        if (previous != null && previous.path != next?.path) {
+            coroutineScope.launch(Dispatchers.IO) {
+                deleteCachedOutgoingAttachment(context.cacheDir, previous.path)
+            }
+        }
+    }
     val localOwner = appState.account?.publicKeyHex
     val existingDirectChats =
         appState.chatList.filter { it.kind == ChatKind.DIRECT && it.chatId != localOwner }
@@ -87,10 +108,13 @@ fun NewGroupScreen(
                 return@rememberLauncherForActivityResult
             }
             coroutineScope.launch {
-                groupPhoto =
+                val picked =
                     withContext(Dispatchers.IO) {
                         copyAttachmentToCache(context, uri)
                     }
+                if (picked != null) {
+                    replaceGroupPhoto(picked)
+                }
             }
         }
     val pictureLibraryPicker =
@@ -99,26 +123,19 @@ fun NewGroupScreen(
                 return@rememberLauncherForActivityResult
             }
             coroutineScope.launch {
-                groupPhoto =
+                val picked =
                     withContext(Dispatchers.IO) {
                         copyAttachmentToCache(context, uri)
                     }
+                if (picked != null) {
+                    replaceGroupPhoto(picked)
+                }
             }
         }
-    val pictureCameraPicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { didTakePhoto ->
-            val pending = pendingCameraPhoto
-            pendingCameraPhoto = null
-            if (didTakePhoto && pending != null) {
-                groupPhoto = pending.attachment
-            }
+    val takeGroupPhoto =
+        rememberCameraPhotoLauncher { photo ->
+            replaceGroupPhoto(photo)
         }
-
-    fun takeGroupPhoto() {
-        val pending = createPendingCameraImage(context) ?: return
-        pendingCameraPhoto = pending
-        pictureCameraPicker.launch(pending.uri)
-    }
 
     LaunchedEffect(step) {
         if (step == NewGroupStep.DETAILS) {
@@ -279,7 +296,7 @@ fun NewGroupScreen(
                                 )
                                 IrisSecondaryButton(
                                     text = "Remove",
-                                    onClick = { groupPhoto = null },
+                                    onClick = { replaceGroupPhoto(null) },
                                     modifier = Modifier.testTag("newGroupRemovePhotoButton"),
                                 )
                             }

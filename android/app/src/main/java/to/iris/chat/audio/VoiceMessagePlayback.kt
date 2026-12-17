@@ -87,12 +87,12 @@ internal class VoiceMessagePlayback(
                 native.setDataSource(candidate.path)
                 native.setOnPreparedListener {
                     if (player !== it || !loading) return@setOnPreparedListener
-                    duration = it.duration / 1000f
+                    duration = normalizedPlaybackDurationSeconds(it.duration)
                     prepared = true
                     start()
                 }
                 native.setOnCompletionListener {
-                    if (player === it) { pause(); elapsed = duration }
+                    if (player === it) { pause(); elapsed = duration.coerceAtLeast(0f) }
                 }
                 native.setOnErrorListener { media, _, _ ->
                     if (player === media) fail()
@@ -111,14 +111,18 @@ internal class VoiceMessagePlayback(
         if (callActive || closed) { pause(); return }
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { fail(); return }
         try {
-            if (elapsed >= duration - 0.05f) seek(0f)
+            if (shouldResetBeforeStart(elapsed, duration)) seek(0f)
             native.playbackParams = PlaybackParams().setSpeed(rate).setPitch(1f)
             native.start()
             loading = false
             playing = true
             ticker?.cancel()
             ticker = scope.launch {
-                while (playing) { elapsed = native.currentPosition / 1000f; delay(100) }
+                while (playing) {
+                    val positionMs = native.currentPosition
+                    if (positionMs >= 0) elapsed = positionMs / 1000f
+                    delay(100)
+                }
             }
         } catch (_: Exception) { fail() }
     }
@@ -133,9 +137,10 @@ internal class VoiceMessagePlayback(
     }
 
     fun seek(seconds: Float) {
-        if (!prepared || !seconds.isFinite()) return
-        elapsed = seconds.coerceIn(0f, duration)
-        player?.seekTo((elapsed * 1000).toLong(), MediaPlayer.SEEK_CLOSEST)
+        if (!prepared) return
+        val target = clampedSeekSeconds(seconds, duration) ?: return
+        elapsed = target
+        runCatching { player?.seekTo((elapsed * 1000).toLong(), MediaPlayer.SEEK_CLOSEST) }
     }
 
     fun cycleRate() {
@@ -166,4 +171,15 @@ internal class VoiceMessagePlayback(
             }
         }
     }
+}
+
+internal fun normalizedPlaybackDurationSeconds(durationMs: Int): Float =
+    if (durationMs > 0) durationMs / 1000f else 0f
+
+internal fun shouldResetBeforeStart(elapsedSeconds: Float, durationSeconds: Float): Boolean =
+    durationSeconds > 0f && elapsedSeconds >= durationSeconds - 0.05f
+
+internal fun clampedSeekSeconds(seconds: Float, durationSeconds: Float): Float? {
+    if (!seconds.isFinite() || durationSeconds <= 0f) return null
+    return seconds.coerceIn(0f, durationSeconds)
 }

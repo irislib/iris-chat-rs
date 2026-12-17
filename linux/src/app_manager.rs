@@ -506,7 +506,7 @@ impl AppManager {
             .stage(chat_id, attachment);
     }
 
-    pub fn stage_clipboard_image(&self, chat_id: &str, file: tempfile::NamedTempFile) {
+    pub fn stage_clipboard_image(&self, chat_id: &str, file: tempfile::TempPath) {
         self.staged_attachments
             .borrow_mut()
             .stage_image(chat_id, file);
@@ -732,6 +732,19 @@ impl AppManager {
         )
     }
 
+    pub fn should_alert_for_call(&self, chat_id: &str) -> bool {
+        let state = self.local_state.borrow();
+        if !state.preferences.desktop_notifications_enabled {
+            return false;
+        }
+        let chat_is_muted = state
+            .chat_list
+            .iter()
+            .find(|chat| chat.chat_id == chat_id)
+            .is_some_and(|chat| chat.is_muted);
+        !chat_is_muted
+    }
+
     fn open_pending_notification_chat(&self) {
         let state = self.current_state();
         if state.account.as_ref().is_some_and(|account| {
@@ -778,6 +791,9 @@ impl AppManager {
                 }
                 self.last_rev_applied.set(rev);
                 *self.local_state.borrow_mut() = reconciled.clone();
+                self.staged_attachments.borrow_mut().reconcile_busy(
+                    reconciled.busy.uploading_attachment || reconciled.busy.sending_message,
+                );
                 self.user_profile_bindings
                     .borrow_mut()
                     .retain_mut(|binding| binding.refresh(self, &reconciled));
@@ -1013,7 +1029,6 @@ impl AppManager {
             self.stop_nearby_safely(true);
         }
         self.dispatch_to_rust(AppAction::SetNearbyLanEnabled { enabled }, false);
-        self.notify_nearby_watchers();
     }
 
     pub fn export_support_bundle_json(&self) -> String {

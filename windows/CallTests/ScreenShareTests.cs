@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Threading;
 using IrisChat;
 using IrisChat.Bindings;
+using Windows.Graphics;
 using Windows.Graphics.Capture;
 
 internal static class ScreenShareTests
@@ -41,7 +42,18 @@ internal static class ScreenShareTests
             Check(!calls.Visible && !calls.ChoosingScreen && !calls.SharingScreen, "Hangup invalidates pending picker");
             Check(typeof(CallController).GetField("_media", Hidden)!.GetValue(calls) == null, "Late picker cannot recreate media");
             calls.Update(null);
-            Console.WriteLine("PASS: screen picker cancel, unavailable capture, preserved audio/camera and late-result hangup");
+            var initial = new SizeInt32 { Width = 1280, Height = 720 };
+            var resized = new SizeInt32 { Width = 1920, Height = 1080 };
+            var zero = new SizeInt32 { Width = 0, Height = 720 };
+            Check(ScreenCapture.DecideFrameAction(initial, resized, now: 10, lastFrame: 9, frequency: 1000) == ScreenCapture.FrameAction.Recreate,
+                "Resize must recreate frame pool even inside 15 fps throttle window");
+            Check(ScreenCapture.DecideFrameAction(initial, initial, now: 10, lastFrame: 9, frequency: 1000) == ScreenCapture.FrameAction.Skip,
+                "Same-size frame inside throttle window is skipped");
+            Check(ScreenCapture.DecideFrameAction(initial, zero, now: 1000, lastFrame: 0, frequency: 1000) == ScreenCapture.FrameAction.Skip,
+                "Zero-dimension frame is skipped");
+            Check(ScreenCapture.DecideFrameAction(initial, initial, now: 100, lastFrame: 0, frequency: 1000) == ScreenCapture.FrameAction.Capture,
+                "Same-size frame past throttle interval is captured");
+            Console.WriteLine("PASS: screen picker cancel, unavailable capture, preserved audio/camera, resize throttling and late-result hangup");
         }
         finally { picker.SetValue(calls, originalPicker); timer.Start(); }
     }

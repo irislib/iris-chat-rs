@@ -125,6 +125,19 @@ final class IrisMessageTextView: NSTextView {
     weak var messageSelection: IrisDesktopMessageSelection?
     var messageID: String?
 
+    static func shouldContinueDragTracking(
+        window: NSWindow,
+        currentWindow: NSWindow?,
+        pressedMouseButtons: Int = NSEvent.pressedMouseButtons,
+        appIsActive: Bool = NSApp.isActive,
+        windowIsVisible: Bool? = nil
+    ) -> Bool {
+        currentWindow === window
+            && (pressedMouseButtons & 1) != 0
+            && appIsActive
+            && (windowIsVisible ?? window.isVisible)
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let selection = messageSelection, let id = messageID, let window,
               event.clickCount == 1 else {
@@ -138,21 +151,62 @@ final class IrisMessageTextView: NSTextView {
         if !extending { selection.clear() }
 
         // Leave clicks (including links) and native double/triple clicks to AppKit.
-        // Peek first: once dragging starts, the conversation owns the gesture.
-        if !extending, let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp],
-            until: .distantFuture, inMode: .eventTracking, dequeue: false), next.type == .leftMouseUp {
-            super.mouseDown(with: event)
-            return
+        // Peek with a bounded interval so Cmd+Tab / Mission Control / lost mouse-up
+        // cannot block the main thread indefinitely.
+        if !extending {
+            while true {
+                if let next = window.nextEvent(
+                    matching: [.leftMouseDragged, .leftMouseUp],
+                    until: Date(timeIntervalSinceNow: 1.0 / 30),
+                    inMode: .eventTracking,
+                    dequeue: false
+                ) {
+                    if next.type == .leftMouseUp {
+                        super.mouseDown(with: event)
+                        return
+                    }
+                    break
+                }
+                if let appEvent = window.nextEvent(
+                    matching: .appKitDefined,
+                    until: .distantPast,
+                    inMode: .eventTracking,
+                    dequeue: true
+                ) {
+                    NSApp.sendEvent(appEvent)
+                    if appEvent.subtype == .applicationDeactivated {
+                        return
+                    }
+                }
+                if !Self.shouldContinueDragTracking(window: window, currentWindow: self.window) {
+                    return
+                }
+            }
         }
         window.makeFirstResponder(self)
         setSelectedRange(NSRange(location: start.id == id ? start.offset : 0, length: 0))
         var point = event.locationInWindow
         while true {
-            let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp],
-                until: Date(timeIntervalSinceNow: 1.0 / 30), inMode: .eventTracking, dequeue: true)
+            let next = window.nextEvent(
+                matching: [.leftMouseDragged, .leftMouseUp, .appKitDefined],
+                until: Date(timeIntervalSinceNow: 1.0 / 30),
+                inMode: .eventTracking,
+                dequeue: true
+            )
+            if let next, next.type == .appKitDefined {
+                NSApp.sendEvent(next)
+                if next.subtype == .applicationDeactivated
+                    || !Self.shouldContinueDragTracking(window: window, currentWindow: self.window) {
+                    break
+                }
+                continue
+            }
             if let next { point = next.locationInWindow }
             if let end = selection.position(at: point, in: window) { selection.select(from: start, to: end) }
             if next?.type == .leftMouseUp || self.window !== window { break }
+            if next == nil, !Self.shouldContinueDragTracking(window: window, currentWindow: self.window) {
+                break
+            }
             if let scroll = enclosingScrollView {
                 let clip = scroll.contentView
                 let cursor = clip.convert(point, from: nil)

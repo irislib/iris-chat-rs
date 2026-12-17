@@ -47,6 +47,7 @@ internal static class Program
         column.Children.Add(firstBubble); column.Children.Add(Bubble(outgoing, true));
         try
         {
+            TestTempCleanup(output, bytes);
             window.Show(); PumpUntil(() => incoming.IsLoaded && outgoing.IsLoaded);
             Check(downloads == 0, "No download before Play");
             Check(AudioMessagePlayback.IsAudio(false, "Voice.M4A"), "Old messages are recognized by extension");
@@ -148,6 +149,38 @@ internal static class Program
             viewer.Close();
             if (previousClipboard != null) Clipboard.SetDataObject(previousClipboard, true);
             else Clipboard.Clear();
+        }
+    }
+
+    private static void TestTempCleanup(string output, byte[] bytes)
+    {
+        var tempRoot = Path.Combine(output, "audio-temp-sweep-" + Guid.NewGuid().ToString("N"));
+        var stale = Path.Combine(tempRoot, "iris-audio-stale");
+        var unrelated = Path.Combine(tempRoot, "keep-me");
+        Directory.CreateDirectory(stale);
+        File.WriteAllBytes(Path.Combine(stale, "audio.m4a"), new byte[] { 1, 2, 3 });
+        Directory.CreateDirectory(unrelated);
+        try
+        {
+            AudioMessagePlayback.SweepStaleTempDirectories(tempRoot);
+            Check(!Directory.Exists(stale), "Startup sweep removes stale iris-audio-* temp directories");
+            Check(Directory.Exists(unrelated), "Startup sweep preserves unrelated directories");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+        }
+
+        var playback = AudioMessagePlayback.Attach("dispose-all-test", "voice.m4a", () => Task.FromResult<byte[]?>(bytes));
+        var load = playback.PlayAsync();
+        PumpUntil(() => load.IsCompleted);
+        var dirField = typeof(AudioMessagePlayback).GetField("_directory", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var createdDir = dirField.GetValue(playback) as string;
+        AudioMessagePlayback.DisposeAll();
+        Check(!playback.IsPlaying && !playback.IsLoading, "DisposeAll stops active playback");
+        if (!string.IsNullOrEmpty(createdDir))
+        {
+            Check(!Directory.Exists(createdDir), "DisposeAll deletes decrypted audio temp directory");
         }
     }
 

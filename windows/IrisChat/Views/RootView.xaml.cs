@@ -35,9 +35,13 @@ public partial class RootView : UserControl
 
     private void OnManagerChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(AppManager.UpdateView) or nameof(AppManager.AutoInstallUpdates))
-            return;
-        Refresh();
+        if (string.IsNullOrEmpty(e.PropertyName)
+            || e.PropertyName is nameof(AppManager.State)
+                or nameof(AppManager.ToastMessage)
+                or nameof(AppManager.BootstrapInFlight))
+        {
+            Refresh();
+        }
     }
 
     private void Refresh()

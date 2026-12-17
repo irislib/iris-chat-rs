@@ -405,7 +405,7 @@ impl AppCore {
         for (author_hex, author_message_ids) in
             self.group_receipt_message_ids_by_author(chat_id, message_ids)
         {
-            if author_hex == local_owner_hex {
+            if author_hex == local_owner_hex || self.is_owner_blocked(&author_hex) {
                 continue;
             }
             let Ok(author) = PublicKey::parse(&author_hex) else {
@@ -461,7 +461,7 @@ impl AppCore {
         message_ids: Vec<String>,
         group_id: Option<&str>,
     ) {
-        if message_ids.is_empty() {
+        if message_ids.is_empty() || self.is_owner_blocked(&peer.to_hex()) {
             return;
         }
         let Some(unsigned) =

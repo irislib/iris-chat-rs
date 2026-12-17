@@ -83,7 +83,11 @@ import to.iris.chat.rust.SearchResultSnapshot
 import to.iris.chat.rust.downloadHashtreeAttachment
 import to.iris.chat.rust.optimisticPushScreenStack
 import to.iris.chat.rust.pendingNavigationSettled
+import to.iris.chat.nearby.hasBluetoothPermission
 import to.iris.chat.push.AndroidMobilePushRuntime
+import to.iris.chat.rust.DirectFileTransferStatus
+import to.iris.chat.ui.screens.deleteCachedOutgoingAttachment
+import to.iris.chat.ui.screens.pruneTemporaryAttachmentCache
 import to.iris.chat.update.AndroidSelfUpdateManager
 private const val ACTIVE_CHAT_SEEN_IDLE_LIMIT_SECS = 5 * 60L
 
@@ -261,6 +265,12 @@ class AppManager(
                 restoreSessionFromSecureStore()
             }
         }
+        applicationScope.launch(ioDispatcher) {
+            pruneTemporaryAttachmentCache(
+                cacheDir = appContext.cacheDir,
+                protectedPaths = activeTemporaryAttachmentPaths(),
+            )
+        }
     }
 
     fun createAccount() {
@@ -398,6 +408,7 @@ class AppManager(
         mutableAppForegrounded.value = true
         mutableForegroundedAtSecs.value = currentTimeSeconds()
         recordUserActivity()
+        syncFipsBleEnabled(mutableState.value)
         rust.setBackgroundMode(false)
         selfUpdateManager.startAutomaticChecks()
         dispatchToRust(AppAction.AppForegrounded, showsToastOnFailure = false)
@@ -416,6 +427,10 @@ class AppManager(
         selfUpdateManager.stopAutomaticChecks()
         dispatchToRust(AppAction.AppBackgrounded, showsToastOnFailure = false)
         suspendBackgroundNetworkIfIdle()
+    }
+
+    fun refreshNearbyPermissions() {
+        syncFipsBleEnabled(mutableState.value)
     }
 
     fun setGooglePushAvailable(available: Boolean) {
@@ -781,7 +796,9 @@ class AppManager(
         if (trimmedText.isEmpty() && outgoing.isEmpty()) {
             return
         }
+        val previous = mutablePendingShare.value
         mutablePendingShare.value = PendingShare(trimmedText, outgoing, shortcutId = shortcutId)
+        deleteReplacedPendingShareFiles(previous, keepPaths = outgoing.map { it.filePath }.toSet())
         if (shortcutId == null) dispatchToRust(AppAction.UpdateScreenStack(emptyList()))
         routePendingShareShortcut()
     }
@@ -816,7 +833,7 @@ class AppManager(
         val share = mutablePendingShare.value?.takeIf { it.targetChatId == chatId } ?: return null
         val snapshot = mutableState.value
         if (ShareShortcutState.from(snapshot).recipients.none { it.chatId == chatId }) return null
-        clearPendingShare()
+        clearPendingShare(deleteStagedFiles = false)
         return share
     }
 
@@ -825,12 +842,49 @@ class AppManager(
         if (trimmedText.isEmpty()) {
             return
         }
+        val previous = mutablePendingShare.value
         mutablePendingShare.value = PendingShare(trimmedText, emptyList(), isForward = true)
+        deleteReplacedPendingShareFiles(previous, keepPaths = emptySet())
     }
 
-    fun clearPendingShare() {
+    fun clearPendingShare(deleteStagedFiles: Boolean = true) {
+        val previous = mutablePendingShare.value
         mutablePendingShare.value = null
+        if (deleteStagedFiles) {
+            deleteReplacedPendingShareFiles(previous, keepPaths = emptySet())
+        }
     }
+
+    private fun deleteReplacedPendingShareFiles(
+        previous: PendingShare?,
+        keepPaths: Set<String>,
+    ) {
+        val paths =
+            previous
+                ?.attachments
+                .orEmpty()
+                .map { it.filePath }
+                .filter { it.isNotBlank() && it !in keepPaths }
+        if (paths.isEmpty()) return
+        applicationScope.launch(ioDispatcher) {
+            paths.forEach { path -> deleteCachedOutgoingAttachment(appContext.cacheDir, path) }
+        }
+    }
+
+    private fun activeTemporaryAttachmentPaths(): Set<String> =
+        buildSet {
+            mutablePendingShare.value?.attachments.orEmpty().forEach { add(it.filePath) }
+            mutableState.value.currentChat?.messages.orEmpty().forEach { message ->
+                val transfer = message.directTransfer ?: return@forEach
+                val active =
+                    transfer.status == DirectFileTransferStatus.OFFERED ||
+                        transfer.status == DirectFileTransferStatus.CONNECTING ||
+                        transfer.status == DirectFileTransferStatus.TRANSFERRING
+                if (active) {
+                    transfer.files.mapNotNull { it.localPath }.forEach(::add)
+                }
+            }
+        }
 
     fun sendPendingShareToChat(chatId: String) {
         sendPendingShareToChats(listOf(chatId))
@@ -850,7 +904,7 @@ class AppManager(
             }
         }
         openChat(targets.first())
-        clearPendingShare()
+        clearPendingShare(deleteStagedFiles = false)
     }
 
     fun sendText(
@@ -1972,16 +2026,23 @@ class AppManager(
     private fun String.cleanDeviceLabelPart(): String =
         trim().replace(Regex("\\s+"), " ")
 
+    private fun syncFipsBleEnabled(snapshot: AppState) {
+        rust.setFipsBleEnabled(
+            shouldEnableFipsBle(
+                sdkInt = Build.VERSION.SDK_INT,
+                hasAccount = snapshot.account != null,
+                nearbyEnabled = snapshot.preferences.nearbyEnabled,
+                nearbyBluetoothEnabled = snapshot.preferences.nearbyBluetoothEnabled,
+                hasBluetoothPermission = hasBluetoothPermission(appContext),
+            ),
+            nearbyLanEnabled = snapshot.preferences.nearbyLanEnabled,
+        )
+    }
+
     private fun publishState(snapshot: AppState) {
         signer.onAppState(snapshot)
         IrisDebugLog.enabled = snapshot.preferences.debugLoggingEnabled
-        rust.setFipsBleEnabled(
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                snapshot.account != null &&
-                snapshot.preferences.nearbyEnabled &&
-                snapshot.preferences.nearbyBluetoothEnabled,
-            nearbyLanEnabled = snapshot.preferences.nearbyLanEnabled,
-        )
+        syncFipsBleEnabled(snapshot)
         mutableState.value = snapshot
         if (snapshot.account != null && googlePushAvailable) readNotificationCleanup.schedule {
             (cachedAccountBundle ?: loadPersistedBundle())?.let { bundle ->
@@ -2116,11 +2177,7 @@ class AppManager(
         ): String = to.iris.chat.ui.screens.boundedAttachmentCacheName(nhash, filename)
 
         fun safeAttachmentCacheComponent(value: String): String =
-            value
-                .split('/', '\\', ':')
-                .joinToString("-")
-                .trim()
-                .ifEmpty { "attachment" }
+            to.iris.chat.ui.screens.safeAttachmentCacheComponent(value)
 
         fun appVersion(context: Context): String =
             runCatching {
@@ -2161,3 +2218,16 @@ class AppManager(
         }
     }
 }
+
+internal fun shouldEnableFipsBle(
+    sdkInt: Int,
+    hasAccount: Boolean,
+    nearbyEnabled: Boolean,
+    nearbyBluetoothEnabled: Boolean,
+    hasBluetoothPermission: Boolean,
+): Boolean =
+    sdkInt >= Build.VERSION_CODES.Q &&
+        hasAccount &&
+        nearbyEnabled &&
+        nearbyBluetoothEnabled &&
+        hasBluetoothPermission

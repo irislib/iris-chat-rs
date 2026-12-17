@@ -62,13 +62,17 @@ impl AppCore {
         message_id: &str,
         record: Option<&DeviceSyncRecord>,
     ) -> anyhow::Result<()> {
-        let source_event_id = self.threads.get(chat_id).and_then(|thread| {
-            thread
-                .messages
-                .iter()
-                .find(|m| m.id == message_id)
-                .and_then(|m| m.source_event_id.clone())
-        });
+        let (source_event_id, deleted_offer_id) = self
+            .threads
+            .get(chat_id)
+            .and_then(|thread| thread.messages.iter().find(|m| m.id == message_id))
+            .map(|m| {
+                (
+                    m.source_event_id.clone(),
+                    m.direct_transfer.as_ref().map(|t| t.id.clone()),
+                )
+            })
+            .unwrap_or((None, None));
         let entry = record.map(|r| self.sync_record_entry(r)).transpose()?;
         let removed_unread = self.app_store.remove_message_for_me(
             chat_id,
@@ -87,6 +91,10 @@ impl AppCore {
             thread.unread_count = thread
                 .unread_count
                 .saturating_sub(u64::from(removed_unread));
+        }
+        if deleted_offer_id.is_some() {
+            let retain_offer_ids = self.surviving_direct_file_offer_ids(chat_id);
+            self.delete_direct_files_for_chat(chat_id, Some(&retain_offer_ids));
         }
         Ok(())
     }

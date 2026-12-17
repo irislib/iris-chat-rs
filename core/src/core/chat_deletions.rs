@@ -95,7 +95,10 @@ impl AppCore {
                     .retain(|message| message.created_at_secs > deleted_at);
                 thread.unread_count = thread.unread_count.min(thread.messages.len() as u64);
             }
+            let retain_offer_ids = self.surviving_direct_file_offer_ids(chat_id);
+            self.delete_direct_files_for_chat(chat_id, Some(&retain_offer_ids));
         } else {
+            self.delete_direct_files_for_chat(chat_id, None);
             self.threads.remove(chat_id);
             self.chat_message_ttl_seconds.remove(chat_id);
             self.preferences.muted_chat_ids.retain(|id| id != chat_id);
@@ -126,5 +129,100 @@ impl AppCore {
         }
         self.mark_mobile_push_dirty();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn deleting_chat_removes_direct_file_records_and_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = AppCore::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(RwLock::new(AppState::empty())),
+        );
+        core.preferences.nostr_relay_urls.clear();
+        core.start_primary_session(Keys::generate(), Keys::generate(), false, false)
+            .unwrap();
+
+        let peer_owner = Keys::generate().public_key().to_hex();
+        let now_secs = unix_now().get();
+        core.ensure_thread_record(&peer_owner, now_secs);
+
+        let transfer_id = "aa".repeat(16);
+        let staging_dir = dir
+            .path()
+            .join("direct-files")
+            .join(&transfer_id)
+            .join("send");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let staged_file = staging_dir.join("0-secret.txt");
+        std::fs::write(&staged_file, b"sensitive").unwrap();
+
+        let device_hex = core
+            .logged_in
+            .as_ref()
+            .unwrap()
+            .device_keys
+            .public_key()
+            .to_hex();
+        let local_owner = core
+            .logged_in
+            .as_ref()
+            .unwrap()
+            .owner_pubkey
+            .to_hex();
+        let record_json = serde_json::json!({
+            "chat_id": peer_owner,
+            "wire": "iris-direct-file-v1:placeholder",
+            "offer": {
+                "id": transfer_id,
+                "token": "bb".repeat(32),
+                "owner": local_owner,
+                "recipient": peer_owner,
+                "device": device_hex,
+                "caption": "",
+                "expires_at_secs": now_secs + 3600,
+                "files": [{ "filename": "secret.txt", "size_bytes": 9, "sha256": "cc".repeat(32) }]
+            },
+            "is_sender": true,
+            "waiting_for_devices": false,
+            "status": crate::DirectFileTransferStatus::Offered,
+            "paths": [staged_file.to_string_lossy().into_owned()],
+            "peer": null,
+            "transferred": 0,
+            "error": null
+        })
+        .to_string();
+        core.app_store
+            .shared()
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO direct_file_transfers(id, record_json) VALUES(?1, ?2)",
+                params![transfer_id, record_json],
+            )
+            .unwrap();
+
+        assert!(core.apply_chat_deletion(&peer_owner, now_secs + 10));
+        assert!(!staging_dir.exists());
+        assert!(!dir.path().join("direct-files").join(&transfer_id).exists());
+        let remaining: i64 = core
+            .app_store
+            .shared()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM direct_file_transfers WHERE id=?1",
+                [&transfer_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

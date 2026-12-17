@@ -174,7 +174,7 @@ private suspend fun openDirectFile(context: Context, file: DirectFileSnapshot, s
             val source = File(requireNotNull(file.localPath))
             check(source.isFile)
             val directory = File(context.cacheDir, "attachments/direct-${UUID.randomUUID()}").apply { mkdirs() }
-            val name = File(file.filename.replace('\\', '/')).name.ifBlank { "file" }
+            val name = boundedAttachmentCacheName(UUID.randomUUID().toString(), file.filename.ifBlank { "file" })
             source.copyTo(File(directory, name))
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output)
