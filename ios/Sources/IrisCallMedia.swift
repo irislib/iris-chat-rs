@@ -13,8 +13,11 @@ protocol IrisCallMediaHandling: AnyObject {
     func adapt(targetBitrate: UInt32, keyFrameGeneration: UInt32)
     func receive(callID: String, kind: UInt8, sequence: UInt32, timestampUs: UInt64, keyFrame: Bool, data: Data)
     func stop()
-#if os(macOS)
+#if os(iOS)
+    func flipCamera()
+#elseif os(macOS)
     func setAudioDevices(_ selection: IrisMacAudioDeviceSelection, completion: @escaping (Bool) -> Void)
+    func setCameraDevice(_ id: String, completion: @escaping (Bool) -> Void)
     func setScreenSharing(_ enabled: Bool)
     func captureScreenFrame(callID: String, pixel: CVPixelBuffer, timestamp: UInt64)
 #endif
@@ -46,8 +49,11 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
     private var keyFrameGeneration: UInt32 = 0
     private var ready = false
     private var receivedVideo = false
-#if os(macOS)
+#if os(iOS)
+    private var cameraPosition: AVCaptureDevice.Position = .front
+#elseif os(macOS)
     private var audioDevices = IrisMacAudioDeviceSelection()
+    private var cameraDeviceID = ""
     private var screenSharing = false
     private var lastScreenFrame: CVPixelBuffer?
     private let screenFrameSlots = DispatchSemaphore(value: 2)
@@ -141,7 +147,13 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
 #if os(macOS)
                 useCamera = useCamera && !self.screenSharing
 #endif
-                if useCamera { try self.camera?.start(height: self.quality.captureHeight) }
+                if useCamera {
+#if os(iOS)
+                    try self.camera?.start(height: self.quality.captureHeight, position: self.cameraPosition)
+#else
+                    try self.camera?.start(height: self.quality.captureHeight, deviceID: self.cameraDeviceID)
+#endif
+                }
                 else if video && session.videoCapable { self.camera?.stop() }
                 else { self.camera?.stop(); self.encoder?.stop() }
                 if !self.ready { self.ready = true; self.connectionChanged(session.callID, true) }
@@ -153,7 +165,29 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
         queue.async { [weak self] in self?.quality = quality }
     }
 
-#if os(macOS)
+#if os(iOS)
+    func flipCamera() {
+        queue.async { [weak self] in
+            guard let self, let session = self.session, session.videoCapable else { return }
+            self.lock.lock()
+            let active = self.captureCallID == session.callID && self.captureVideo
+            self.lock.unlock()
+            guard active else { return }
+            let previous = self.cameraPosition
+            let next: AVCaptureDevice.Position = previous == .back ? .front : .back
+            self.cameraPosition = next
+            self.lock.lock()
+            self.cameraGeneration &+= 1
+            self.lock.unlock()
+            do {
+                try self.camera?.start(height: self.quality.captureHeight, position: next)
+            } catch {
+                self.cameraPosition = previous
+                try? self.camera?.start(height: self.quality.captureHeight, position: previous)
+            }
+        }
+    }
+#elseif os(macOS)
     func setScreenSharing(_ enabled: Bool) {
         videoSourceGate.select(screen: enabled)
         queue.async { [weak self] in
@@ -181,6 +215,27 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
                 self.audioDevices = selection
                 completion(true)
             } catch { completion(false) }
+        }
+    }
+
+    func setCameraDevice(_ id: String, completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { completion(false); return }
+            let previous = self.cameraDeviceID
+            self.cameraDeviceID = id
+            self.lock.lock()
+            let active = self.session?.videoCapable == true && self.captureCallID == self.session?.callID && self.captureVideo
+            if active && !self.screenSharing { self.cameraGeneration &+= 1 }
+            self.lock.unlock()
+            guard active && !self.screenSharing else { completion(true); return }
+            do {
+                try self.camera?.start(height: self.quality.captureHeight, deviceID: id)
+                completion(true)
+            } catch {
+                self.cameraDeviceID = previous
+                try? self.camera?.start(height: self.quality.captureHeight, deviceID: previous)
+                completion(false)
+            }
         }
     }
 #endif
@@ -273,7 +328,9 @@ final class IrisCallMediaEngine: IrisCallMediaHandling {
         audio?.stop(); camera?.stop(); encoder?.stop(); receiver?.stop()
         audio = nil; camera = nil; encoder = nil; receiver = nil; session = nil
         ready = false
-#if os(macOS)
+#if os(iOS)
+        cameraPosition = .front
+#elseif os(macOS)
         screenSharing = false
         lastScreenFrame = nil
 #endif

@@ -39,6 +39,7 @@ final class IrisCallController: NSObject, ObservableObject {
     @Published private(set) var customKilobits = 2_000
 #if os(iOS)
     @Published private(set) var audioRoute = IrisCallAudioRoute()
+    @Published private(set) var canFlipCamera = IrisCallCamera.canFlipCamera
     private let audioRouting: IrisCallAudioRouting?
 #endif
     @Published private(set) var presentedCall: CallSnapshot?
@@ -90,6 +91,16 @@ final class IrisCallController: NSObject, ObservableObject {
         self.media.setAudioDevices(selection) { [weak self] succeeded in
             Task { @MainActor in
                 if !succeeded { self?.showError("Couldn’t change the audio device.") }
+                completion(succeeded)
+            }
+        }
+    }
+
+    lazy var cameraDevices = IrisMacCallCameraDevices { [weak self] id, completion in
+        guard let self else { completion(false); return }
+        self.media.setCameraDevice(id) { [weak self] succeeded in
+            Task { @MainActor in
+                if !succeeded { self?.showError("Couldn’t change the camera.") }
                 completion(succeeded)
             }
         }
@@ -351,6 +362,13 @@ final class IrisCallController: NSObject, ObservableObject {
         }
     }
 
+    func flipCamera() {
+#if os(iOS)
+        guard let call, call.videoCapable, pendingVideo ?? call.video, endingCallID != call.callId else { return }
+        media.flipCamera()
+#endif
+    }
+
     func toggleSpeaker() {
 #if os(iOS)
         do { try audioRouting?.toggleSpeaker() }
@@ -418,7 +436,10 @@ final class IrisCallController: NSObject, ObservableObject {
         updateSystemCall(snapshot?.callId == endingCallID ? nil : snapshot)
 #elseif os(macOS)
         if mediaForTesting == nil {
-            if snapshot != nil && snapshot?.phase != "ended" { audioDevices.start() }
+            if snapshot != nil && snapshot?.phase != "ended" {
+                audioDevices.start()
+                if snapshot?.videoCapable == true { cameraDevices.start() }
+            }
             desktopAlerts.update(snapshot?.callId == endingCallID ? nil : snapshot, accountID: accountID)
         }
 #endif

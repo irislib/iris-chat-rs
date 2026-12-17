@@ -14,6 +14,11 @@ private final class CallMediaProbe: IrisCallMediaHandling {
     var started: [IrisCallMediaSession] = []
     var received: [String] = []
     var stopCount = 0
+#if os(iOS)
+    var flipCameraCount = 0
+#elseif os(macOS)
+    var selectedCameras: [String] = []
+#endif
 
     func start(_ session: IrisCallMediaSession) { started.append(session) }
     func adapt(targetBitrate: UInt32, keyFrameGeneration: UInt32) {}
@@ -23,8 +28,11 @@ private final class CallMediaProbe: IrisCallMediaHandling {
     }
     func setQuality(_ quality: IrisCallQuality, customKilobits: Int) {}
     func stop() { stopCount += 1 }
-#if os(macOS)
+#if os(iOS)
+    func flipCamera() { flipCameraCount += 1 }
+#elseif os(macOS)
     func setAudioDevices(_ selection: IrisMacAudioDeviceSelection, completion: @escaping (Bool) -> Void) { completion(true) }
+    func setCameraDevice(_ id: String, completion: @escaping (Bool) -> Void) { selectedCameras.append(id); completion(true) }
     func setScreenSharing(_ enabled: Bool) {}
     func captureScreenFrame(callID: String, pixel: CVPixelBuffer, timestamp: UInt64) {}
 #endif
@@ -879,6 +887,21 @@ final class CallControllerTests: XCTestCase {
         XCTAssertEqual(queue.sync { sequence }, UInt32(600))
         XCTAssertEqual(maxSilentRun, 0, "voiced PCM must remain continuous after initial priming")
     }
+
+#if os(iOS)
+    @MainActor
+    func testFlipCameraForwardsOnlyWhenVideoIsActive() {
+        let probe = CallMediaProbe()
+        let controller = IrisCallController(dispatch: { _ in }, showError: { XCTFail($0) }, mediaForTesting: probe)
+        controller.update(connectedCall(id: "flip-call"))
+        controller.flipCamera()
+        XCTAssertEqual(probe.flipCameraCount, 1)
+
+        controller.toggleCamera()
+        controller.flipCamera()
+        XCTAssertEqual(probe.flipCameraCount, 1, "Flip must ignore taps while camera is off")
+    }
+#endif
 
     private func connectedCall(id: String) -> CallSnapshot {
         CallSnapshot(outgoing: false, targetBitrateBps: 2_000_000, keyFrameGeneration: 0,

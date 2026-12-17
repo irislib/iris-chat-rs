@@ -8,6 +8,16 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let output: (CVPixelBuffer, UInt64) -> Void
     private let onMirrorChanged: ((Bool) -> Void)?
     private var height = 0
+#if os(iOS)
+    private var position: AVCaptureDevice.Position = .front
+
+    static var canFlipCamera: Bool {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) != nil &&
+            AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
+    }
+#else
+    private var selectedDeviceID = ""
+#endif
 
     static func shouldMirror(position: AVCaptureDevice.Position) -> Bool {
         position != .back
@@ -21,8 +31,33 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         self.output = output
     }
 
-    func start(height: Int) throws {
-        guard session == nil || self.height != height else { return }
+#if os(iOS)
+    func start(height: Int, position: AVCaptureDevice.Position? = nil) throws {
+        let targetPosition = position ?? self.position
+        guard session == nil || self.height != height || self.position != targetPosition else { return }
+        let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: targetPosition)
+            ?? AVCaptureDevice.default(for: .video)
+        guard let device else { throw NSError(domain: "IrisCall", code: 1) }
+        try startSession(device: device, height: height)
+        self.position = device.position
+    }
+#else
+    func start(height: Int, deviceID: String? = nil) throws {
+        let targetID = deviceID ?? self.selectedDeviceID
+        guard session == nil || self.height != height || self.selectedDeviceID != targetID else { return }
+        let device: AVCaptureDevice?
+        if !targetID.isEmpty, let specific = AVCaptureDevice(uniqueID: targetID), specific.hasMediaType(.video) {
+            device = specific
+        } else {
+            device = AVCaptureDevice.default(for: .video)
+        }
+        guard let device else { throw NSError(domain: "IrisCall", code: 1) }
+        try startSession(device: device, height: height)
+        self.selectedDeviceID = targetID
+    }
+#endif
+
+    private func startSession(device: AVCaptureDevice, height: Int) throws {
         stop()
         let session = AVCaptureSession()
 #if os(iOS)
@@ -34,12 +69,6 @@ final class IrisCallCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         if session.canSetSessionPreset(preset) { session.sessionPreset = preset }
         else if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
         else { session.sessionPreset = .vga640x480 }
-#if os(iOS)
-        let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-#else
-        let device = AVCaptureDevice.default(for: .video)
-#endif
-        guard let device else { throw NSError(domain: "IrisCall", code: 1) }
         let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input) else { throw NSError(domain: "IrisCall", code: 2) }
         session.addInput(input)

@@ -148,7 +148,14 @@ struct IrisCallScreen: View {
             .accessibilityIdentifier("callScreen")
             .sheet(isPresented: $showsQuality) { IrisCallQualitySheet(controller: controller) }
 #if os(macOS)
-            .sheet(isPresented: $showsAudioDevices) { IrisCallAudioDevicesSheet(devices: controller.audioDevices) }
+            .sheet(isPresented: $showsAudioDevices) {
+                IrisCallAudioDevicesSheet(
+                    devices: controller.audioDevices,
+                    cameras: controller.cameraDevices,
+                    showCamera: call.videoCapable,
+                    cameraDisabled: controller.screenSharing.isSharing || controller.screenSharing.isChoosing
+                )
+            }
 #endif
         }
     }
@@ -207,6 +214,13 @@ struct IrisCallScreen: View {
 #if os(macOS)
                         .disabled(controller.screenSharing.isSharing || controller.screenSharing.isChoosing)
 #endif
+#if os(iOS)
+                    if cameraOn && controller.canFlipCamera {
+                        callButton("Flip", icon: "arrow.triangle.2.circlepath.camera.fill",
+                                   color: .white.opacity(0.16), id: "callFlipCameraButton",
+                                   help: "Flip camera") { controller.flipCamera() }
+                    }
+#endif
                 }
 #if os(iOS)
                 if controller.audioRoute.external {
@@ -232,8 +246,8 @@ struct IrisCallScreen: View {
                     }
                     .disabled(controller.screenSharing.isChoosing)
                 }
-                callButton("Audio", icon: "speaker.wave.2.fill", color: .white.opacity(0.16), id: "callAudioDevicesButton",
-                           help: "Choose microphone and speaker") {
+                callButton(call.videoCapable ? "Devices" : "Audio", icon: "speaker.wave.2.fill", color: .white.opacity(0.16), id: "callAudioDevicesButton",
+                           help: call.videoCapable ? "Choose microphone, speaker, and camera" : "Choose microphone and speaker") {
                     showsAudioDevices = true
                 }
 #endif

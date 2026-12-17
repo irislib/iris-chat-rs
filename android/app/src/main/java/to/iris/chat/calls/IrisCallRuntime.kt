@@ -28,6 +28,7 @@ class IrisCallRuntime(private val context: Context, private val app: AppManager,
     private val mutableAudioDevices = MutableStateFlow(CallAudioDevices())
     val audioDevices = mutableAudioDevices.asStateFlow()
     val answerRequest = mutableAnswerRequest.asStateFlow()
+    val canFlipCamera: Boolean by lazy { CallVideoMedia.canFlipCamera(context) }
     @Volatile private var current: CallSnapshot? = null
     @Volatile private var audio: CallAudio? = null
     @Volatile private var video: CallVideoMedia? = null
@@ -199,6 +200,14 @@ class IrisCallRuntime(private val context: Context, private val app: AppManager,
         if (mutableAudioDevices.value.available.none { it.id == id }) return
         IrisConnectionService.selectAudioDevice(context, id) {
             android.widget.Toast.makeText(context, "Couldn’t switch audio", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun flipCamera() {
+        if (!canFlipCamera || current?.video != true) return
+        video?.flipCamera {
+            scope.launch(Dispatchers.Main) {
+                android.widget.Toast.makeText(context, "Couldn’t flip camera", android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
     }
     fun requestAnswer(callId: String) {

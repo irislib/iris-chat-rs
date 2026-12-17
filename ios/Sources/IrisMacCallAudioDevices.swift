@@ -221,13 +221,104 @@ private final class IrisMacAudioDeviceMonitor {
     }
 }
 
+struct IrisMacCameraDevice: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
+/// Camera discovery observes AVFoundation device connect/disconnect without starting capture.
+@MainActor
+final class IrisMacCallCameraDevices: ObservableObject {
+    @Published private(set) var cameras: [IrisMacCameraDevice] = []
+    @Published private(set) var selected = ""
+    private let defaults: UserDefaults?
+    private let apply: (String, @escaping (Bool) -> Void) -> Void
+    private var observers: [NSObjectProtocol] = []
+    private var started = false
+    private var generation = 0
+    private var appliedSelected = ""
+    private var appliedGeneration = 0
+
+    init(defaults: UserDefaults? = .standard,
+         apply: @escaping (String, @escaping (Bool) -> Void) -> Void) {
+        self.defaults = defaults
+        self.apply = apply
+        selected = defaults?.string(forKey: "callCameraDevice") ?? ""
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        let center = NotificationCenter.default
+        let handle: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in self?.refreshFromSystem() }
+        }
+        observers = [
+            center.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil, using: handle),
+            center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil, using: handle),
+        ]
+        refreshFromSystem()
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for observer in observers { center.removeObserver(observer) }
+    }
+
+    func refreshFromSystem() {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
+        let list = discovery.devices
+            .map { IrisMacCameraDevice(id: $0.uniqueID, name: $0.localizedName) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        update(list)
+    }
+
+    func update(_ list: [IrisMacCameraDevice]) {
+        guard cameras != list else { return }
+        cameras = list
+        if !selected.isEmpty && !list.contains(where: { $0.id == selected }) { selected = "" }
+        applySelection()
+    }
+
+    func select(_ id: String) {
+        guard id.isEmpty || cameras.contains(where: { $0.id == id }) else { return }
+        selected = id
+        applySelection()
+    }
+
+    private func applySelection() {
+        generation += 1
+        let request = generation
+        let requested = selected
+        apply(requested) { [weak self] succeeded in
+            guard let self else { return }
+            if succeeded && request >= self.appliedGeneration {
+                self.appliedSelected = requested
+                self.appliedGeneration = request
+            }
+            guard self.generation == request else { return }
+            if !succeeded {
+                self.selected = self.cameras.contains { $0.id == self.appliedSelected } ? self.appliedSelected : ""
+            }
+            self.defaults?.set(self.selected, forKey: "callCameraDevice")
+        }
+    }
+}
+
 struct IrisCallAudioDevicesSheet: View {
     @ObservedObject var devices: IrisMacCallAudioDevices
+    var cameras: IrisMacCallCameraDevices? = nil
+    var showCamera = false
+    var cameraDisabled = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("Audio").font(.title2.bold())
+            Text(showCamera ? "Devices" : "Audio").font(.title2.bold())
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 20) {
                 GridRow {
                     Text("Microphone")
@@ -245,11 +336,36 @@ struct IrisCallAudioDevicesSheet: View {
                     }
                     .irisHoverPointer().labelsHidden().accessibilityIdentifier("callOutputPicker")
                 }
+                if showCamera, let cameras {
+                    IrisMacCameraPickerRow(cameras: cameras, disabled: cameraDisabled)
+                }
             }
             HStack { Spacer(); Button("Done") { dismiss() }.irisHoverPointer().keyboardShortcut(.defaultAction) }
         }
         .padding(24).frame(minWidth: 380)
-        .onAppear { devices.start() }
+        .onAppear {
+            devices.start()
+            if showCamera { cameras?.start() }
+        }
+    }
+}
+
+private struct IrisMacCameraPickerRow: View {
+    @ObservedObject var cameras: IrisMacCallCameraDevices
+    let disabled: Bool
+
+    var body: some View {
+        if !cameras.cameras.isEmpty {
+            GridRow {
+                Text("Camera")
+                Picker("Camera", selection: Binding(get: { cameras.selected }, set: { cameras.select($0) })) {
+                    Text("System default").tag("")
+                    ForEach(cameras.cameras) { Text($0.name).tag($0.id) }
+                }
+                .disabled(disabled)
+                .irisHoverPointer().labelsHidden().accessibilityIdentifier("callCameraPicker")
+            }
+        }
     }
 }
 #endif

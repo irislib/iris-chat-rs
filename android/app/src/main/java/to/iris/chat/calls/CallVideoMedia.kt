@@ -36,8 +36,11 @@ internal class CallVideoMedia(
     private var camera: CameraVideoCapturer? = null
     private var textures: SurfaceTextureHelper? = null
     private var capturing = false
+    private var switchingCamera = false
     private var high = false
     private var keyGeneration: UInt? = null
+    private var lastQuality = CallQuality("auto", 2_000_000)
+    private var lastTargetBitrate = 2_000_000
     @Volatile private var enabled = false
 
     init {
@@ -49,6 +52,8 @@ internal class CallVideoMedia(
     fun update(enabled: Boolean, quality: CallQuality, targetBitrate: Int, keyGeneration: UInt) {
         val requestKey = this.keyGeneration != keyGeneration || enabled && !this.enabled
         this.keyGeneration = keyGeneration
+        lastQuality = quality
+        lastTargetBitrate = targetBitrate
         val ticket = synchronized(privacyLock) {
             if (this.enabled != enabled) generation.incrementAndGet()
             this.enabled = enabled
@@ -79,6 +84,35 @@ internal class CallVideoMedia(
                     high = nextHigh
                 } else stopCamera()
             } catch (_: Exception) { cameraError() }
+        }
+    }
+
+    fun flipCamera(onError: () -> Unit = {}) {
+        handler.post {
+            if (closed.get() || !enabled || !capturing || switchingCamera) return@post
+            val capturer = camera ?: return@post
+            val ticket = generation.get()
+            switchingCamera = true
+            capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                    handler.post {
+                        switchingCamera = false
+                        if (closed.get() || ticket != generation.get()) return@post
+                        localVideo.setMirror(shouldMirrorCamera(isFrontCamera))
+                        synchronized(privacyLock) {
+                            if (!closed.get() && enabled && ticket == generation.get()) {
+                                encoder.update(true, lastQuality.profile, minOf(lastQuality.bitrate, lastTargetBitrate), true)
+                            }
+                        }
+                    }
+                }
+                override fun onCameraSwitchError(error: String) {
+                    handler.post {
+                        switchingCamera = false
+                        if (!closed.get() && ticket == generation.get()) onError()
+                    }
+                }
+            })
         }
     }
 
@@ -115,6 +149,7 @@ internal class CallVideoMedia(
     }
 
     private fun stopCamera() {
+        switchingCamera = false
         runCatching { if (capturing) camera?.stopCapture() }
         runCatching { camera?.dispose() }; camera = null; capturing = false
         runCatching { textures?.dispose() }; textures = null
@@ -134,6 +169,12 @@ internal class CallVideoMedia(
 
     companion object {
         private var initialized = false
+        fun canFlipCamera(context: Context): Boolean = runCatching {
+            val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(context)) Camera2Enumerator(context)
+                else Camera1Enumerator(true)
+            val names = enumerator.deviceNames
+            names.any { enumerator.isFrontFacing(it) } && names.any { enumerator.isBackFacing(it) } || names.size >= 2
+        }.getOrDefault(false)
         @Synchronized private fun initialize(context: Context) {
             if (!initialized) {
                 // Loads only the camera/EGL JNI helpers. No peer connection or network engine is created.

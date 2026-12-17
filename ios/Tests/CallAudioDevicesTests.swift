@@ -168,5 +168,42 @@ final class CallAudioDevicesTests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+
+    @MainActor
+    func testCameraDeviceSelectionFallsBackOnUnplugAndRevertsOnFailure() throws {
+        var applied: [String] = []
+        var nextResult = true
+        let cameras = IrisMacCallCameraDevices(defaults: nil) { id, done in
+            applied.append(id)
+            done(nextResult)
+        }
+        let builtIn = IrisMacCameraDevice(id: "cam-builtin", name: "FaceTime HD Camera")
+        let usb = IrisMacCameraDevice(id: "cam-usb", name: "USB Webcam")
+        cameras.update([builtIn, usb])
+        XCTAssertEqual(cameras.selected, "")
+
+        cameras.select(usb.id)
+        XCTAssertEqual(cameras.selected, usb.id)
+        XCTAssertEqual(applied.last, usb.id)
+
+        // Failed switch reverts to previous applied camera.
+        nextResult = false
+        cameras.select(builtIn.id)
+        XCTAssertEqual(cameras.selected, usb.id)
+
+        // Unplugging the selected webcam returns cleanly to system default.
+        nextResult = true
+        cameras.update([builtIn])
+        XCTAssertEqual(cameras.selected, "")
+
+        // Devices sheet renders camera picker alongside mic & speaker during video calls.
+        let audio = IrisMacCallAudioDevices(defaults: nil) { _, done in done(true) }
+        audio.update(available)
+        let renderer = ImageRenderer(content: IrisCallAudioDevicesSheet(
+            devices: audio, cameras: cameras, showCamera: true, cameraDisabled: false
+        ).environment(\.colorScheme, .dark))
+        renderer.scale = 2
+        _ = try XCTUnwrap(renderer.nsImage)
+    }
 #endif
 }

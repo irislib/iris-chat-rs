@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Videocam
@@ -126,7 +127,9 @@ fun CallOverlay(container: AppContainer, onDismissed: (String) -> Unit = {}) {
     CallSurface(active, preferences.voiceCallsEnabled, preferences.videoCallsEnabled, remote, local, error,
         audioDevices, now, permissions, app::dispatch, container.callRuntime::selectAudioDevice,
         onDismiss = { dismissedId = active.callId; onDismissed(active.callId) }, quality = preferences.callQuality,
-        customMaxBitrateBps = preferences.callMaxBitrateBps)
+        customMaxBitrateBps = preferences.callMaxBitrateBps,
+        canFlipCamera = container.callRuntime.canFlipCamera,
+        onFlipCamera = container.callRuntime::flipCamera)
 }
 
 @Composable
@@ -145,6 +148,8 @@ internal fun CallSurface(
     onDismiss: () -> Unit,
     quality: String = "auto",
     customMaxBitrateBps: UInt = 2_000_000u,
+    canFlipCamera: Boolean = false,
+    onFlipCamera: () -> Unit = {},
 ) {
     val dismiss by rememberUpdatedState(onDismiss)
     LaunchedEffect(active.callId, active.phase) {
@@ -206,6 +211,9 @@ internal fun CallSurface(
                         if (active.videoCapable && videoAllowed) CallControl("Camera", if (active.video) Icons.Filled.Videocam else Icons.Filled.VideocamOff) {
                             if (active.video) onAction(AppAction.SetCallVideoEnabled(false))
                             else permissions(true) { onAction(AppAction.SetCallVideoEnabled(true)) }
+                        }
+                        if (active.videoCapable && videoAllowed && active.video && canFlipCamera) CallControl("Flip", Icons.Filled.Cameraswitch) {
+                            onFlipCamera()
                         }
                         if (active.videoCapable && active.phase == "connected") CallControl("Quality", Icons.Filled.Tune) { qualityOpen = true }
                     }
