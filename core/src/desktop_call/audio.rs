@@ -1,3 +1,4 @@
+use iris_calls::audio::{VoiceCompressor, VoiceCompressorConfig};
 use sonora::{
     config::{EchoCanceller, HighPassFilter, NoiseSuppression},
     AudioProcessing, Config, StreamConfig,
@@ -44,9 +45,10 @@ impl Resampler {
     }
 }
 
-/// WebRTC AEC3 and noise filtering only; this library owns no transport.
+/// WebRTC AEC3 and noise filtering plus shared `iris-calls` voice leveling/soft limiting.
 pub(super) struct VoiceProcessing {
     processor: AudioProcessing,
+    compressor: VoiceCompressor,
     render: VecDeque<f32>,
 }
 impl VoiceProcessing {
@@ -64,6 +66,11 @@ impl VoiceProcessing {
                 .capture_config(stream)
                 .render_config(stream)
                 .build(),
+            compressor: VoiceCompressor::new(VoiceCompressorConfig {
+                sample_rate: 48_000,
+                noise_suppression: false,
+                ..Default::default()
+            }),
             render: VecDeque::new(),
         }
     }
@@ -85,6 +92,7 @@ impl VoiceProcessing {
             self.processor
                 .process_capture_f32(&[input], &mut [&mut processed])
                 .map_err(|_| "Couldn’t process microphone audio.")?;
+            self.compressor.process_in_place(&mut processed);
             out.extend(processed.map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16));
         }
         Ok(out)
