@@ -700,13 +700,14 @@ impl AppCore {
                 }
                 self.refresh_pending_linked_device();
             }
-            InternalEvent::PendingDeviceLinkRefreshFinished { token, events } => {
+            InternalEvent::PendingDeviceLinkRefreshFinished { token, mut events } => {
                 if token != self.timers.pending_device_link_poll {
                     return;
                 }
                 if let Some(pending) = self.pending_linked_device.as_mut() {
                     pending.refresh_in_flight = false;
                 }
+                prioritize_app_keys_newest_first(&mut events);
                 for event in events {
                     self.handle_relay_event_with_channel(event, "device approval server");
                     if self.pending_linked_device.is_none() {
@@ -729,6 +730,10 @@ impl AppCore {
                 // a backlog and the screen could be unresponsive for
                 // seconds. Process bounded chunks inside batches so the UI
                 // still gets coalesced updates without starving user actions.
+                // Process newest AppKeys heads first across the whole batch so
+                // an older historical roster in chunk 1 cannot falsely revoke
+                // a device before the current roster in chunk 2 is seen.
+                prioritize_app_keys_newest_first(&mut events);
                 let remainder = if events.len() > CATCH_UP_EVENT_PROCESS_CHUNK_SIZE {
                     Some(events.split_off(CATCH_UP_EVENT_PROCESS_CHUNK_SIZE))
                 } else {
@@ -991,4 +996,27 @@ impl AppCore {
             } => self.handle_device_sync_packet(&source_pubkey_hex, source_port, &data),
         }
     }
+}
+
+fn prioritize_app_keys_newest_first(events: &mut Vec<Event>) {
+    if !events.iter().any(is_app_keys_event) {
+        return;
+    }
+    let mut app_keys = Vec::new();
+    let mut others = Vec::with_capacity(events.len());
+    for event in events.drain(..) {
+        if is_app_keys_event(&event) {
+            app_keys.push(event);
+        } else {
+            others.push(event);
+        }
+    }
+    app_keys.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    events.extend(app_keys);
+    events.extend(others);
 }

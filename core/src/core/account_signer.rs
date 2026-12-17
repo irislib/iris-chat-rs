@@ -196,13 +196,14 @@ impl AppCore {
             return;
         };
         self.stop_remote_signer();
+        let had_bound_account = self.app_store.has_bound_account().unwrap_or(false);
         self.enter_batch();
         let result = result.map_err(anyhow::Error::msg).and_then(|event| {
             self.start_session_inner(
                 pending.owner,
                 None,
                 pending.device_keys.clone(),
-                false,
+                true,
                 false,
                 false,
             )?;
@@ -261,7 +262,11 @@ impl AppCore {
         });
         if let Err(error) = result {
             if self.logged_in.is_some() {
-                self.logout();
+                if had_bound_account {
+                    self.reset_in_memory_session_preserving_persistence();
+                } else {
+                    self.logout();
+                }
             }
             self.state.toast = Some(error.to_string());
         }

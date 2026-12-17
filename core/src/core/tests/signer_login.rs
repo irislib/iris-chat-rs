@@ -431,3 +431,90 @@ pub(super) fn assert_signer_device_can_message(restored: &mut AppCore, owner: Pu
             .iter()
             .any(|message| message.body == "Signed in with a signer")));
 }
+
+#[test]
+fn relogging_same_account_via_signer_login_preserves_local_chats_and_groups() {
+    let relay = crate::local_relay::TestRelay::start();
+    let owner = Keys::generate();
+    let old_device = Keys::generate();
+    let peer = Keys::generate();
+    let chat_id = peer.public_key().to_hex();
+    let temp = tempfile::TempDir::new().unwrap();
+
+    // Seed existing local chats and groups for `owner` in temp.path().
+    {
+        let (mut existing, _, _) = signer_test_core(temp.path(), vec![relay.url().into()]);
+        existing
+            .start_primary_session(owner.clone(), old_device.clone(), false, false)
+            .unwrap();
+        existing.push_outgoing_message_with_id(
+            "existing-msg-1".to_string(),
+            &chat_id,
+            "survives relogin".to_string(),
+            100,
+            None,
+            DeliveryState::Sent,
+        );
+        let owner_ndr =
+            nostr_double_ratchet::OwnerPubkey::from_bytes(owner.public_key().to_bytes());
+        existing.groups.insert(
+            "family-group".to_string(),
+            GroupSnapshot {
+                group_id: "family-group".to_string(),
+                protocol: nostr_double_ratchet::GroupProtocol::sender_key_v1(),
+                name: "Family".to_string(),
+                picture: None,
+                about: None,
+                created_by: owner_ndr,
+                members: vec![owner_ndr],
+                admins: vec![owner_ndr],
+                revision: 1,
+                created_at: NdrUnixSeconds(100),
+                updated_at: NdrUnixSeconds(100),
+            },
+        );
+        existing.persist_best_effort_inner();
+        let old_event = app_keys_event(&owner, &[&old_device], unix_now().get() - 2);
+        publish_signer_test_event(&existing, &relay, &old_event);
+    }
+
+    // Reopen on the same dataDir and re-log into the same account via signer login.
+    let (mut core, messages, updates) = signer_test_core(temp.path(), vec![relay.url().into()]);
+    core.handle_action(AppAction::BeginSignerLogin {
+        owner_pubkey_hex: owner.public_key().to_hex(),
+    });
+    let (request_id, unsigned) = next_signer_request(&mut core, &messages, &updates);
+    let signed = unsigned.sign_with_keys(&owner).unwrap();
+    core.handle_action(AppAction::CompleteSignerLogin {
+        request_id,
+        signed_event_json: serde_json::to_string(&signed).unwrap(),
+    });
+    pump_signer_core_until(&mut core, &messages, |core| {
+        !core.state.busy.restoring_session
+    });
+    assert!(core.state.toast.is_none(), "{:?}", core.state.toast);
+    assert_eq!(
+        core.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized
+    );
+    assert!(
+        core.threads
+            .get(&chat_id)
+            .is_some_and(|thread| thread.messages.iter().any(|m| m.body == "survives relogin")),
+        "re-logging into the same account via signer login must preserve local chats"
+    );
+    assert!(
+        core.groups.contains_key("family-group"),
+        "re-logging into the same account via signer login must preserve local groups"
+    );
+    drop(core);
+
+    // Reopen once more to confirm chats and groups remained durable on disk.
+    let (mut reopened, _, _) = signer_test_core(temp.path(), Vec::new());
+    let persisted = reopened.load_persisted().unwrap().expect("persisted state");
+    assert!(persisted
+        .threads
+        .iter()
+        .any(|t| t.chat_id == chat_id && t.messages.iter().any(|m| m.body == "survives relogin")));
+    assert!(persisted.groups.iter().any(|g| g.group_id == "family-group"));
+}

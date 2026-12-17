@@ -796,10 +796,36 @@ fn restored_owner_app_keys_backfill_merges_current_device_and_republishes() {
         .expect("remote app keys event");
     core.apply_app_keys_event(&remote_event)
         .expect("apply remote app keys");
+    assert!(
+        core.defer_owner_app_keys_publish,
+        "a single observed AppKeys event must wait for corroborated registration lookup before publishing"
+    );
     assert_eq!(
         core.logged_in.as_ref().unwrap().authorization_state,
         LocalAuthorizationState::Authorized,
-        "the old roster being backfilled must not revoke the device explicitly being registered"
+        "the old roster being observed must not revoke the device explicitly being registered"
+    );
+
+    let required = core
+        .logged_in
+        .as_ref()
+        .unwrap()
+        .relay_urls
+        .len()
+        .clamp(1, 2);
+    core.complete_owner_registration_lookup(
+        core.relay_status.watch_generation,
+        owner.public_key(),
+        device.public_key(),
+        required,
+        required,
+        vec![remote_event.clone()],
+    );
+    assert!(!core.defer_owner_app_keys_publish);
+    assert_eq!(
+        core.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized,
+        "the merged registration must keep the explicitly restored device authorized"
     );
     assert_eq!(
         core.state.account.as_ref().unwrap().authorization_state,

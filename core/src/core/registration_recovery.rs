@@ -122,22 +122,28 @@ impl AppCore {
         }
         // Check every connected server, requiring corroboration when more than
         // one is configured. Offline or incomplete reads leave recovery pending.
-        if queried == 0
-            || completed != queried
-            || completed
-                < self
-                    .logged_in
-                    .as_ref()
-                    .map_or(1, |login| login.relay_urls.len().clamp(1, 2))
-        {
+        let required_servers = self
+            .logged_in
+            .as_ref()
+            .map_or(1, |login| login.relay_urls.len().clamp(1, 2));
+        if queried == 0 || completed != queried || completed < required_servers {
             self.push_debug_log(
                 "registration.recovery.pending",
                 format!("completed={completed} queried={queried}"),
             );
+            // If additional message servers connected while this lookup was in
+            // flight, start a fresh lookup immediately instead of staying stuck.
+            if self.relay_connected_count > queried as u64 {
+                self.recover_deferred_owner_registration();
+            }
             return;
         }
+        let owner_keys = self
+            .logged_in
+            .as_ref()
+            .and_then(|login| login.owner_keys.as_ref());
         let Some((mut registration, mut observed_at)) =
-            recovered_owner_registration(owner, &events)
+            recovered_owner_registration(owner, owner_keys, &events)
         else {
             self.push_debug_log(
                 "registration.recovery.pending",
@@ -145,14 +151,29 @@ impl AppCore {
             );
             return;
         };
-        // A newer persisted roster remains authoritative over older network data.
-        if let Some(known) = self
-            .app_keys
-            .get(&owner.to_hex())
-            .filter(|known| known.created_at_secs > observed_at)
-        {
-            registration = known_app_keys_to_ndr(known);
-            observed_at = known.created_at_secs;
+        let current_known = self.app_keys.get(&owner.to_hex()).cloned();
+        if let Some(known) = current_known.as_ref() {
+            if known.created_at_secs > observed_at {
+                // A newer persisted or observed roster remains authoritative over older network data.
+                registration = known_app_keys_to_ndr(known);
+                observed_at = known.created_at_secs;
+            } else if known.created_at_secs == observed_at && observed_at > 0 {
+                let known_ndr = known_app_keys_to_ndr(known);
+                let device_set = |keys: &AppKeys| {
+                    keys.get_all_devices()
+                        .into_iter()
+                        .map(|entry| entry.identity_pubkey)
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                if device_set(&known_ndr) != device_set(&registration) {
+                    self.push_debug_log(
+                        "registration.recovery.pending",
+                        "conflicting registration heads",
+                    );
+                    return;
+                }
+                preserve_known_app_key_labels(Some(known), &mut registration);
+            }
         }
         registration.add_device(DeviceEntry::new(device, unix_now().get()));
         let mut known = known_app_keys_from_ndr(
@@ -162,9 +183,25 @@ impl AppCore {
         );
         self.apply_current_device_labels_to_known_app_keys(&mut known, device);
         self.app_keys.insert(owner.to_hex(), known);
+        self.bump_user_discovery_revision();
         self.defer_owner_app_keys_publish = false;
         self.publish_local_app_keys_snapshot_only("restore_registration_recovery");
+        self.migrate_verified_device_owner_threads(owner, &registration);
+        self.refresh_local_authorization_state();
+        if !self.state.busy.restoring_session {
+            self.reconcile_device_sync();
+        }
+        self.request_protocol_subscription_refresh();
+        self.mark_mobile_push_dirty();
         self.retry_protocol_engine_pending_work("restore_registration_recovery");
+        self.retry_pending_private_invite_responses(owner);
+        self.resume_pending_outgoing_invite_acceptance(owner);
+        if self.device_sync_tracks_app_keys_owner(owner) {
+            self.broadcast_device_sync_snapshot();
+        }
+        if !self.fips_nearby_links.is_empty() || !self.recent_nearby_peers.is_empty() {
+            self.emit_fips_nearby_peers();
+        }
         self.push_debug_log(
             "registration.recovery.queued",
             format!("checked_servers={completed}"),
@@ -173,7 +210,11 @@ impl AppCore {
     }
 }
 
-fn recovered_owner_registration(owner: PublicKey, events: &[Event]) -> Option<(AppKeys, u64)> {
+fn recovered_owner_registration(
+    owner: PublicKey,
+    owner_keys: Option<&Keys>,
+    events: &[Event],
+) -> Option<(AppKeys, u64)> {
     let valid = events.iter().filter(|event| {
         event.pubkey == owner
             && event.verify().is_ok()
@@ -181,7 +222,12 @@ fn recovered_owner_registration(owner: PublicKey, events: &[Event]) -> Option<(A
     });
     let mut current = valid
         .clone()
-        .filter_map(|event| AppKeys::from_event(event).ok().map(|keys| (event, keys)))
+        .filter_map(|event| {
+            let keys = owner_keys
+                .and_then(|keys| AppKeys::from_event_with_labels(event, keys).ok())
+                .or_else(|| AppKeys::from_event(event).ok())?;
+            Some((event, keys))
+        })
         .collect::<Vec<_>>();
     current.sort_by_key(|(event, _)| event.created_at);
     if let Some((head, keys)) = current.last() {

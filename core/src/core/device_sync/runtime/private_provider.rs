@@ -37,7 +37,7 @@ impl OwnAdvertPublication {
     ) -> bool
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = ()>,
+        Fut: std::future::Future<Output = bool>,
     {
         if self.previous.as_ref().is_some_and(|(previous, at)| {
             let expires_before_next_poll = previous.tags.expiration().is_some_and(|expiration| {
@@ -49,12 +49,18 @@ impl OwnAdvertPublication {
         }) {
             return false;
         }
-        publish().await;
-        // Count from the start of publication: network waits must not extend
-        // the previous advert's signed lifetime or the refresh interval.
-        self.previous = Some((event.clone(), now));
-        self.pending_backoff = None;
-        true
+        if publish().await {
+            // Count from the start of publication: network waits must not extend
+            // the previous advert's signed lifetime or the refresh interval.
+            self.previous = Some((event.clone(), now));
+            self.pending_backoff = None;
+            true
+        } else {
+            // Never latch an undelivered advert for 60s/300s (for example when
+            // startup runs before message servers finish connecting).
+            self.note_unavailable();
+            false
+        }
     }
 
     fn note_unavailable(&mut self) {
@@ -85,14 +91,13 @@ impl OwnAdvertPublication {
         } else {
             ADVERT_BACKGROUND_REFRESH_INTERVAL
         };
+        if let Some(backoff) = self.pending_backoff {
+            return Some(backoff.min(refresh_interval));
+        }
         let Some((previous, published_at)) = &self.previous else {
             // Waiting for the first usable advert after bind/STUN: exponential
             // backoff from 2s up to the refresh interval instead of fixed 2s polling.
-            return Some(
-                self.pending_backoff
-                    .unwrap_or(ADVERT_INITIAL_POLL_INTERVAL)
-                    .min(refresh_interval),
-            );
+            return Some(ADVERT_INITIAL_POLL_INTERVAL.min(refresh_interval));
         };
         let refresh_remaining =
             refresh_interval.saturating_sub(now.saturating_duration_since(*published_at));
@@ -178,7 +183,7 @@ async fn run_publish_own_adverts<HasTargets, Fetch, FetchFut, Publish, PublishFu
     Fetch: FnMut() -> FetchFut,
     FetchFut: std::future::Future<Output = AdvertFetchOutcome>,
     Publish: FnMut(Event) -> PublishFut,
-    PublishFut: std::future::Future<Output = ()>,
+    PublishFut: std::future::Future<Output = bool>,
 {
     let mut published = OwnAdvertPublication::default();
     loop {
@@ -254,18 +259,27 @@ pub(super) async fn publish_own_adverts(
             let public_client = public_client.clone();
             let relays = relays.clone();
             async move {
+                let mut pubsub_ok = false;
                 if let Ok(verified) = VerifiedEvent::try_from(event.clone()) {
-                    let _ = pubsub
+                    if pubsub
                         .publish(verified, EventSource::local_index("iris-chat-live-advert"))
-                        .await;
+                        .await
+                        .is_ok()
+                        && pubsub.connected_peer_count().unwrap_or(0) > 0
+                    {
+                        pubsub_ok = true;
+                    }
                 }
                 if !relays.is_empty() {
-                    let _ = super::super::super::publish_helpers::publish_event_once(
+                    super::super::super::publish_helpers::publish_event_once(
                         &public_client,
                         &relays,
                         &event,
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                } else {
+                    pubsub_ok
                 }
             }
         },

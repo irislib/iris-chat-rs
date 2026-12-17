@@ -33,6 +33,40 @@ impl AppCore {
 
     fn restore_device_sync_record_projection_inner(&mut self) -> anyhow::Result<()> {
         let mut after = String::new();
+        let mut pending_app_keys = Vec::new();
+        let mut pending_group_facts = Vec::new();
+        let flush_authorizations = |core: &mut Self,
+                                    app_keys: &mut Vec<Event>,
+                                    group_facts: &mut Vec<Event>|
+         -> anyhow::Result<()> {
+            if !app_keys.is_empty() {
+                // Project newest AppKeys heads first so stale historical
+                // snapshots never transiently latch Revoked during hash-ordered
+                // replay, while conflicting same-timestamp heads still trigger Ambiguous.
+                app_keys.sort_by(|left, right| {
+                    right
+                        .created_at
+                        .cmp(&left.created_at)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                for event in app_keys.drain(..) {
+                    core.project_authorization_event(&event)
+                        .context("restore authorization projection")?;
+                }
+            }
+            if !group_facts.is_empty() {
+                group_facts.sort_by(|left, right| {
+                    left.created_at
+                        .cmp(&right.created_at)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                for event in group_facts.drain(..) {
+                    core.project_authorization_event(&event)
+                        .context("restore authorization projection")?;
+                }
+            }
+            Ok(())
+        };
         loop {
             let page = self
                 .sync_record_page(&after)
@@ -55,11 +89,17 @@ impl AppCore {
                         continue;
                     }
                 }
-                match record {
-                    DeviceSyncRecord::Authorization { event } => {
-                        self.project_authorization_event(&event)
-                            .context("restore authorization projection")?;
+                if let DeviceSyncRecord::Authorization { event } = record {
+                    if AppKeys::from_event(&event).is_ok() {
+                        pending_app_keys.push(event);
+                    } else {
+                        pending_group_facts.push(event);
                     }
+                    continue;
+                }
+                flush_authorizations(self, &mut pending_app_keys, &mut pending_group_facts)?;
+                match record {
+                    DeviceSyncRecord::Authorization { .. } => unreachable!(),
                     DeviceSyncRecord::PrivateEvent { event } => {
                         if let Some(state) =
                             super::super::private_settings::request_decision_state(&event)
@@ -118,6 +158,7 @@ impl AppCore {
                 }
             }
         }
+        flush_authorizations(self, &mut pending_app_keys, &mut pending_group_facts)?;
         // Upgrade already-loaded history from clients that only projected the
         // request banner locally. Use the original time, never restart time.
         if let Some(owner) = self

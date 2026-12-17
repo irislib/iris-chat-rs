@@ -107,7 +107,12 @@ impl AppCore {
         }
         if success && !self.device_link_is_authorized() {
             // Returning a signature is not proof that the new device saved and
-            // published it. Keep progress visible until its authorization arrives.
+            // published it. Keep progress visible until its authorization arrives,
+            // and trigger a metadata catch-up read (plus a short follow-up) over
+            // the existing anonymous discovery connection in case the live
+            // subscription missed it.
+            self.fetch_recent_protocol_metadata_state();
+            self.schedule_tracked_peer_catch_up(Duration::from_secs(3));
             return;
         }
         let Some(pending) = self.pending_device_link_signer.as_mut() else {

@@ -48,6 +48,10 @@ impl ProtocolEngine {
             _ => true,
         };
         let previous_session = session_change_possible.then(|| self.session_manager.clone());
+        let previous_roster_created_at = self
+            .session_manager
+            .roster(owner)
+            .map(|existing| existing.created_at.get());
         let previous_evidence = self.invite_owner_app_keys_evidence.get(&owner).cloned();
         let previously_verified = self.verified_app_keys_owners.contains(&owner);
         let previously_observed = self.local_app_keys_observed;
@@ -64,35 +68,36 @@ impl ProtocolEngine {
                 })
                 .collect(),
         );
-        let mut roster_changed = if owner_pubkey == self.owner_pubkey {
-            if should_replace_provisional_local_roster(
+        let (mut roster_changed, roster_was_stale) = if owner_pubkey == self.owner_pubkey {
+            let decision = if should_replace_provisional_local_roster(
                 &self.session_manager.snapshot(),
                 self.owner_pubkey,
                 self.local_device,
                 &roster,
             ) {
-                !matches!(
-                    self.session_manager.replace_local_roster(roster),
-                    nostr_double_ratchet::RosterSnapshotDecision::Stale
-                )
+                self.session_manager.replace_local_roster(roster)
             } else {
-                !matches!(
-                    self.session_manager.apply_local_roster(roster),
-                    nostr_double_ratchet::RosterSnapshotDecision::Stale
-                )
-            }
+                self.session_manager.apply_local_roster(roster)
+            };
+            let decision_stale =
+                matches!(decision, nostr_double_ratchet::RosterSnapshotDecision::Stale);
+            // Before any real local AppKeys snapshot is observed, session_manager
+            // only holds the synthetic bootstrap placeholder at local_invite.created_at.
+            let stale = previously_observed && decision_stale;
+            (!decision_stale, stale)
         } else if let Some(event) = source_event {
-            if session_change_possible {
+            let stale = previous_roster_created_at.is_some_and(|current| created_at < current);
+            let changed = if session_change_possible {
                 self.session_manager
                     .observe_peer_app_keys_event(event.clone(), NdrUnixSeconds(now.get()))?
             } else {
                 false
-            }
+            };
+            (changed, stale)
         } else {
-            !matches!(
-                self.session_manager.observe_peer_roster(owner, roster),
-                nostr_double_ratchet::RosterSnapshotDecision::Stale
-            )
+            let decision = self.session_manager.observe_peer_roster(owner, roster);
+            let stale = matches!(decision, nostr_double_ratchet::RosterSnapshotDecision::Stale);
+            (!stale, stale)
         };
         if roster_changed && (owner_pubkey == self.owner_pubkey || source_event.is_none()) {
             // Equal-time roster merges can be exact replays. Compare all of
@@ -104,9 +109,14 @@ impl ProtocolEngine {
                     .expect("local and projected roster checkpoint")
                     .snapshot();
         }
-        let exact_source_is_valid = source_event.is_some_and(|event| {
-            app_keys_event_is_acceptable_for_owner(owner_pubkey, event, now.get())
-        });
+        // When signed evidence is missing (for example after an upgrade or
+        // snapshot restore), a strictly older historical event must not seed
+        // evidence or provenance behind an already-observed newer roster.
+        let reject_stale_missing_evidence = previous_evidence.is_none() && roster_was_stale;
+        let exact_source_is_valid = !reject_stale_missing_evidence
+            && source_event.is_some_and(|event| {
+                app_keys_event_is_acceptable_for_owner(owner_pubkey, event, now.get())
+            });
         let exact_evidence_changed = if exact_source_is_valid {
             let event = source_event.expect("validated AppKeys source event");
             self.update_invite_owner_app_keys_evidence(owner, event, &app_keys)
@@ -115,14 +125,17 @@ impl ProtocolEngine {
         };
         // Roster projections continue to drive established protocol routing.
         // Invite acceptance is stricter and consults only exact signed evidence.
-        let provenance_changed = if owner_pubkey == self.owner_pubkey || exact_source_is_valid {
+        let provenance_changed = if !reject_stale_missing_evidence
+            && (owner_pubkey == self.owner_pubkey || exact_source_is_valid)
+        {
             self.verified_app_keys_owners.insert(owner)
         } else {
             false
         };
-        let local_observation_changed =
-            owner_pubkey == self.owner_pubkey && !self.local_app_keys_observed;
-        if owner_pubkey == self.owner_pubkey {
+        let local_observation_changed = !reject_stale_missing_evidence
+            && owner_pubkey == self.owner_pubkey
+            && !self.local_app_keys_observed;
+        if !reject_stale_missing_evidence && owner_pubkey == self.owner_pubkey {
             self.local_app_keys_observed = true;
         }
         if !roster_changed

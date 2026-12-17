@@ -2,6 +2,14 @@ use super::*;
 
 impl AppCore {
     pub(super) fn logout(&mut self) {
+        self.logout_inner(true);
+    }
+
+    pub(super) fn reset_in_memory_session_preserving_persistence(&mut self) {
+        self.logout_inner(false);
+    }
+
+    fn logout_inner(&mut self, clear_persistence: bool) {
         self.deferred_startup_restore = None;
         self.private_contacts.reset();
         self.stop_remote_signer();
@@ -73,7 +81,9 @@ impl AppCore {
         self.next_message_id = 1;
         self.state = AppState::empty();
         self.state.rev = previous_rev;
-        self.clear_persistence_best_effort();
+        if clear_persistence {
+            self.clear_persistence_best_effort();
+        }
         self.emit_state();
     }
 }

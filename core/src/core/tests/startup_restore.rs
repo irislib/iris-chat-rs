@@ -536,3 +536,202 @@ fn startup_restore_failed_rollback_closes_the_core_before_suspend_returns() {
         .unwrap();
     assert!(reopened.is_autocommit());
 }
+
+#[test]
+fn external_reload_when_paused_or_interrupted_preserves_session_and_defers_restore() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let owner = Keys::generate();
+    let device = Keys::generate();
+    let peer = Keys::generate();
+    let chat_id = peer.public_key().to_hex();
+    let (mut core, _, _dir) =
+        logged_in_test_core_with_updates("external-reload-recovery", &owner, &device);
+    core.push_outgoing_message_with_id(
+        "keep-msg-1".to_string(),
+        &chat_id,
+        "keep-my-chat".to_string(),
+        100,
+        None,
+        DeliveryState::Sent,
+    );
+    core.persist_best_effort_inner();
+    let version_before = core.observed_external_write_version;
+
+    // Simulate Share Extension bumping external_write_version while app was suspended.
+    core.app_store
+        .shared()
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO app_meta(key, value) VALUES ('external_write_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [(version_before + 1).to_string()],
+        )
+        .unwrap();
+
+    // Case A: startup_restore is already paused (e.g. background BLE wake after expiration).
+    let control = core.startup_restore.clone();
+    control.cancel(control.epoch());
+    assert!(
+        !core.reload_if_externally_modified(),
+        "paused reload must skip instead of tearing down active session"
+    );
+    assert!(
+        core.logged_in.is_some(),
+        "paused external reload must not log out the active session"
+    );
+    assert!(core.threads[&chat_id]
+        .messages
+        .iter()
+        .any(|m| m.body == "keep-my-chat"));
+    assert_eq!(
+        core.observed_external_write_version, version_before,
+        "deferred external reload must keep prior version so foreground retries it"
+    );
+
+    // Next foreground reloads cleanly and advances observed_external_write_version.
+    control.foregrounded();
+    core.handle_action(AppAction::AppForegrounded);
+    assert!(core.logged_in.is_some());
+    assert_eq!(core.observed_external_write_version, version_before + 1);
+    assert!(core.threads[&chat_id]
+        .messages
+        .iter()
+        .any(|m| m.body == "keep-my-chat"));
+
+    // Case B: cancellation hits mid-reload after start_session_inner clears logged_in.
+    core.app_store
+        .shared()
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO app_meta(key, value) VALUES ('external_write_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [(version_before + 2).to_string()],
+        )
+        .unwrap();
+    let cancel_once = Arc::new(AtomicBool::new(false));
+    let cancel_flag = cancel_once.clone();
+    let cancel_control = control.clone();
+    core.app_store
+        .shared()
+        .lock()
+        .unwrap()
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "ndr_kv",
+                    ..
+                }
+            ) && cancel_control.is_active_for_test()
+                && !cancel_flag.swap(true, Ordering::SeqCst)
+            {
+                cancel_control.cancel(cancel_control.epoch());
+            }
+            Authorization::Allow
+        }));
+    let handled = core.reload_if_externally_modified();
+    assert!(handled, "interrupted external reload must take ownership of deferred restore");
+    assert!(
+        core.deferred_startup_restore.is_some(),
+        "interrupted external reload must queue RestoreAccountBundle instead of stranding user logged out"
+    );
+    assert!(
+        core.state.busy.restoring_session,
+        "interrupted external reload must keep restoring_session=true so Welcome stays hidden"
+    );
+    assert!(core.state.toast.is_none());
+    assert_eq!(core.observed_external_write_version, version_before + 1);
+
+    // Next foreground recovers the session and chats cleanly.
+    core.app_store
+        .shared()
+        .lock()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    control.foregrounded();
+    core.handle_action(AppAction::AppForegrounded);
+    assert!(core.logged_in.is_some());
+    assert!(!core.state.busy.restoring_session);
+    assert!(core.threads[&chat_id]
+        .messages
+        .iter()
+        .any(|m| m.body == "keep-my-chat"));
+}
+
+#[test]
+fn load_persisted_error_does_not_overwrite_existing_groups_or_chats() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let owner = Keys::generate();
+    let device = Keys::generate();
+    let peer = Keys::generate();
+    let chat_id = peer.public_key().to_hex();
+    let (mut core, _, _dir) =
+        logged_in_test_core_with_updates("load-persisted-error-safety", &owner, &device);
+    core.push_outgoing_message_with_id(
+        "durable-msg-1".to_string(),
+        &chat_id,
+        "must not be wiped".to_string(),
+        100,
+        None,
+        DeliveryState::Sent,
+    );
+    let owner_ndr = nostr_double_ratchet::OwnerPubkey::from_bytes(owner.public_key().to_bytes());
+    core.groups.insert(
+        "group-keep".to_string(),
+        GroupSnapshot {
+            group_id: "group-keep".to_string(),
+            protocol: nostr_double_ratchet::GroupProtocol::sender_key_v1(),
+            name: "Family".to_string(),
+            picture: None,
+            about: None,
+            created_by: owner_ndr,
+            members: vec![owner_ndr],
+            admins: vec![owner_ndr],
+            revision: 1,
+            created_at: NdrUnixSeconds(100),
+            updated_at: NdrUnixSeconds(100),
+        },
+    );
+    core.persist_best_effort_inner();
+
+    // Inject a transient SQLite read error on `groups` during load_persisted.
+    core.app_store
+        .shared()
+        .lock()
+        .unwrap()
+        .authorizer(Some(|context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "groups",
+                    ..
+                }
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }));
+    let err = core.start_primary_session(owner.clone(), device.clone(), true, true);
+    assert!(
+        err.is_err(),
+        "a SQLite read failure in load_persisted must fail restore instead of proceeding with empty state"
+    );
+
+    // Verify durable rows were NOT wiped.
+    core.app_store
+        .shared()
+        .lock()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    core.start_primary_session(owner, device, true, true)
+        .expect("clean restore after transient read error");
+    assert!(core.groups.contains_key("group-keep"));
+    assert!(core.threads[&chat_id]
+        .messages
+        .iter()
+        .any(|m| m.body == "must not be wiped"));
+}

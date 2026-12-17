@@ -1026,3 +1026,46 @@ fn linking_first_sibling_starts_sync_on_a_preserved_mobile_endpoint() {
     );
     core.stop_device_sync();
 }
+
+#[test]
+fn relay_connect_wakes_device_sync_advert_publisher() {
+    let owner = Keys::generate();
+    let local = Keys::generate();
+    let (mut core, _, _dir) =
+        logged_in_test_core_with_updates("relay-connect-advert-wake", &owner, &local);
+    let endpoint = core.runtime.block_on(async {
+        let mut config = fips_core::Config::new();
+        config.node.control.enabled = false;
+        config.node.discovery.lan.enabled = false;
+        config.node.discovery.nostr.enabled = false;
+        Arc::new(
+            fips_core::FipsEndpoint::builder()
+                .config(config)
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        )
+    });
+    core.install_device_sync_endpoint_for_test(endpoint);
+    let wake = core.device_sync.as_ref().unwrap().advert_wake.clone();
+    let (woken_tx, woken_rx) = flume::bounded(1);
+    let waiter = core.runtime.spawn(async move {
+        wake.notified().await;
+        let _ = woken_tx.send(());
+    });
+    // Ensure the waiter has registered on the Notify before triggering relay connect.
+    std::thread::sleep(Duration::from_millis(20));
+
+    let relay_url = "ws://127.0.0.1:49099".to_string();
+    core.preferences.nostr_relay_urls = vec![relay_url.clone()];
+    core.logged_in.as_mut().unwrap().relay_urls = vec![RelayUrl::parse(&relay_url).unwrap()];
+    let gen = core.relay_status.watch_generation;
+    core.handle_relay_status_changed_for_generation(relay_url, RelayStatus::Connected, gen);
+    assert!(
+        woken_rx.recv_timeout(Duration::from_millis(250)).is_ok(),
+        "connecting a relay must wake the device-sync advert publisher"
+    );
+    waiter.abort();
+    core.stop_device_sync_now();
+}

@@ -79,6 +79,19 @@ pub fn validate_account_storage(conn: &Connection, owner_pubkey_hex: &str) -> an
 }
 
 impl AppStore {
+    pub(crate) fn has_bound_account(&self) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage connection mutex poisoned"))?;
+        let bound: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_meta WHERE key = ?1)",
+            [ACCOUNT_OWNER_KEY],
+            |row| row.get(0),
+        )?;
+        Ok(bound)
+    }
+
     pub(crate) fn bind_account(&mut self, owner_pubkey: PublicKey) -> anyhow::Result<()> {
         let mut conn = self
             .conn

@@ -634,12 +634,6 @@ impl AppCore {
         &mut self,
         event: &Event,
     ) -> anyhow::Result<AppKeysEventOutcome> {
-        let should_publish_backfilled_owner_app_keys =
-            self.logged_in.as_ref().is_some_and(|logged_in| {
-                self.defer_owner_app_keys_publish
-                    && logged_in.owner_keys.is_some()
-                    && logged_in.owner_pubkey == event.pubkey
-            });
         let app_keys = self
             .logged_in
             .as_ref()
@@ -663,43 +657,20 @@ impl AppCore {
             .as_ref()
             .map(|known| known.created_at_secs)
             .unwrap_or_default();
-        let required_device = self
-            .logged_in
-            .as_ref()
-            .filter(|logged_in| {
-                self.defer_owner_app_keys_publish
-                    && logged_in.owner_keys.is_some()
-                    && logged_in.owner_pubkey == event.pubkey
-            })
-            .map(|logged_in| {
-                DeviceEntry::new(logged_in.device_keys.public_key(), unix_now().get())
-            });
-        let (effective_app_keys, effective_created_at) = if should_publish_backfilled_owner_app_keys
-        {
-            let mut merged = current_app_keys.unwrap_or_else(|| AppKeys::new(Vec::new()));
-            for device in app_keys.get_all_devices() {
-                merged.add_device(device);
-            }
-            if let Some(required_device) = required_device {
-                merged.add_device(required_device);
-            }
-            (
-                merged,
-                next_app_keys_created_at(
-                    unix_now().get(),
-                    current_created_at.max(event.created_at.as_secs()),
-                ),
-            )
-        } else {
-            let applied = apply_app_keys_snapshot_with_required_device(
-                current_app_keys.as_ref(),
-                current_created_at,
-                &app_keys,
-                event.created_at.as_secs(),
-                required_device,
-            );
-            (applied.app_keys, applied.created_at)
-        };
+        // Never merge/publish on a single live or replayed AppKeys event while
+        // deferred registration recovery is still querying servers: relays hold
+        // historical kind-37368 snapshots and can deliver an older head first.
+        // Publishing early from a stale snapshot would omit newer sibling devices
+        // and revoke them. Keep observing the genuine signed heads here; the
+        // corroborated lookup in `registration_recovery.rs` owns publishing.
+        let applied = apply_app_keys_snapshot_with_required_device(
+            current_app_keys.as_ref(),
+            current_created_at,
+            &app_keys,
+            event.created_at.as_secs(),
+            None,
+        );
+        let (effective_app_keys, effective_created_at) = (applied.app_keys, applied.created_at);
 
         self.invalidate_removed_device_history(
             event.pubkey,
@@ -713,28 +684,11 @@ impl AppCore {
         };
         self.cache_local_fips_identity(event);
 
-        let mut known =
-            known_app_keys_from_ndr(event.pubkey, &effective_app_keys, effective_created_at);
-        if should_publish_backfilled_owner_app_keys {
-            if let Some(device_pubkey) = self
-                .logged_in
-                .as_ref()
-                .filter(|logged_in| logged_in.owner_pubkey == event.pubkey)
-                .map(|logged_in| logged_in.device_keys.public_key())
-            {
-                self.apply_current_device_labels_to_known_app_keys(&mut known, device_pubkey);
-            }
-        }
+        let known = known_app_keys_from_ndr(event.pubkey, &effective_app_keys, effective_created_at);
         let app_keys_changed = current.as_ref() != Some(&known);
         if app_keys_changed {
             self.app_keys.insert(owner_hex, known);
             self.bump_user_discovery_revision();
-        }
-        if should_publish_backfilled_owner_app_keys {
-            self.defer_owner_app_keys_publish = false;
-            // An explicit sign-in registers this device in the merged roster.
-            // Install that signed proof before checking the older roster for removal.
-            self.publish_local_app_keys();
         }
         let threads_changed =
             self.migrate_verified_device_owner_threads(event.pubkey, &effective_app_keys);
@@ -743,8 +697,7 @@ impl AppCore {
         let changed = app_keys_changed
             || protocol_result.changed
             || threads_changed
-            || authorization_changed
-            || should_publish_backfilled_owner_app_keys;
+            || authorization_changed;
         if changed {
             // Restore reconciles once after all durable authorization heads are projected.
             if !self.state.busy.restoring_session {
@@ -760,9 +713,6 @@ impl AppCore {
         self.resume_pending_outgoing_invite_acceptance(event.pubkey);
         if app_keys_changed && self.device_sync_tracks_app_keys_owner(event.pubkey) {
             self.broadcast_device_sync_snapshot();
-        }
-        if should_publish_backfilled_owner_app_keys {
-            self.retry_protocol_engine_pending_work("owner_registration_backfill");
         }
         if app_keys_changed
             && (!self.fips_nearby_links.is_empty() || !self.recent_nearby_peers.is_empty())

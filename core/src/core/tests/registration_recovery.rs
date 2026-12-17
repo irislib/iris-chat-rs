@@ -245,3 +245,277 @@ fn restored_account_publishes_verifiable_registration_to_empty_local_relay() {
     assert!(receiver.threads[&owner.public_key().to_hex()].messages.iter().any(|message| message.body == "previously missing message"),
         "verified registration must release the previously blocked chat message without resending it");
 }
+
+#[test]
+fn restored_account_ignores_out_of_order_stale_app_keys_until_lookup_completes_without_revoking_phone(
+) {
+    let owner = Keys::generate();
+    let old_device = Keys::generate();
+    let phone_device = Keys::generate();
+    let desktop_device = Keys::generate();
+
+    let now = unix_now().get();
+    let stale_roster_event = AppKeys::new(vec![DeviceEntry::new(old_device.public_key(), now - 200)])
+        .get_event_at(owner.public_key(), now - 100)
+        .sign_with_keys(&owner)
+        .unwrap();
+    let current_roster_event = AppKeys::new(vec![
+        DeviceEntry::new(old_device.public_key(), now - 200),
+        DeviceEntry::new(phone_device.public_key(), now - 50),
+    ])
+    .get_event_at(owner.public_key(), now - 20)
+    .sign_with_keys(&owner)
+    .unwrap();
+
+    // Existing authorized phone device with the current roster.
+    let mut phone = logged_in_test_core("phone-survives-desktop-login", &owner, &phone_device);
+    phone
+        .apply_app_keys_event(&current_roster_event)
+        .expect("phone current roster");
+    assert_eq!(
+        phone.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized
+    );
+
+    // Desktop signs in with the account secret key (deferred registration recovery).
+    let (update_tx, update_rx) = flume::unbounded();
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let mut desktop = AppCore::new(
+        update_tx,
+        flume::unbounded().0,
+        temp_dir.path().to_string_lossy().to_string(),
+        Arc::new(RwLock::new(AppState::empty())),
+    );
+    desktop
+        .start_primary_session(owner.clone(), desktop_device.clone(), true, false)
+        .expect("desktop restore session");
+    while update_rx.try_recv().is_ok() {}
+    desktop.pending_relay_publishes.clear();
+
+    // Relay delivers the older historical AppKeys snapshot BEFORE the newer one.
+    desktop
+        .apply_app_keys_event(&stale_roster_event)
+        .expect("apply stale event while deferred");
+    assert!(
+        desktop.defer_owner_app_keys_publish,
+        "single out-of-order AppKeys event must not prematurely publish and end registration recovery"
+    );
+    assert!(
+        desktop
+            .pending_relay_publishes
+            .values()
+            .all(|pending| pending.label != "app-keys"),
+        "desktop must not publish a stale merged roster that omits the phone"
+    );
+    assert!(
+        update_rx.try_iter().all(|update| match update {
+            AppUpdate::NearbyPublishedEvent { event_json, .. } => serde_json::from_str::<Event>(
+                &event_json
+            )
+            .map(|event| !is_app_keys_event(&event))
+            .unwrap_or(true),
+            _ => true,
+        }),
+        "desktop must not emit a nearby AppKeys event before registration lookup completes"
+    );
+    assert_eq!(
+        desktop.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized
+    );
+
+    // Now registration lookup completes across relays with both historical and current events.
+    let required = desktop
+        .logged_in
+        .as_ref()
+        .unwrap()
+        .relay_urls
+        .len()
+        .clamp(1, 2);
+    desktop.complete_owner_registration_lookup(
+        desktop.relay_status.watch_generation,
+        owner.public_key(),
+        desktop_device.public_key(),
+        required,
+        required,
+        vec![stale_roster_event, current_roster_event],
+    );
+    assert!(!desktop.defer_owner_app_keys_publish);
+
+    let published_record = desktop
+        .pending_relay_publishes
+        .values()
+        .find(|pending| pending.label == "app-keys")
+        .expect("merged registration published");
+    let published_event: Event = serde_json::from_str(&published_record.event_json).unwrap();
+    let published_roster = AppKeys::from_event(&published_event).unwrap();
+    assert!(
+        published_roster
+            .get_device(&phone_device.public_key())
+            .is_some(),
+        "desktop registration must preserve the existing phone device"
+    );
+    assert!(
+        published_roster
+            .get_device(&desktop_device.public_key())
+            .is_some(),
+        "desktop registration must include the new desktop device"
+    );
+
+    // Phone receives desktop's published roster and MUST remain authorized (never logged out).
+    phone.handle_relay_event(published_event);
+    assert_eq!(
+        phone.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized,
+        "phone must stay authorized after desktop registers"
+    );
+    assert!(
+        phone.app_keys[&owner.public_key().to_hex()]
+            .devices
+            .iter()
+            .any(|d| d.identity_pubkey_hex == desktop_device.public_key().to_hex()),
+        "phone must learn about the newly registered desktop device"
+    );
+}
+
+#[test]
+fn restore_projection_and_catch_up_replay_app_keys_newest_first_without_false_revocation() {
+    let owner = Keys::generate();
+    let old_device = Keys::generate();
+    let phone_device = Keys::generate();
+    let now = unix_now().get();
+
+    // Generate E_old (without phone_device) and E_new (with phone_device) such
+    // that E_old.id < E_new.id lexicographically, reproducing hash-order replay.
+    let (stale_event, current_event) = loop {
+        let stale = AppKeys::new(vec![DeviceEntry::new(old_device.public_key(), now - 200)])
+            .get_event_at(owner.public_key(), now - 100)
+            .sign_with_keys(&owner)
+            .unwrap();
+        let current = AppKeys::new(vec![
+            DeviceEntry::new(old_device.public_key(), now - 200),
+            DeviceEntry::new(phone_device.public_key(), now - 50),
+        ])
+        .get_event_at(owner.public_key(), now - 20)
+        .sign_with_keys(&owner)
+        .unwrap();
+        if stale.id.to_hex() < current.id.to_hex() {
+            break (stale, current);
+        }
+    };
+
+    // Sub-case A: DeviceSyncRecord::Authorization projection replay order.
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut phone = AppCore::new(
+        flume::unbounded().0,
+        flume::unbounded().0,
+        temp.path().to_string_lossy().to_string(),
+        Arc::new(RwLock::new(AppState::empty())),
+    );
+    phone
+        .start_primary_session(owner.clone(), phone_device.clone(), false, false)
+        .unwrap();
+    phone.capture_authorization_event(&stale_event).unwrap();
+    phone.capture_authorization_event(&current_event).unwrap();
+    // Simulate a clean protocol engine on restart before evidence is cached.
+    phone.app_keys.remove(&owner.public_key().to_hex());
+    let fresh_storage = Arc::new(InMemoryStorage::new()) as Arc<dyn StorageAdapter>;
+    install_test_protocol_engine(
+        &mut phone,
+        &owner,
+        &phone_device,
+        fresh_storage,
+        None,
+        None,
+    );
+    phone.restore_device_sync_record_projection().unwrap();
+    assert_eq!(
+        phone.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized,
+        "hash-ordered authorization record replay must not falsely latch Revoked"
+    );
+
+    // Sub-case B: FetchCatchUpEvents chunked delivery with E_old before E_new.
+    let mut catchup_phone = logged_in_test_core("catchup-order-phone", &owner, &phone_device);
+    catchup_phone.app_keys.remove(&owner.public_key().to_hex());
+    let fresh_storage = Arc::new(InMemoryStorage::new()) as Arc<dyn StorageAdapter>;
+    install_test_protocol_engine(
+        &mut catchup_phone,
+        &owner,
+        &phone_device,
+        fresh_storage,
+        None,
+        None,
+    );
+    let mut batch = vec![stale_event.clone()];
+    for i in 0..70 {
+        batch.push(
+            EventBuilder::new(Kind::Metadata, format!("{{\"name\":\"peer-{i}\"}}"))
+                .sign_with_keys(&Keys::generate())
+                .unwrap(),
+        );
+    }
+    batch.push(current_event.clone());
+    catchup_phone.handle_internal(InternalEvent::FetchCatchUpEvents(batch));
+    assert_eq!(
+        catchup_phone.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized,
+        "chunked catch-up containing stale + current AppKeys must not revoke phone"
+    );
+
+    // Sub-case C: Re-login with a brand new device key on a DB whose prior device
+    // was Revoked must NOT inherit Revoked onto the new device key.
+    let new_device = Keys::generate();
+    phone.logged_in.as_mut().unwrap().authorization_state = LocalAuthorizationState::Revoked;
+    phone.persist_best_effort_inner();
+    phone
+        .start_primary_session(owner.clone(), new_device, true, false)
+        .unwrap();
+    assert_eq!(
+        phone.logged_in.as_ref().unwrap().authorization_state,
+        LocalAuthorizationState::Authorized,
+        "a fresh device key must not inherit a previous device's Revoked status"
+    );
+}
+
+#[test]
+fn deferred_registration_recovery_retries_when_additional_relay_connects() {
+    let owner = Keys::generate();
+    let device = Keys::generate();
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut core = AppCore::new(
+        flume::unbounded().0,
+        flume::unbounded().0,
+        temp.path().to_string_lossy().to_string(),
+        Arc::new(RwLock::new(AppState::empty())),
+    );
+    core.preferences.nostr_relay_urls = vec![
+        "ws://127.0.0.1:49001".to_string(),
+        "ws://127.0.0.1:49002".to_string(),
+    ];
+    core.start_primary_session(owner.clone(), device.clone(), true, false)
+        .unwrap();
+    assert!(core.defer_owner_app_keys_publish);
+    let gen = core.relay_status.watch_generation;
+
+    // First relay connects, lookup finishes with 1/2 -> remains pending.
+    core.handle_relay_status_changed_for_generation(
+        "ws://127.0.0.1:49001".to_string(),
+        RelayStatus::Connected,
+        gen,
+    );
+    core.complete_owner_registration_lookup(gen, owner.public_key(), device.public_key(), 1, 1, vec![]);
+    assert!(core.defer_owner_app_keys_publish);
+    assert_eq!(core.owner_registration_lookup_generation, None);
+
+    // Second relay connects -> must trigger deferred owner registration recovery again.
+    core.handle_relay_status_changed_for_generation(
+        "ws://127.0.0.1:49002".to_string(),
+        RelayStatus::Connected,
+        gen,
+    );
+    assert_eq!(
+        core.owner_registration_lookup_generation,
+        Some(gen),
+        "connecting an additional relay must re-trigger pending owner registration lookup"
+    );
+}

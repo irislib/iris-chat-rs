@@ -1,11 +1,13 @@
 import XCTest
 import Combine
+import Security
 #if os(macOS)
 import AppKit
 import SwiftUI
 import Vision
 @testable import IrisChatMac
 #else
+import UIKit
 @testable import IrisChat
 #endif
 
@@ -379,6 +381,190 @@ final class SessionBootstrapTests: XCTestCase {
         XCTAssertFalse(manager.bootstrapInFlight)
         XCTAssertEqual(manager.activeScreen, .addDevice)
         XCTAssertEqual(records.map(\.phase), [.restoreEnqueued, .restoreResultObserved])
+    }
+
+    func testTemporarilyUnavailableSecretStoreKeepsLoadingAndRestoresOnForeground() async {
+        final class LockedThenReadySecretStore: AccountSecretStore {
+            var unavailableStatus: OSStatus? = errSecInteractionNotAllowed
+            var bundle: StoredAccountBundle?
+
+            init(bundle: StoredAccountBundle) {
+                self.bundle = bundle
+            }
+
+            func load() -> StoredAccountBundle? {
+                unavailableStatus == nil ? bundle : nil
+            }
+
+            func loadResult() -> SecretStoreLoadResult<StoredAccountBundle> {
+                if let status = unavailableStatus {
+                    return .unavailable(status)
+                }
+                if let bundle {
+                    return .found(bundle)
+                }
+                return .missing
+            }
+
+            func save(_ bundle: StoredAccountBundle) {
+                self.bundle = bundle
+            }
+
+            @discardableResult
+            func clear() -> Bool {
+                bundle = nil
+                return true
+            }
+        }
+
+        let rust = MockRustApp()
+        let store = LockedThenReadySecretStore(bundle: StoredAccountBundle(
+            ownerNsec: "test-owner",
+            ownerPubkeyHex: "test-owner-id",
+            deviceNsec: "test-device"
+        ))
+        let manager = AppManager(
+            rust: rust,
+            secretStore: store,
+            pendingDeviceLinkSecretStore: InMemoryPendingDeviceLinkSecretStore(),
+            dataDir: directory,
+            environment: ["IRIS_UI_TEST_RUN_ID": "session-bootstrap", "IRIS_DISABLE_NOTIFICATIONS": "1"]
+        )
+
+        // Startup runs while Keychain is locked (Before First Unlock): Welcome must stay hidden.
+        await Task.yield()
+        var idleSnapshot = rust.state()
+        idleSnapshot.rev = 1
+        rust.emit(.fullState(idleSnapshot))
+        let sawIdle = await waitUntil { manager.state.rev == 1 }
+        XCTAssertTrue(sawIdle)
+        XCTAssertTrue(
+            manager.bootstrapInFlight,
+            "transient Keychain unavailability must not expose the Welcome screen"
+        )
+        XCTAssertFalse(rust.dispatchedActions.contains {
+            if case .restoreAccountBundle = $0 { return true }
+            return false
+        })
+
+        // Device unlocks -> Keychain becomes readable -> foreground retries restore.
+        store.unavailableStatus = nil
+        manager.appForegrounded()
+        let dispatched = await waitUntil {
+            rust.dispatchedActions.contains {
+                if case .restoreAccountBundle = $0 { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(dispatched)
+
+        var restored = rust.state()
+        restored.rev = 2
+        restored.account = makeAccount()
+        restored.router = Router(defaultScreen: .chatList, screenStack: [])
+        rust.emit(.fullState(restored))
+        let finished = await waitUntil { manager.state.account != nil && !manager.bootstrapInFlight }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(manager.activeScreen, .chatList)
+    }
+
+    func testProtectedDataUnlockRecreatesFailedStartupCoreWithoutClearingDataDir() async throws {
+        final class LockedThenReadySecretStore: AccountSecretStore {
+            var unavailableStatus: OSStatus? = errSecInteractionNotAllowed
+            var bundle: StoredAccountBundle?
+
+            init(bundle: StoredAccountBundle) {
+                self.bundle = bundle
+            }
+
+            func load() -> StoredAccountBundle? {
+                unavailableStatus == nil ? bundle : nil
+            }
+
+            func loadResult() -> SecretStoreLoadResult<StoredAccountBundle> {
+                if let status = unavailableStatus {
+                    return .unavailable(status)
+                }
+                if let bundle {
+                    return .found(bundle)
+                }
+                return .missing
+            }
+
+            func save(_ bundle: StoredAccountBundle) {
+                self.bundle = bundle
+            }
+
+            @discardableResult
+            func clear() -> Bool {
+                bundle = nil
+                return true
+            }
+        }
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sentinel = directory.appendingPathComponent("core.sqlite3")
+        try Data("existing-chats".utf8).write(to: sentinel)
+
+        let bfuFailedRust = MockRustApp()
+        bfuFailedRust.dispatchError = NSError(domain: "SessionBootstrapTests", code: 25308)
+        let recoveredRust = MockRustApp()
+        var factoryCalls = 0
+        let store = LockedThenReadySecretStore(bundle: StoredAccountBundle(
+            ownerNsec: "test-owner",
+            ownerPubkeyHex: "test-owner-id",
+            deviceNsec: "test-device"
+        ))
+
+        let manager = AppManager(
+            rust: bfuFailedRust,
+            secretStore: store,
+            pendingDeviceLinkSecretStore: InMemoryPendingDeviceLinkSecretStore(),
+            dataDir: directory,
+            environment: ["IRIS_UI_TEST_RUN_ID": "session-bootstrap", "IRIS_DISABLE_NOTIFICATIONS": "1"],
+            rustFactory: {
+                factoryCalls += 1
+                return recoveredRust
+            }
+        )
+
+        await Task.yield()
+        XCTAssertTrue(manager.bootstrapInFlight)
+        XCTAssertEqual(factoryCalls, 0)
+
+        // Device unlocks -> Keychain is now readable -> bfuFailedRust fails dispatch ->
+        // AppManager recreates Rust core WITHOUT deleting core.sqlite3 or clearing secrets.
+        store.unavailableStatus = nil
+#if os(iOS)
+        NotificationCenter.default.post(
+            name: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
+#else
+        manager.appForegrounded()
+#endif
+        let restoredDispatched = await waitUntil {
+            recoveredRust.dispatchedActions.contains {
+                if case .restoreAccountBundle = $0 { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(restoredDispatched)
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: sentinel.path),
+            "BFU core recovery must preserve existing local chat storage"
+        )
+        XCTAssertNotNil(store.bundle, "BFU core recovery must preserve stored credentials")
+
+        var restored = recoveredRust.state()
+        restored.rev = 1
+        restored.account = makeAccount()
+        restored.router = Router(defaultScreen: .chatList, screenStack: [])
+        recoveredRust.emit(.fullState(restored))
+        let finished = await waitUntil { manager.state.account != nil && !manager.bootstrapInFlight }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(manager.activeScreen, .chatList)
     }
 
     private func makeManager(rust: RustAppClient, store: InMemorySecretStore? = nil,

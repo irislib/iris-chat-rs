@@ -541,3 +541,111 @@ fn checkpoint_cold_reopen_migrates_legacy_once_without_losing_state() {
         "completed migration must not recur on cold reopen"
     );
 }
+
+#[test]
+fn stale_app_keys_event_cannot_populate_missing_evidence_or_revoke_local_device() {
+    let mut fixture = remote_send_fixture();
+    let local_owner = ndr_owner(fixture.owner.public_key());
+    let peer_owner = ndr_owner(fixture.peer_owner.public_key());
+    let old_local_device = Keys::generate();
+    let revoked_peer_device = Keys::generate();
+
+    let current_ts = unix_now().get();
+    let newer_local = signed_app_keys(
+        &fixture.owner,
+        &[old_local_device.public_key(), fixture.device.public_key()],
+        current_ts,
+    );
+    fixture.sender.ingest_app_keys_event(&newer_local).unwrap();
+    let newer_peer = signed_app_keys(
+        &fixture.peer_owner,
+        &[fixture.ready_device.public_key()],
+        current_ts,
+    );
+    fixture.sender.ingest_app_keys_event(&newer_peer).unwrap();
+
+    // Simulate an upgraded or partially restored store where session_manager
+    // already holds the t=current_ts rosters, but exact signed evidence is absent.
+    fixture
+        .sender
+        .invite_owner_app_keys_evidence
+        .remove(&local_owner);
+    fixture
+        .sender
+        .invite_owner_app_keys_evidence
+        .remove(&peer_owner);
+    assert_eq!(fixture.sender.signed_local_device_authorization(), None);
+
+    // A strictly older historical local AppKeys event without this device must be
+    // ignored as stale instead of populating evidence and revoking the device.
+    let stale_local = signed_app_keys(
+        &fixture.owner,
+        &[old_local_device.public_key()],
+        current_ts - 10,
+    );
+    let local_result = fixture
+        .sender
+        .ingest_app_keys_event_with_outcome(&stale_local)
+        .unwrap();
+    assert!(!local_result.changed);
+    assert_eq!(
+        fixture.sender.signed_local_device_authorization(),
+        None,
+        "stale historical AppKeys must not revoke a device with a newer local roster"
+    );
+
+    // A strictly older peer AppKeys event containing a removed device must not
+    // populate peer invite-owner evidence either.
+    let stale_peer = signed_app_keys(
+        &fixture.peer_owner,
+        &[revoked_peer_device.public_key()],
+        current_ts - 10,
+    );
+    let peer_result = fixture
+        .sender
+        .ingest_app_keys_event_with_outcome(&stale_peer)
+        .unwrap();
+    assert!(!peer_result.changed);
+    assert!(
+        !fixture.sender.invite_owner_device_is_authorized(
+            fixture.peer_owner.public_key(),
+            revoked_peer_device.public_key(),
+        ),
+        "stale peer AppKeys must not authorize a previously removed peer device"
+    );
+
+    // A genuinely newer revocation MUST still be accepted and revoke the device.
+    let newer_revocation = signed_app_keys(
+        &fixture.owner,
+        &[old_local_device.public_key()],
+        current_ts + 1,
+    );
+    let revoke_result = fixture
+        .sender
+        .ingest_app_keys_event_with_outcome(&newer_revocation)
+        .unwrap();
+    assert!(revoke_result.changed);
+    assert_eq!(
+        fixture.sender.signed_local_device_authorization(),
+        Some(false)
+    );
+
+    // And a conflicting same-timestamp proof must still fail closed (Ambiguous).
+    let conflicting_same_ts = signed_app_keys(
+        &fixture.owner,
+        &[old_local_device.public_key(), fixture.device.public_key()],
+        current_ts + 1,
+    );
+    fixture
+        .sender
+        .ingest_app_keys_event(&conflicting_same_ts)
+        .unwrap();
+    assert!(matches!(
+        fixture.sender.invite_owner_app_keys_evidence.get(&local_owner),
+        Some(ProtocolAppKeysEvidence::Ambiguous { created_at_secs }) if *created_at_secs == current_ts + 1
+    ));
+    assert_eq!(
+        fixture.sender.signed_local_device_authorization(),
+        Some(false)
+    );
+}

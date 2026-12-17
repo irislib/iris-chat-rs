@@ -59,6 +59,10 @@ impl StartupRestoreControl {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).epoch
     }
 
+    pub(super) fn is_paused(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
+    }
+
     /// Called directly by the host, never through the core queue or DB mutex.
     pub(crate) fn cancel(&self, epoch: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

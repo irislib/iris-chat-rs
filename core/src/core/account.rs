@@ -432,7 +432,7 @@ impl AppCore {
             // Keep the secure restore record until the complete account bundle is emitted. If
             // session import fails, relaunching can retry the same authenticated link.
             self.stop_pending_linked_device_inner(false);
-            self.start_session_inner(owner_pubkey, None, device_keys.clone(), false, false, false)?;
+            self.start_session_inner(owner_pubkey, None, device_keys.clone(), true, false, false)?;
             let retry_batch = self
                 .protocol_engine
                 .as_mut()
@@ -630,16 +630,10 @@ impl AppCore {
         self.next_message_id = 1;
 
         let persisted = if allow_restore {
-            match self.load_persisted() {
-                Ok(persisted) => persisted,
-                Err(error) => {
-                    self.push_debug_log(
-                        "session.restore_state",
-                        format!("ignored_invalid_persistence={error}"),
-                    );
-                    None
-                }
-            }
+            self.load_persisted().map_err(|error| {
+                self.push_debug_log("session.restore_state.error", error.to_string());
+                error
+            })?
         } else {
             None
         };
@@ -730,10 +724,14 @@ impl AppCore {
                 })
                 .collect();
         }
-        let previous_authorization_state = persisted
-            .as_ref()
-            .and_then(|state| state.authorization_state.clone())
-            .map(LocalAuthorizationState::from);
+        let previous_authorization_state = if allow_protocol_restore {
+            persisted
+                .as_ref()
+                .and_then(|state| state.authorization_state.clone())
+                .map(LocalAuthorizationState::from)
+        } else {
+            None
+        };
 
         let device_pubkey = device_keys.public_key();
         let should_defer_owner_app_keys_publish =

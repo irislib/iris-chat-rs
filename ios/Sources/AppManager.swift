@@ -103,18 +103,44 @@ struct ClientDebugLogEntry: Sendable {
     }
 }
 
+enum SecretStoreLoadResult<Value> {
+    case found(Value)
+    case missing
+    case unavailable(OSStatus)
+}
+
 protocol AccountSecretStore {
     func load() -> StoredAccountBundle?
+    func loadResult() -> SecretStoreLoadResult<StoredAccountBundle>
     func save(_ bundle: StoredAccountBundle)
     @discardableResult
     func clear() -> Bool
 }
 
+extension AccountSecretStore {
+    func loadResult() -> SecretStoreLoadResult<StoredAccountBundle> {
+        if let bundle = load() {
+            return .found(bundle)
+        }
+        return .missing
+    }
+}
+
 protocol PendingDeviceLinkSecretStore {
     func loadPendingDeviceLink() -> StoredPendingDeviceLink?
+    func loadPendingDeviceLinkResult() -> SecretStoreLoadResult<StoredPendingDeviceLink>
     func savePendingDeviceLink(_ link: StoredPendingDeviceLink)
     @discardableResult
     func clear() -> Bool
+}
+
+extension PendingDeviceLinkSecretStore {
+    func loadPendingDeviceLinkResult() -> SecretStoreLoadResult<StoredPendingDeviceLink> {
+        if let link = loadPendingDeviceLink() {
+            return .found(link)
+        }
+        return .missing
+    }
 }
 
 final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStore {
@@ -156,16 +182,29 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
         return query
     }
 
-    private func loadValue<Value: Decodable>(_ type: Value.Type) -> Value? {
+    private func loadValueResult<Value: Decodable>(_ type: Value.Type) -> SecretStoreLoadResult<Value> {
         var query = baseQuery()
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
+        if status == errSecItemNotFound {
+            return .missing
         }
-        return try? JSONDecoder().decode(type, from: data)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return .unavailable(status)
+        }
+        guard let decoded = try? JSONDecoder().decode(type, from: data) else {
+            return .missing
+        }
+        return .found(decoded)
+    }
+
+    private func loadValue<Value: Decodable>(_ type: Value.Type) -> Value? {
+        if case .found(let value) = loadValueResult(type) {
+            return value
+        }
+        return nil
     }
 
     private func saveValue<Value: Encodable>(_ value: Value) {
@@ -194,12 +233,20 @@ final class KeychainSecretStore: AccountSecretStore, PendingDeviceLinkSecretStor
         loadValue(StoredAccountBundle.self)
     }
 
+    func loadResult() -> SecretStoreLoadResult<StoredAccountBundle> {
+        loadValueResult(StoredAccountBundle.self)
+    }
+
     func save(_ bundle: StoredAccountBundle) {
         saveValue(bundle)
     }
 
     func loadPendingDeviceLink() -> StoredPendingDeviceLink? {
         loadValue(StoredPendingDeviceLink.self)
+    }
+
+    func loadPendingDeviceLinkResult() -> SecretStoreLoadResult<StoredPendingDeviceLink> {
+        loadValueResult(StoredPendingDeviceLink.self)
     }
 
     func savePendingDeviceLink(_ link: StoredPendingDeviceLink) {
@@ -999,6 +1046,11 @@ final class AppManager: ObservableObject {
     private var storedAccountBundle: StoredAccountBundle?
     // Startup updates can arrive before the credential lookup task runs.
     private var persistedRestoreInFlight = true
+    private var deferredSecretStoreRestore = false
+    private var recoveringFailedCoreForDeferredRestore = false
+#if os(iOS)
+    private var protectedDataObserver: NSObjectProtocol?
+#endif
     private var automaticRevocationLogoutInFlight = false
     private var localResetInFlight = false
     private var pendingChatLinkAction: AppAction?
@@ -1162,6 +1214,15 @@ final class AppManager: ObservableObject {
 #if os(iOS)
         registerPendingShareObserver()
         processPendingShareFilesIfNeeded()
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.retryDeferredSecretStoreRestoreIfNeeded()
+            }
+        }
 #endif
 
 #if os(iOS) || os(macOS)
@@ -2303,6 +2364,9 @@ final class AppManager: ObservableObject {
 
     deinit {
 #if os(iOS)
+        if let protectedDataObserver {
+            NotificationCenter.default.removeObserver(protectedDataObserver)
+        }
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = Unmanaged.passUnretained(self).toOpaque()
         CFNotificationCenterRemoveObserver(
@@ -2366,6 +2430,7 @@ final class AppManager: ObservableObject {
         appIsBackgrounded = false
         recordUserActivity()
         backgroundSuspendPrepared = false
+        retryDeferredSecretStoreRestoreIfNeeded()
 #if os(iOS)
         rust.resumeNearbyLanDiscovery()
 #endif
@@ -2959,6 +3024,8 @@ final class AppManager: ObservableObject {
         chatSnapshotCache.removeAll()
         chatSnapshotCacheOrder.removeAll()
         persistedRestoreInFlight = false
+        deferredSecretStoreRestore = false
+        recoveringFailedCoreForDeferredRestore = false
         startupLifecycle.restoreCancelled(
             backgrounded: appIsBackgrounded, nativeRestoringObserved: state.busy.restoringSession
         )
@@ -3334,15 +3401,66 @@ final class AppManager: ObservableObject {
 #endif
     }
 
-    private func restorePersistedSession() -> Bool {
+    func retryDeferredSecretStoreRestoreIfNeeded() {
+        guard deferredSecretStoreRestore,
+              !localResetInFlight,
+              !recoveringFailedCoreForDeferredRestore,
+              state.account == nil else {
+            return
+        }
+        _ = restorePersistedSession(allowCoreRecoveryOnDispatchFailure: true)
+    }
+
+    private func recoverFailedRustClientForDeferredRestore() {
+        guard !localResetInFlight, !recoveringFailedCoreForDeferredRestore else { return }
+        recoveringFailedCoreForDeferredRestore = true
+        deferredSecretStoreRestore = true
+        persistedRestoreInFlight = false
+        bootstrapInFlight = true
+        reconciliationGeneration &+= 1
+        let generation = reconciliationGeneration
+        let previousRust = rust
+        appendClientDebugLog(
+            category: "session.restore",
+            detail: "recreating_core_after_protected_data"
+        )
+        Task {
+            await previousRust.shutdown()
+            guard !localResetInFlight, generation == reconciliationGeneration else {
+                recoveringFailedCoreForDeferredRestore = false
+                return
+            }
+            let nextRust = makeRustClient()
+            let nextReconciler = UpdateBridge(owner: self, generation: generation)
+            reconciler = nextReconciler
+            rust = nextRust
+            profiles.bind(nextRust)
+            profileReadRunner = ProfileReadRunner(rust: nextRust)
+            nextRust.listenForUpdates(reconciler: nextReconciler)
+            recoveringFailedCoreForDeferredRestore = false
+            applyFullState(nextRust.state(), force: true)
+            if !appIsBackgrounded {
+                dispatchToRust(.appForegrounded)
+            }
+            _ = restorePersistedSession(allowCoreRecoveryOnDispatchFailure: false)
+        }
+    }
+
+    private func restorePersistedSession(allowCoreRecoveryOnDispatchFailure: Bool = false) -> Bool {
         guard !localResetInFlight else { return false }
         // Native restore only rehydrates secure inputs. Rust rebuilds the authoritative app state.
-        if let link = pendingDeviceLinkSecretStore.loadPendingDeviceLink() {
+        switch pendingDeviceLinkSecretStore.loadPendingDeviceLinkResult() {
+        case .found(let link):
+            deferredSecretStoreRestore = false
             persistedRestoreInFlight = true
             let dispatched = dispatchToRust(.restorePendingDeviceLink(
                 deviceNsec: link.deviceNsec,
                 approvalBootstrapJson: link.approvalBootstrapJson
             ))
+            if !dispatched && allowCoreRecoveryOnDispatchFailure {
+                recoverFailedRustClientForDeferredRestore()
+                return false
+            }
             startupLifecycle.restoreDispatchFinished(
                 dispatched: dispatched, backgrounded: appIsBackgrounded,
                 nativeRestoringObserved: state.busy.restoringSession
@@ -3352,8 +3470,34 @@ final class AppManager: ObservableObject {
                 bootstrapInFlight = false
             }
             return dispatched
+        case .unavailable(let status):
+            deferredSecretStoreRestore = true
+            persistedRestoreInFlight = false
+            bootstrapInFlight = true
+            appendClientDebugLog(
+                category: "session.restore",
+                detail: "pending_link_unavailable=\(status)"
+            )
+            return false
+        case .missing:
+            break
         }
-        guard let bundle = secretStore.load() else {
+        let bundle: StoredAccountBundle
+        switch secretStore.loadResult() {
+        case .found(let loaded):
+            deferredSecretStoreRestore = false
+            bundle = loaded
+        case .unavailable(let status):
+            deferredSecretStoreRestore = true
+            persistedRestoreInFlight = false
+            bootstrapInFlight = true
+            appendClientDebugLog(
+                category: "session.restore",
+                detail: "stored_bundle_unavailable=\(status)"
+            )
+            return false
+        case .missing:
+            deferredSecretStoreRestore = false
             storedAccountBundle = nil
             persistedRestoreInFlight = false
             bootstrapInFlight = false
@@ -3374,6 +3518,10 @@ final class AppManager: ObservableObject {
                 deviceNsec: bundle.deviceNsec
             )
         )
+        if !dispatched && allowCoreRecoveryOnDispatchFailure {
+            recoverFailedRustClientForDeferredRestore()
+            return false
+        }
         startupLifecycle.restoreDispatchFinished(
             dispatched: dispatched, backgrounded: appIsBackgrounded,
             nativeRestoringObserved: state.busy.restoringSession
@@ -3390,6 +3538,7 @@ final class AppManager: ObservableObject {
 
     private func settleBootstrapIfNeeded(with nextState: AppState) {
         guard !localResetInFlight else { return }
+        guard !deferredSecretStoreRestore else { return }
         guard persistedRestoreInFlight else {
             bootstrapInFlight = false
             return

@@ -146,6 +146,7 @@ async fn publish_on_wire(
                 )
                 .await
                 .unwrap();
+                true
             }
         })
         .await
@@ -420,7 +421,7 @@ async fn own_adverts_do_not_suppress_identity_protocol_or_other_semantic_changes
         let mut publication = OwnAdvertPublication::default();
         assert!(
             publication
-                .publish_if_due(&original, start, epoch, || async {})
+                .publish_if_due(&original, start, epoch, || async { true })
                 .await
         );
         let mut calls = 0;
@@ -428,7 +429,7 @@ async fn own_adverts_do_not_suppress_identity_protocol_or_other_semantic_changes
             publication
                 .publish_if_due(&event, start + Duration::from_secs(2), epoch + 2, || {
                     calls += 1;
-                    async {}
+                    async { true }
                 })
                 .await,
             "must publish changed {label} immediately"
@@ -451,7 +452,7 @@ async fn own_adverts_refresh_before_the_previously_published_expiration() {
                     &event,
                     start + Duration::from_secs(elapsed),
                     epoch + elapsed,
-                    || async {},
+                    || async { true },
                 )
                 .await,
             expected,
@@ -498,7 +499,7 @@ async fn own_adverts_scheduler_stops_2s_polling_once_settled_and_parks_without_t
     let long_lived = signed_advert(&keys, epoch, 3_600, "203.0.113.1:9000");
     assert!(
         publication
-            .publish_if_due(&long_lived, start, epoch, || async {})
+            .publish_if_due(&long_lived, start, epoch, || async { true })
             .await
     );
     assert_eq!(
@@ -526,7 +527,7 @@ async fn own_adverts_scheduler_stops_2s_polling_once_settled_and_parks_without_t
     let mut short_pub = OwnAdvertPublication::default();
     assert!(
         short_pub
-            .publish_if_due(&short_lived, start, epoch, || async {})
+            .publish_if_due(&short_lived, start, epoch, || async { true })
             .await
     );
     assert_eq!(
@@ -573,6 +574,7 @@ async fn run_publish_own_adverts_avoids_2s_idle_polls_and_wakes_on_peer_or_trans
             let publishes = publishes_clone.clone();
             async move {
                 publishes.fetch_add(1, Ordering::SeqCst);
+                true
             }
         },
     ));
@@ -638,6 +640,7 @@ async fn run_publish_own_adverts_avoids_2s_idle_polls_and_wakes_on_peer_or_trans
             let publishes = idle_publishes_clone.clone();
             async move {
                 publishes.fetch_add(1, Ordering::SeqCst);
+                true
             }
         },
     ));
@@ -662,4 +665,125 @@ async fn run_publish_own_adverts_avoids_2s_idle_polls_and_wakes_on_peer_or_trans
     assert_eq!(idle_fetches.load(Ordering::SeqCst), 1);
     idle_task.abort();
     let _ = idle_task.await;
+}
+
+#[tokio::test]
+async fn failed_advert_publish_does_not_suppress_retry_on_reconnect_wake() {
+    use std::sync::atomic::AtomicUsize;
+
+    let keys = Keys::generate();
+    let epoch = Timestamp::now().as_secs();
+    let start = Instant::now();
+    let mut publication = OwnAdvertPublication::default();
+    let advert = signed_advert(&keys, epoch, 3_600, "203.0.113.1:9000");
+
+    // Failed initial publish (e.g. startup before relays finish connecting) must
+    // not latch `previous` or suppress retries for 60s/300s.
+    assert!(
+        !publication
+            .publish_if_due(&advert, start, epoch, || async { false })
+            .await
+    );
+    assert_eq!(
+        publication.next_wait(start, epoch, true, true),
+        Some(ADVERT_INITIAL_POLL_INTERVAL),
+        "failed initial publish must retry with short backoff, not 60s"
+    );
+    assert_eq!(
+        publication.next_wait(start, epoch, true, false),
+        Some(ADVERT_INITIAL_POLL_INTERVAL),
+        "failed initial publish in background must not wait 300s"
+    );
+    // Retrying the identical advert 1s later succeeds as soon as relays connect.
+    assert!(
+        publication
+            .publish_if_due(&advert, start + Duration::from_secs(1), epoch + 1, || async {
+                true
+            })
+            .await
+    );
+
+    // Endpoint change while offline must also keep short retry backoff instead of
+    // waiting out the previous advert's remaining 60s/300s window.
+    let moved = signed_advert(&keys, epoch + 5, 3_600, "203.0.113.2:9000");
+    assert!(
+        !publication
+            .publish_if_due(&moved, start + Duration::from_secs(5), epoch + 5, || async {
+                false
+            })
+            .await
+    );
+    assert_eq!(
+        publication.next_wait(start + Duration::from_secs(5), epoch + 5, true, true),
+        Some(ADVERT_INITIAL_POLL_INTERVAL)
+    );
+    assert!(
+        publication
+            .publish_if_due(&moved, start + Duration::from_secs(6), epoch + 6, || async {
+                true
+            })
+            .await
+    );
+
+    // End-to-end loop: first attempt fails offline, wake on relay connect retries
+    // the exact same advert immediately without waiting 60s.
+    let online = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let online_pub = online.clone();
+    let attempts_pub = attempts.clone();
+    let delivered_pub = delivered.clone();
+    let keys_fetch = keys.clone();
+    let task = tokio::spawn(run_publish_own_adverts(
+        wake.clone(),
+        Arc::new(AtomicBool::new(true)),
+        || true,
+        move || {
+            let keys = keys_fetch.clone();
+            async move {
+                AdvertFetchOutcome::Ready(Box::new(signed_advert(
+                    &keys,
+                    Timestamp::now().as_secs(),
+                    3_600,
+                    "203.0.113.9:9000",
+                )))
+            }
+        },
+        move |_event| {
+            let online = online_pub.clone();
+            let attempts = attempts_pub.clone();
+            let delivered = delivered_pub.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                if online.load(Ordering::SeqCst) {
+                    delivered.fetch_add(1, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            }
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while attempts.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial publish attempt");
+    assert_eq!(delivered.load(Ordering::SeqCst), 0);
+
+    online.store(true, Ordering::SeqCst);
+    wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while delivered.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reconnect wake must immediately retry the previously failed advert");
+    task.abort();
+    let _ = task.await;
 }
