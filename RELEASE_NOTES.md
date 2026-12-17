@@ -2,6 +2,29 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
+## v2026.12.17
+
+### GitHub
+
+- Prevent unexpected logouts, missing desktop sync, and chat loss after signing back in: eliminate premature single-device roster overwrites during restore, sort device authorization replay newest-first, preserve local chats and groups when signing back into the same account, retry FIPS adverts on reconnect, and defer restore on transient iOS/Android/desktop credential-store unavailability instead of wiping credentials or falling back to Welcome.
+- Harden cross-platform lifecycle, storage, and push reliability: retain suspended NIP-55 signer completions, reload Share Extension writes before suspended silent-push ingestion with a 500 ms notification lookup `busy_timeout`, shut down and replace the Rust core before wiping data on Linux/Windows logout (and wire Linux Settings logout through full cleanup), guard iOS VoIP push re-suspend and Share Extension retries, move the macOS single-instance lock outside `dataDir`, and support `nostrconnect://` + history choice when linking devices on Linux and Windows.
+- Add live end-to-end encrypted group calls (`iris-calls` `0.1.2`) with 64-peer sharding, fast silent-helper failover, and 40 ms Opus audio, and update FIPS crates to `0.4.135`.
+- Suppress blocked-user direct messages across chat lists, sync, pagination, and search; show "joined via invite link" notices for group invite admissions; match desktop group previews, typing insets, and silent notification preferences; and improve real-world photo metadata handling and Android PNG opening.
+- Adopt the unified Haps release format (`hashtree-updater` `0.3.12`) and automatically delegate Haps-managed CLI and desktop self-updates.
+
+### Apple
+
+- Fix issues that could unexpectedly log out iPhone users, miss syncing chats to desktop, or lose local chats after signing back into the same account.
+- Improve iPhone Share sheet sending, background push and call reliability, and Mac window reopening when launching in the background.
+- Add live end-to-end encrypted group calls, clearer group invite notices, cleaner chat previews and typing indicators, and full suppression of messages from blocked people.
+- Improve photo attachment handling and smoother Mac updates.
+
+### Zapstore
+
+- Prevent unexpected logouts from temporary Keystore glitches, preserve local chats when signing back into the same account, fix signer-app login resumes, and make log-out faster and cleaner offline.
+- Add live end-to-end encrypted group calls, clearer group invite notices, better PNG and photo attachment opening, and full suppression of messages from blocked people.
+- Improve linked-device sync reliability and update networking and call libraries.
+
 ## v2026.12.15.2
 
 ### GitHub

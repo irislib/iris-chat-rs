@@ -55,6 +55,11 @@
       "commit": "58a9374cf95b3c7d3b040420abba929b0cc11ecb",
       "apk_sha256": "e8a0a8bb7d9450c9cc868a9691965314f3b23f1dad133efa10a0cabfb1bf37dd",
       "manifest_sha256": "1bbaccbc63114705b6d262a0952a16ff2bfce8cfd2a191cadfca46256b946a1d"
+    },
+    "v2026.12.15.2": {
+      "commit": "8aff5b876de6722bae45fe75f12cd5f228ba42cf",
+      "apk_sha256": "88b74974ff2853a8afcbc5360db321d1c372cc5076f7c56c9102d147fa0299e1",
+      "manifest_sha256": "a3e7cb5e2d4464b97d164e63eabd5f0246880eab8926e8cfad0bfab82478bbad"
     }
   }
 }
