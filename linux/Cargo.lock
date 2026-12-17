@@ -3058,9 +3058,9 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iris-calls"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d8a2629480bd5afa711bc99841bb3c8ee80d2a66cbe240b65f3941f75c93b8f"
+checksum = "e76205722816ac83f2b1f0e55fd028c4a60171dd4467a8c580cb957cc25be4c2"
 dependencies = [
  "chacha20poly1305",
  "hmac 0.12.1",
