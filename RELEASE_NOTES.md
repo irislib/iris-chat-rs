@@ -2,6 +2,30 @@
 
 Each release has channel-specific notes. The release tag must match the `##` heading exactly.
 
+## v2026.12.17.2
+
+### GitHub
+
+- Harden metadata privacy, messaging, and recovery across core: isolate `kind 1059` invite-response reads to anonymous discovery, verify wake signatures and group source bindings, cap and prioritize peer discovery, enforce blocked/admin/removed guards across receipts, settings, typing, reactions, and group calls, fix message expiry/deletion unread counts, paginated reactions, out-of-order group invite notices, clock-skew edits, extreme peer timestamp clamping, and the post-EOSE `registration_recovery` wait.
+- Improve calls, media, and desktop updaters: add camera flip on iOS/Android and camera picker on macOS, wire `iris-calls` `0.1.4` `VoiceCompressor` into desktop voice capture, stabilize group-call media cadence, glare resolution, heartbeat/cleanup, and SFrame block rotation, keep desktop calls alive on camera errors, add Haps updater rollback/persistence/download guards and valid Haps installer asset kinds, bound nearby datagram concurrency and LAN peer registries, and clean direct-file staging directories.
+- Fix Linux GTK/Wayland context-menu freeze (lazy popovers, Capture-phase claim, single-open-popover dismissal, and WeakRef cycle cleanup for right-click "Copy link" on Hyprland/Omarchy), Haps update relaunch, composer scrolling, group details editing, Pango escaping, safe attachment previews, and QR scanning.
+- Fix Apple (iOS/macOS) PushKit/CallKit completion, VideoToolbox session recovery, `AVAudioEngine` route rebuilds, macOS window lifecycle/key routing/screen-share/Share Extension handling, and BLE power-cycle recovery.
+- Fix Android call foreground-service permissions, debug-only push probe stripping, camera/QR/NSD/BLE permission and retry guards, notification routing, and attachment/audio/WebView lifecycle.
+- Fix Windows peer timestamp clamping, Haps updater handoff, filename/MotW/opener hardening, visible non-minimized foreground notification/seen checks, group sender labels, and audio/outgoing attachment cleanup.
+
+### Apple
+
+- Add camera flip during video calls on iPhone and a camera picker on Mac, plus smoother voice leveling on desktop calls.
+- Improve call reliability across audio route changes, video encoder/decoder hiccups, and Bluetooth reconnects, and fix compact iPhone call controls.
+- Fix Mac window hiding, keyboard shortcuts, screen sharing, and Share sheet file handling, and improve iPhone Share sheet memory and attachment cleanup.
+- Strengthen message privacy, blocked-person handling, disappearing-message counts, reactions, and group notices.
+
+### Zapstore
+
+- Add camera flip during video calls and improve call stability, Bluetooth reconnects, and nearby discovery.
+- Fix call and camera permission handling, QR code scanning fallback, notification routing for group chats, and attachment/voice-message playback reliability.
+- Strengthen message privacy, blocked-person handling, disappearing-message counts, reactions, and group notices.
+
 ## v2026.12.17.1
 
 ### GitHub
