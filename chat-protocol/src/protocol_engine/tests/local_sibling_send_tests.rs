@@ -548,3 +548,54 @@ fn receiving_sender_keys_for_an_existing_group_forwards_only_the_key_to_linked_d
         f.ready.subscribable_group_sender_event_pubkeys()
     );
 }
+
+#[test]
+fn one_own_device_is_reached_alone_and_nothing_waits_for_an_unreachable_one() {
+    let owner = Keys::generate();
+    let (source, phone, tablet) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let mut sender = test_engine(&owner, &source);
+    let mut phone_engine = test_engine(&owner, &phone);
+    let tablet_engine = test_engine(&owner, &tablet);
+    let keys = [source.public_key(), phone.public_key(), tablet.public_key()];
+    sender
+        .ingest_app_keys_event(&signed_app_keys(&owner, &keys, 1))
+        .unwrap();
+    phone_engine
+        .ingest_app_keys_event(&signed_app_keys(&owner, &keys, 1))
+        .unwrap();
+    let packet = || own_seen_rumor(&owner);
+    let send = |engine: &mut ProtocolEngine, device: &Keys| {
+        engine
+            .send_to_own_device(device.public_key(), packet(), UnixSeconds(10))
+            .unwrap()
+    };
+
+    assert!(
+        send(&mut sender, &phone).is_none(),
+        "no way to reach it yet"
+    );
+    assert!(sender.pending_local_sibling_sends.is_empty());
+
+    observe_sibling_invite(&mut sender, &phone_engine, &phone);
+    observe_sibling_invite(&mut sender, &tablet_engine, &tablet);
+    let sent = send(&mut sender, &phone).expect("the phone can be reached");
+    for ProtocolEffect::Publish(publish) in &sent.effects {
+        if publish.event.kind.as_u16() as u32 == MESSAGE_EVENT_KIND {
+            assert_eq!(publish.carrier.pairwise_device(), Some(phone.public_key()));
+        }
+    }
+    let received = decrypt_own_sync_effects(&mut phone_engine, sent.effects);
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].sender, owner.public_key());
+    assert_eq!(received[0].conversation_owner, Some(owner.public_key()));
+    assert!(sender.pending_local_sibling_sends.is_empty());
+
+    for device in [&source, &Keys::generate()] {
+        assert!(send(&mut sender, device).is_none());
+    }
+    sender
+        .ingest_app_keys_event(&signed_app_keys(&owner, &[keys[0], keys[2]], 20))
+        .unwrap();
+    assert!(send(&mut sender, &phone).is_none(), "it was removed");
+    assert!(sender.pending_local_sibling_sends.is_empty());
+}

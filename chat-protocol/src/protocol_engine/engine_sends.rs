@@ -737,6 +737,51 @@ impl ProtocolEngine {
         })
     }
 
+    /// Deliver a rumor to one of this person's other devices and to no other. Nothing is
+    /// kept for later: `None` means that device is not on the signed list or cannot be
+    /// reached yet.
+    pub fn send_to_own_device(
+        &mut self,
+        device: PublicKey,
+        mut rumor: UnsignedEvent,
+        now: UnixSeconds,
+    ) -> anyhow::Result<Option<ProtocolDirectSendResult>> {
+        rumor.ensure_id();
+        let target = ndr_device(device);
+        let listed = self.known_device_identity_pubkeys_for_owner(self.owner_pubkey);
+        if target == self.local_device || !listed.contains(&device) {
+            return Ok(None);
+        }
+        let message_id = rumor.id.map(|id| id.to_string()).unwrap_or_default();
+        let chat_id = self.owner_pubkey.to_hex();
+        let payload = local_sibling_payload(self.owner_pubkey, &serde_json::to_vec(&rumor)?)?;
+        self.with_state_checkpoint(|engine| {
+            let mut pending = ProtocolPendingLocalSiblingSend {
+                eligible_devices: Some(BTreeSet::from([target])),
+                chat_id,
+                payload,
+                message_id: message_id.clone(),
+                completed_devices: BTreeSet::new(),
+                created_at_secs: now.get(),
+                next_retry_at_secs: now.get(),
+            };
+            let (effects, _) = engine
+                .prepare_pending_local_sibling_send(&mut pending, NdrUnixSeconds(now.get()))?;
+            if !pending.completed_devices.contains(&target) {
+                return Ok(None);
+            }
+            engine.persist()?;
+            Ok(Some(ProtocolDirectSendResult {
+                message_id,
+                event_ids: effects
+                    .iter()
+                    .map(|ProtocolEffect::Publish(publish)| publish.event.id.to_string())
+                    .collect(),
+                effects,
+            }))
+        })
+    }
+
     fn queue_local_sibling_payload(
         &mut self,
         chat_id: &str,

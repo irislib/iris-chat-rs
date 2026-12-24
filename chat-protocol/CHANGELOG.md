@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.24
+
+- Add `send_to_own_device`: delivers a rumor to one of a person's other devices and to no other. Nothing is queued for a device that is not on the signed list or cannot be reached yet.
+- Ignore an older signed device list that arrives after a newer one when the signed evidence is missing, so a device is not signed out by mistake.
+- Reject group wake events whose signature does not verify.
+
 ## 0.3.23
 
 - Update `nostr-double-ratchet` to 0.0.182 (single-HMAC dual KDF, zero-allocation NIP-44 MAC prefilters, reduced redundant multi-device sibling and unchanged sender-key fanout) alongside group sender-key repair throttling and snapshot bounds.
